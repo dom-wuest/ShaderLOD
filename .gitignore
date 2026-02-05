@@ -58,3 +58,15 @@ htmlcov/
 # Environment variables
 .env
 .env.local
+
+# Images and videos
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+
+# Allow specific files 
+#(VSCode settings)
+!.vscode/settings.json
+!samples/SlangpyTraining/nvidia-logo.png
