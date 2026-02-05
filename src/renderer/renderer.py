@@ -219,7 +219,7 @@ class FragmentRenderer:
             # Bind all configured texture channels
             for channel, texture in self.textures.items():
                 channel_name = f"iChannel{channel}"
-                sampler_name = f"_iChannel{channel}_sampler"
+                sampler_name = f"iChannel{channel}_sampler"
                 
                 if cursor.has_field(channel_name):
                     cursor[channel_name] = texture

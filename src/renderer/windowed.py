@@ -22,7 +22,7 @@ class WindowedApp:
         device: spy.Device,
         window: spy.Window,
         renderer: FragmentRenderer,
-        title: str = "SlangPy Fragment Shader",
+        title_pattern: str = "SlangPy Fragment Shader - {} FPS",
     ):
         """
         Initialize the windowed application.
@@ -31,12 +31,14 @@ class WindowedApp:
             device: slangpy Device instance
             window: spy.Window instance
             renderer: FragmentRenderer instance
-            title: Window title
+            title_pattern: Window title pattern with FPS placeholder
         """
         self.device = device
         self.window = window
         self.renderer = renderer
-        self.window.title = title
+        self.title_pattern = title_pattern
+
+        self.window.title = self.title_pattern.format("0.0")
 
         # Create surface for the window
         self.surface = self.device.create_surface(self.window)
@@ -130,7 +132,7 @@ class WindowedApp:
 
             # Update window title with FPS
             if self.frame_count % 30 == 0:
-                self.window.title = f"SlangPy Fragment Shader - {fps_avg:.1f} FPS"
+                self.window.title = self.title_pattern.format(f"{fps_avg:.1f}")
 
             # Skip rendering if surface is not configured
             if not self.surface.config:

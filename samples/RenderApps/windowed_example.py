@@ -27,7 +27,7 @@ def main():
     )
     
     # Create window
-    window = spy.Window(width=1280, height=720, title="Simple Gradient - Windowed", resizable=True)
+    window = spy.Window(width=1280, height=720, resizable=True)
     
     # Create renderer
     renderer = FragmentRenderer(
@@ -38,7 +38,7 @@ def main():
     )
     
     # Create windowed app and run
-    app = WindowedApp(device, window, renderer, title="Simple Gradient - Windowed")
+    app = WindowedApp(device, window, renderer, title_pattern="Simple Gradient - {} FPS")
     app.run()
 
 
