@@ -65,6 +65,8 @@ htmlcov/
 *.jpeg
 *.gif
 *.bmp
+*.mp4
+output/
 
 # Allow specific files 
 #(VSCode settings)
