@@ -82,7 +82,9 @@ def training_main():
     
 
     texture_loader = spy.TextureLoader(device)
-    target_tex = texture_loader.load_texture(SAMPLE_DIR / "nvidia-logo.png")
+    target_tex = texture_loader.load_texture(SAMPLE_DIR / "nvidia-logo.png", {
+        "load_as_srgb": False
+    })
 
     module = spy.Module.load_from_file(device, "SlangpyTraining.slang")
 
