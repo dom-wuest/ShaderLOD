@@ -9,6 +9,7 @@
 
 import slangpy as spy
 from slangpy.experimental.gridarg import grid
+spy.__file__
 
 import numpy as np
 import json
@@ -22,16 +23,23 @@ from rtxns.NeuralModules import CoopVecModule, TrainableMLP, FrequencyEncoding, 
 from rtxns.NeuralModules import Activation, NoneAct, LinearAct, ExponentialAct, ShiftedExponentialAct, ReLUAct, LeakyReLUAct, SigmoidAct, SwishAct, TanhAct
 
 def training_main():
-
     SAMPLE_DIR = Path(__file__).parent
+    OUTPUT_DIR = SAMPLE_DIR.parent.parent / "output"
 
+    # create output directory if it doesn't exist
+    OUTPUT_DIR.mkdir(exist_ok=True)
+
+    # Create device, make sure the include paths contain the sample directory 
+    # and the RTXNS shader directory so we can load our shader and the neural modules
     device = spy.create_device(
         enable_debug_layers=False,
         include_paths=[
             SAMPLE_DIR,
             RTXNS_SHADER_DIR
-        ]
+        ],
+        enable_compilation_reports=False,
     )
+
 
     basic_mlp = TrainableMLP(device, spy.DataType.float16,
                               num_hidden_layers=3,
@@ -59,7 +67,6 @@ def training_main():
     # We're not limited to predefined modules - for example, try using the custom
     # activation from the slang file:
     activation = SigmoidAct()
-    #activation = Activation("SiLUActivation")
 
     # Now take the working model and scale up the number of weights by adding another layer
     larger_mlp = ModuleChain(
@@ -74,10 +81,10 @@ def training_main():
     )
 
     # Make a list of models to be optimized so we can compare them
-    models = [
-        ("Basic MLP", basic_mlp),
-        ("Frequency encoding", mlp_with_encoding),
-        ("More Weights", larger_mlp),
+    models : list[tuple[str, CoopVecModule]] = [
+        ("BasicMLP", basic_mlp),
+        ("FrequencyEncoding", mlp_with_encoding),
+        ("MoreWeights", larger_mlp),
     ]
     
 
@@ -184,9 +191,13 @@ def training_main():
 
         # Evaluate the trained model and write out an image
         prediction = eval_model(model, vis_uvs, _result=np.ndarray)
-        Image.fromarray((prediction * 255).astype(np.uint8)).save(SAMPLE_DIR / f"{model_name}_output.png")
+        Image.fromarray((prediction * 255).astype(np.uint8)).save(OUTPUT_DIR / f"SlangpyTraining-{model_name}.png")
 
-
+        # strore the trained model weights as JSON for later use
+        model_dict = model.serialize()
+        with open(OUTPUT_DIR / f"SlangpyTraining-{model_name}-weights.json", "w") as f:
+            f.write(json.dumps(model_dict, indent=4))
+    
 
 if __name__ == "__main__":
     training_main()

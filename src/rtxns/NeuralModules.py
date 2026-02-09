@@ -129,6 +129,10 @@ class ModuleChain(CoopVecModule):
         result = {}
         for m in self.modules:
             result.update(m.serialize())
+        result.update({
+            "inference_type_name": self.inference_type_name,
+            "initializer": self.get_initializer(),
+            "elem_name": self.elem_name,})
         return result
 
 
@@ -410,7 +414,10 @@ class TrainableMLP(CoopVecModule):
 
     def serialize(self):
         result = {
-            'layers': []
+            'layers': [],
+            'elem_name': self.elem_name,
+            'initializer': self.get_initializer(),
+            'inference_type_name': self.inference_type_name
         }
 
         self.to_row_major()
@@ -425,6 +432,60 @@ class TrainableMLP(CoopVecModule):
             })
 
         return result
+
+class InferenceModule:
+    def __init__(self,
+                 device: spy.Device,
+                 module_dict: dict[str, Any]):
+        
+        self.device = device
+
+        if not module_dict.get("inference_type_name"):
+            raise ValueError("Module dict is missing 'inference_type_name' field")
+        self.inf_type_name = str(module_dict["inference_type_name"])
+
+        if not module_dict.get("initializer"):
+            raise ValueError("Module dict is missing 'initializer' field")
+        self.initializer = str(module_dict["initializer"])
+
+        if not module_dict.get("elem_name"):
+            raise ValueError("Module dict is missing 'elem_name' field")
+        self.elem_name = str(module_dict["elem_name"])
+        self.dtype = spy.DataType.float16 if self.elem_name == "half" else spy.DataType.float32
+
+        if not module_dict.get("layers"):
+            raise ValueError("Module dict is missing 'layers' field")
+        layers = module_dict["layers"]
+        num_layers = len(layers)
+        widths = (layers[0]["num_inputs"], ) + tuple(layer["num_outputs"] for layer in layers)
+
+        # Create row-major parameters and copy weights + biases from module dict
+        params_rowmaj = CoopVecParams(device, self.dtype, spy.CoopVecMatrixLayout.row_major, widths)
+        for i, (w, b) in enumerate(zip(params_rowmaj.weights, params_rowmaj.biases)):
+            w[:] = np.array(layers[i]["weights"], dtype=dtype_to_numpy(self.dtype)).reshape(w.shape)
+            b[:] = np.array(layers[i]["biases"], dtype=dtype_to_numpy(self.dtype)).reshape(b.shape)
+        params_rowmaj.to_gpu()
+
+        # Create coopvec parameters and copy weights + biases from row-major params
+        self.coopvec_params = CoopVecParams(device, self.dtype, spy.CoopVecMatrixLayout.inferencing_optimal, widths)
+        for i in range(num_layers):
+            self.coopvec_params.biases[i][:] = params_rowmaj.biases[i]
+        self.coopvec_params.to_gpu()
+
+        self.device.coopvec_convert_matrix_device(
+            params_rowmaj.buffer.storage, params_rowmaj.matrix_descs, self.coopvec_params.buffer.storage, self.coopvec_params.matrix_descs)
+        
+        # Replace wo[0]... and bo[...] in the initializer with the correct offsets
+        for i in range(num_layers):
+            self.initializer = self.initializer.replace(f"wo[{i}]", f"uint({self.coopvec_params.weight_offsets[i]})")
+            self.initializer = self.initializer.replace(f"bo[{i}]", f"uint({self.coopvec_params.bias_offsets[i]})")
+
+    def get_initializer(self) -> str:
+        return self.initializer
+    
+    @property
+    def inference_type_name(self) -> str:
+        return self.inf_type_name
 
 
 def dtype_name(dtype: spy.DataType):

@@ -50,6 +50,9 @@ class FragmentRenderer:
         # Storage for textures and samplers per channel
         self.textures: Dict[int, spy.Texture] = {}
         self.samplers: Dict[int, spy.Sampler] = {}
+
+        # Storage for buffers by ID (for future expansion)
+        self.buffers: Dict[str, spy.Buffer] = {}
         
         # GPU timing support
         self._setup_timing_queries()
@@ -122,6 +125,16 @@ class FragmentRenderer:
         """
         self.textures[channel] = texture
         self.samplers[channel] = sampler
+
+    def attach_buffer( self, id: str, buffer: spy.Buffer) -> None:
+        """
+        Attach a buffer to the shader by ID. This is a placeholder for future expansion.
+        
+        Args:
+            id: Identifier for the buffer (e.g., "training_buffer")
+            buffer: The slangpy Buffer object
+        """
+        self.buffers[id] = buffer
 
     def _setup_render_texture(self) -> None:
         """Create the render target texture."""
@@ -224,6 +237,11 @@ class FragmentRenderer:
                 if cursor.has_field(channel_name):
                     cursor[channel_name] = texture
                     cursor[sampler_name] = self.samplers[channel]
+
+            # Bind any attached buffers
+            for buffer_id, buffer in self.buffers.items():
+                if cursor.has_field(buffer_id):
+                    cursor[buffer_id] = buffer
 
             pass_encoder.draw_indexed({"vertex_count": 6})  # 6 vertices for 2 triangles
         
