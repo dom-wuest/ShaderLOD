@@ -68,6 +68,9 @@ htmlcov/
 *.mp4
 output/
 
+# Generated files
+*_autogen.h
+
 # Allow specific files 
 #(VSCode settings)
 !.vscode/settings.json
