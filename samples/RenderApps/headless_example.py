@@ -7,8 +7,8 @@ from pathlib import Path
 
 import slangpy as spy
 
-from renderer.renderer import FragmentRenderer
-from renderer.headless import HeadlessRenderer
+from renderer.Renderer import FragmentRenderer
+from renderer.Headless import HeadlessApp
 
 
 def main():
@@ -38,7 +38,7 @@ def main():
     )
     
     # Create headless renderer
-    headless = HeadlessRenderer(device, renderer,)
+    headless = HeadlessApp(device, renderer)
     headless.render_and_save()
 
     print()

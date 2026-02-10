@@ -475,6 +475,7 @@ class InferenceModule:
         self.device.coopvec_convert_matrix_device(
             params_rowmaj.buffer.storage, params_rowmaj.matrix_descs, self.coopvec_params.buffer.storage, self.coopvec_params.matrix_descs)
         
+        self.param_buffer = self.coopvec_params.buffer
         # Replace wo[0]... and bo[...] in the initializer with the correct offsets
         for i in range(num_layers):
             self.initializer = self.initializer.replace(f"wo[{i}]", f"uint({self.coopvec_params.weight_offsets[i]})")
@@ -486,6 +487,9 @@ class InferenceModule:
     @property
     def inference_type_name(self) -> str:
         return self.inf_type_name
+    
+    def parameters(self) -> tuple[NDBuffer, ...]:
+        return (self.param_buffer, )
 
 
 def dtype_name(dtype: spy.DataType):

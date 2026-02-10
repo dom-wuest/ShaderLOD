@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import slangpy as spy
 import numpy as np
 
+from adapter.RenderAttachment import RenderAttachment
+
 
 @dataclass
 class TextureSamplerConfig:
@@ -187,4 +189,21 @@ class TextureCubemap:
         return self.sampler
 
 
+class TextureAttachment(RenderAttachment):
+    """Example of a render attachment that manages a texture resource."""
+    
+    def __init__(self, texture: Texture2D | TextureCubemap, channel: int):
+        self.texture = texture
+        self.channel = channel
 
+    
+    def attach(self, cursor: spy.ShaderCursor):
+        """Attach the texture to the shader cursor."""
+        if not cursor.has_field(f"iChannel{self.channel}"):
+            raise ValueError(f"Shader does not have expected texture input: iChannel{self.channel}")
+        
+        if not cursor.has_field(f"iChannel{self.channel}_sampler"):
+            raise ValueError(f"Shader does not have expected sampler input: iChannel{self.channel}_sampler")
+
+        cursor[f"iChannel{self.channel}"] = self.texture.get_texture()
+        cursor[f"iChannel{self.channel}_sampler"] = self.texture.get_sampler()

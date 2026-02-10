@@ -28,6 +28,5 @@ VertexOutput vertex_main(float2 position : POSITION) {
 [shader("fragment")]
 float4 fragment_main(VertexOutput input) : SV_TARGET {
     float2 fragCoord = input.uv * pc.iResolution;
-    
     return iChannel0.Sample(iChannel0_sampler, input.uv);
 }

@@ -2,9 +2,9 @@ import slangpy as spy
 
 from pathlib import Path
 
-from renderer.windowed import WindowedApp
-from renderer.renderer import FragmentRenderer
-from renderer.texture import Texture2D, TextureSamplerConfig
+from renderer.Windowed import WindowedApp
+from renderer.Renderer import FragmentRenderer
+from renderer.Texture import Texture2D, TextureSamplerConfig, TextureAttachment
 
 def main():
     """Main entry point for windowed example."""
@@ -18,7 +18,7 @@ def main():
     # Create device
     device = spy.create_device(
         enable_debug_layers=False,
-        include_paths=[sample_dir, sample_dir.parent],
+        include_paths=[sample_dir],
     )
     
     # Create window
@@ -39,7 +39,7 @@ def main():
         vflip=True,
     )
 
-    renderer.attach_texture(0, channel0.texture, channel0.sampler)
+    renderer.attach(TextureAttachment(channel0, 0))
     
     # Create windowed app and run
     app = WindowedApp(device, window, renderer, title_pattern="Texture Sample - {} FPS")

@@ -8,9 +8,10 @@ from pathlib import Path
 
 import slangpy as spy
 
-from renderer.renderer import FragmentRenderer
-from renderer.windowed import WindowedApp
+from renderer.Renderer import FragmentRenderer
+from renderer.Windowed import WindowedApp
 from rtxns.NeuralModules import RTXNS_SHADER_DIR, InferenceModule
+from adapter.NeuralAttachment import NeuralAttachment
 
 
 def main():
@@ -69,7 +70,7 @@ def main():
         height=window.height,
     )
 
-    renderer.attach_buffer("weights", model.coopvec_params.buffer.storage)
+    renderer.attach(NeuralAttachment(model, buffer_name="weights"))
     
     # Create windowed app and run
     app = WindowedApp(device, window, renderer, title_pattern=f"Slangpy Inference - {model_name} - {{}} FPS")

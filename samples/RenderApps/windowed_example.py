@@ -7,8 +7,8 @@ from pathlib import Path
 
 import slangpy as spy
 
-from renderer.renderer import FragmentRenderer
-from renderer.windowed import WindowedApp
+from renderer.Renderer import FragmentRenderer
+from renderer.Windowed import WindowedApp
 
 
 def main():
@@ -23,7 +23,7 @@ def main():
     # Create device
     device = spy.create_device(
         enable_debug_layers=False,
-        include_paths=[sample_dir, sample_dir.parent],
+        include_paths=[sample_dir],
     )
     
     # Create window

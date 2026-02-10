@@ -8,9 +8,9 @@ from typing import Union, Sequence
 
 import slangpy as spy
 
-from renderer.renderer import FragmentRenderer
-from renderer.texture import Texture2D, TextureCubemap, TextureSamplerConfig
-from renderer.shader_config import ShaderConfig
+from renderer.Renderer import FragmentRenderer
+from renderer.Texture import Texture2D, TextureCubemap, TextureSamplerConfig, TextureAttachment
+from shader_cfg.ShaderConfig import ShaderConfig
 
 
 def create_renderer_from_config(
@@ -61,7 +61,7 @@ def create_renderer_from_config(
                 sampler_config=sampler_config,
                 vflip=input_config.sampler.vflip,
             )
-            renderer.attach_texture(channel, texture_2d.get_texture(), texture_2d.get_sampler())
+            renderer.attach(TextureAttachment(texture_2d, channel))
             
         elif input_config.type == "cubemap":
             # Load cubemap
@@ -73,7 +73,7 @@ def create_renderer_from_config(
             
             paths = [config._base_dir / src for src in input_config.src]
             cubemap = TextureCubemap(device, paths, sampler_config=sampler_config)
-            renderer.attach_texture(channel, cubemap.get_texture(), cubemap.get_sampler())
+            renderer.attach(TextureAttachment(cubemap, channel))
         else:
             raise ValueError(f"Unknown texture type: {input_config.type}")
     

@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Union
 import numpy as np
 import slangpy as spy
 
+from adapter.RenderAttachment import RenderAttachment
 
 class FragmentRenderer:
     """
@@ -46,13 +47,8 @@ class FragmentRenderer:
         
         if not self.slang_path.exists():
             raise FileNotFoundError(f"Shader file not found: {self.slang_path}")
-        
-        # Storage for textures and samplers per channel
-        self.textures: Dict[int, spy.Texture] = {}
-        self.samplers: Dict[int, spy.Sampler] = {}
 
-        # Storage for buffers by ID (for future expansion)
-        self.buffers: Dict[str, spy.Buffer] = {}
+        self.attachments: list[RenderAttachment] = []
         
         # GPU timing support
         self._setup_timing_queries()
@@ -109,32 +105,14 @@ class FragmentRenderer:
         self.last_render_duration_ns: Optional[int] = None
         self.last_render_duration_float: Optional[float] = None
 
-    def attach_texture(
-        self,
-        channel: int,
-        texture: spy.Texture,
-        sampler: spy.Sampler,
-    ) -> None:
-        """
-        Attach a texture and sampler to a shader channel.
-        
-        Args:
-            channel: Texture channel (0-3 for iChannel0-iChannel3)
-            texture: The slangpy Texture object
-            sampler: The slangpy Sampler object
-        """
-        self.textures[channel] = texture
-        self.samplers[channel] = sampler
+    def attach(self, attachment: RenderAttachment) -> None:
+        """Attach a render resource (e.g., texture) to the renderer."""
+        self.attachments.append(attachment)
 
-    def attach_buffer( self, id: str, buffer: spy.Buffer) -> None:
-        """
-        Attach a buffer to the shader by ID. This is a placeholder for future expansion.
-        
-        Args:
-            id: Identifier for the buffer (e.g., "training_buffer")
-            buffer: The slangpy Buffer object
-        """
-        self.buffers[id] = buffer
+    def detach(self, attachment: RenderAttachment) -> None:
+        """Detach a previously attached render resource."""
+        if attachment in self.attachments:
+            self.attachments.remove(attachment)
 
     def _setup_render_texture(self) -> None:
         """Create the render target texture."""
@@ -229,19 +207,9 @@ class FragmentRenderer:
                     else:
                         raise ValueError(f"Unknown uniform: {name}")
 
-            # Bind all configured texture channels
-            for channel, texture in self.textures.items():
-                channel_name = f"iChannel{channel}"
-                sampler_name = f"iChannel{channel}_sampler"
-                
-                if cursor.has_field(channel_name):
-                    cursor[channel_name] = texture
-                    cursor[sampler_name] = self.samplers[channel]
-
-            # Bind any attached buffers
-            for buffer_id, buffer in self.buffers.items():
-                if cursor.has_field(buffer_id):
-                    cursor[buffer_id] = buffer
+            # Bind all configured attachments (e.g., textures, buffers, ...)
+            for attachment in self.attachments:
+                attachment.attach(cursor)
 
             pass_encoder.draw_indexed({"vertex_count": 6})  # 6 vertices for 2 triangles
         

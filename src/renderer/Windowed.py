@@ -8,7 +8,7 @@ from typing import Optional
 
 import slangpy as spy
 
-from .renderer import FragmentRenderer
+from .Renderer import FragmentRenderer
 
 
 class WindowedApp:

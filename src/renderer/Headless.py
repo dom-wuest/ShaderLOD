@@ -10,10 +10,10 @@ import imageio
 from PIL import Image
 import slangpy as spy
 
-from .renderer import FragmentRenderer
+from .Renderer import FragmentRenderer
 
 
-class HeadlessRenderer:
+class HeadlessApp:
     """
     Headless renderer that outputs to files without creating a window.
     Takes a device and renderer as input - does not create them.
