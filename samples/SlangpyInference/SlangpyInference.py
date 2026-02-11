@@ -10,8 +10,10 @@ import slangpy as spy
 
 from renderer.Renderer import FragmentRenderer
 from renderer.Windowed import WindowedApp
-from rtxns.NeuralModules import RTXNS_SHADER_DIR, InferenceModule
+from rtxns.NeuralModules import InferenceModule
 from adapter.NeuralAttachment import NeuralAttachment
+
+from common.DeviceUtils import create_spy_device
 
 
 def main():
@@ -23,30 +25,24 @@ def main():
     output_dir = sample_dir.parent.parent / "output"
 
     # Create device
-    device = spy.create_device(
-        enable_debug_layers=False,
-        include_paths=[sample_dir, RTXNS_SHADER_DIR],
-    )
-    
+    device = create_spy_device(__file__, enable_debug_layers=False)
+
     if not shader_path.exists():
         raise FileNotFoundError(f"Shader not found: {shader_path}")
-    
-    models = [
-        "BasicMLP",
-        "FrequencyEncoding",
-        "MoreWeights"
-    ]
+
+    models = ["BasicMLP", "FrequencyEncoding", "MoreWeights"]
 
     model_name = models[2]  # Change index to select different model
 
-
     model_file = output_dir / f"SlangpyTraining-{model_name}-weights.json"
     if not model_file.exists():
-        raise FileNotFoundError(f"No model weights found: {model_file}. Please run SlangpyTraining.py first to generate the model weights.")
-    
+        raise FileNotFoundError(
+            f"No model weights found: {model_file}. Please run SlangpyTraining.py first to generate the model weights."
+        )
+
     with open(model_file, "r") as f:
         model_dict = json.load(f)
-    
+
     model = InferenceModule(device, model_dict)
 
     # create an inference initializer file for later use
@@ -55,13 +51,13 @@ def main():
         ("MODEL_INITIALIZER", f"{model.get_initializer()}"),
         ("VECTOR_FORMAT", model.elem_name),
     ]
-    with open(sample_dir / f"model_initializer_autogen.h", "w") as f:
+    with open(sample_dir / "model_initializer_autogen.h", "w") as f:
         for d in defines:
             f.write(f"#define {d[0]} {d[1]}\n")
-    
+
     # Create window
     window = spy.Window(width=1280, height=1280, resizable=False)
-    
+
     # Create renderer
     renderer = FragmentRenderer(
         device=device,
@@ -71,9 +67,14 @@ def main():
     )
 
     renderer.attach(NeuralAttachment(model, buffer_name="weights"))
-    
+
     # Create windowed app and run
-    app = WindowedApp(device, window, renderer, title_pattern=f"Slangpy Inference - {model_name} - {{}} FPS")
+    app = WindowedApp(
+        device,
+        window,
+        renderer,
+        title_pattern=f"Slangpy Inference - {model_name} - {{}} FPS",
+    )
     app.run()
 
 

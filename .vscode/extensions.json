@@ -1,0 +1,7 @@
+{
+    "recommendations": [
+        "ms-python.python",
+        "shader-slang.slang-language-extension",
+        "charliermarsh.ruff"
+    ]
+}

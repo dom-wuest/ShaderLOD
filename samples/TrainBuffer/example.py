@@ -6,7 +6,9 @@ import matplotlib.pyplot as plt
 
 from renderer.Renderer import FragmentRenderer
 from renderer.Headless import HeadlessApp
-from train_buffer.TrainBuffer import TrainBuffer, TrainBufferAttachment, TRAIN_BUFFER_SHADER_PATH
+from train_buffer.TrainBuffer import TrainBuffer, TrainBufferAttachment
+
+from common.DeviceUtils import create_spy_device
 
 
 def main():
@@ -14,19 +16,19 @@ def main():
     # Get the sample shader path
     sample_dir = Path(__file__).parent
     shader_path = sample_dir / "example_frag.slang"
-    
+
     if not shader_path.exists():
         raise FileNotFoundError(f"Shader not found: {shader_path}")
-    
+
     print(f"Loading shader: {shader_path}")
     print()
-    
+
     # Create device
-    device = spy.create_device(
+    device = create_spy_device(
+        __file__,
         enable_debug_layers=False,
-        include_paths=[sample_dir, TRAIN_BUFFER_SHADER_PATH],
     )
-    
+
     # Create renderer
     renderer = FragmentRenderer(
         device=device,
@@ -35,9 +37,11 @@ def main():
         height=512,
     )
 
-    trainBuf = TrainBuffer(device, dtype=spy.DataType.float32, num_elems=1024*1024, elem_size=5)
+    trainBuf = TrainBuffer(
+        device, dtype=spy.DataType.float32, num_elems=1024 * 1024, elem_size=5
+    )
     renderer.attach(TrainBufferAttachment(trainBuf, "tb"))
-    
+
     # Create headless renderer
     headless = HeadlessApp(device, renderer)
     headless.render_and_save()
@@ -56,13 +60,13 @@ def main():
     plt.xlabel("U")
     plt.ylabel("V")
     plt.show()
-    
+
     print()
 
     module = spy.Module.load_from_file(device, "example_comp.slang")
-    draw_to_texture = module[f"DrawToTexture"]
-    get_elem = module[f"GetElem"]
-    get_color = module[f"GetColor"]
+    draw_to_texture = module["DrawToTexture"]
+    get_elem = module["GetElem"]
+    get_color = module["GetColor"]
 
     result_val = get_elem(trainBuf, 1, _result="numpy")
     print(f"First element in training buffer: {result_val}")
@@ -72,7 +76,13 @@ def main():
 
     # Make sure we don't dispatch more threads than we have entries in the buffer
     count = min(count, trainBuf.num_elems)
-    tex = device.create_texture(width=512, height=512, format=spy.Format.rgba32_float, usage=spy.TextureUsage.unordered_access | spy.TextureUsage.shader_resource, label="OutputTexture")
+    tex = device.create_texture(
+        width=512,
+        height=512,
+        format=spy.Format.rgba32_float,
+        usage=spy.TextureUsage.unordered_access | spy.TextureUsage.shader_resource,
+        label="OutputTexture",
+    )
     draw_to_texture(tex, trainBuf, spy.grid(count))
 
     # Convert to bitmap and save
@@ -84,10 +94,8 @@ def main():
         srgb_gamma=False,
     ).write("output.png")
 
-    print(f"Saved output to: output.png")
+    print("Saved output to: output.png")
 
 
 if __name__ == "__main__":
     main()
-
-

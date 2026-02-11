@@ -1,6 +1,6 @@
 #
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
-# 
+#
 # NVIDIA CORPORATION and its licensors retain all intellectual property
 # and proprietary rights in and to this software, related documentation
 # and any modifications thereto. Any use, reproduction, disclosure or
@@ -9,18 +9,29 @@
 
 import slangpy as spy
 from slangpy.experimental.gridarg import grid
-spy.__file__
 
 import numpy as np
 import json
 import math
 import time
-import sys
 from pathlib import Path
 from PIL import Image
 
-from rtxns.NeuralModules import CoopVecModule, TrainableMLP, FrequencyEncoding, ModuleChain, RTXNS_SHADER_DIR
-from rtxns.NeuralModules import Activation, NoneAct, LinearAct, ExponentialAct, ShiftedExponentialAct, ReLUAct, LeakyReLUAct, SigmoidAct, SwishAct, TanhAct
+from rtxns.NeuralModules import (
+    CoopVecModule,
+    TrainableMLP,
+    FrequencyEncoding,
+    ModuleChain,
+)
+from rtxns.NeuralModules import (
+    NoneAct,
+    ReLUAct,
+    LeakyReLUAct,
+    SigmoidAct,
+)
+
+from common.DeviceUtils import create_spy_device
+
 
 def training_main():
     SAMPLE_DIR = Path(__file__).parent
@@ -29,39 +40,44 @@ def training_main():
     # create output directory if it doesn't exist
     OUTPUT_DIR.mkdir(exist_ok=True)
 
-    # Create device, make sure the include paths contain the sample directory 
-    # and the RTXNS shader directory so we can load our shader and the neural modules
-    device = spy.create_device(
+    # Create device, the function automatically detects which modules are
+    # imported and adds their shader directories to the include path,
+    # along with the __file__ directory of the caller
+    device = create_spy_device(
+        __file__,
         enable_debug_layers=False,
-        include_paths=[
-            SAMPLE_DIR,
-            RTXNS_SHADER_DIR
-        ],
         enable_compilation_reports=False,
     )
 
+    # Create a simple MLP with 3 hidden layers and ReLU activations.
+    # This is our "base" model that we will compare against as we make adjustments to the architecture.
+    basic_mlp = TrainableMLP(
+        device,
+        spy.DataType.float16,
+        num_hidden_layers=3,
+        input_width=2,
+        hidden_width=32,
+        output_width=3,
+        hidden_act=ReLUAct(),
+        output_act=NoneAct(),
+    )
 
-    basic_mlp = TrainableMLP(device, spy.DataType.float16,
-                              num_hidden_layers=3,
-                              input_width=2,
-                              hidden_width=32,
-                              output_width=3,
-                              hidden_act=ReLUAct(),
-                              output_act=NoneAct())
-    
     # For 2D or 3D inputs, we can do even better with an input encoding
     # We need to adjust the input width of the MLP to take the additional
     # outputs from the encoding
     encoding = FrequencyEncoding(spy.DataType.float16, 2, 3)
     mlp_with_encoding = ModuleChain(
         encoding,
-        TrainableMLP(device, spy.DataType.float16,
-                     num_hidden_layers=3,
-                     input_width=encoding.fan_out,
-                     hidden_width=32,
-                     output_width=3,
-                     hidden_act=LeakyReLUAct(),
-                     output_act=SigmoidAct())
+        TrainableMLP(
+            device,
+            spy.DataType.float16,
+            num_hidden_layers=3,
+            input_width=encoding.fan_out,
+            hidden_width=32,
+            output_width=3,
+            hidden_act=LeakyReLUAct(),
+            output_act=SigmoidAct(),
+        ),
     )
 
     # We're not limited to predefined modules - for example, try using the custom
@@ -71,27 +87,29 @@ def training_main():
     # Now take the working model and scale up the number of weights by adding another layer
     larger_mlp = ModuleChain(
         encoding,
-        TrainableMLP(device, spy.DataType.float16,
-                     num_hidden_layers=4,
-                     input_width=encoding.fan_out,
-                     hidden_width=32,
-                     output_width=3,
-                     hidden_act=LeakyReLUAct(),
-                     output_act=activation)
+        TrainableMLP(
+            device,
+            spy.DataType.float16,
+            num_hidden_layers=4,
+            input_width=encoding.fan_out,
+            hidden_width=32,
+            output_width=3,
+            hidden_act=LeakyReLUAct(),
+            output_act=activation,
+        ),
     )
 
     # Make a list of models to be optimized so we can compare them
-    models : list[tuple[str, CoopVecModule]] = [
+    models: list[tuple[str, CoopVecModule]] = [
         ("BasicMLP", basic_mlp),
         ("FrequencyEncoding", mlp_with_encoding),
         ("MoreWeights", larger_mlp),
     ]
-    
 
     texture_loader = spy.TextureLoader(device)
-    target_tex = texture_loader.load_texture(SAMPLE_DIR / "nvidia-logo.png", {
-        "load_as_srgb": False
-    })
+    target_tex = texture_loader.load_texture(
+        SAMPLE_DIR / "nvidia-logo.png", {"load_as_srgb": False}
+    )
 
     module = spy.Module.load_from_file(device, "SlangpyTraining.slang")
 
@@ -122,14 +140,20 @@ def training_main():
     vis_resolution = 256
     span = np.linspace(0, 1, vis_resolution, dtype=np.float32)
     vis_uvs_np = np.stack(np.broadcast_arrays(span[None, :], span[:, None]), axis=2)
-    vis_uvs = spy.NDBuffer(device, module.float2.as_struct(), shape=(vis_resolution, vis_resolution))
+    vis_uvs = spy.NDBuffer(
+        device, module.float2.as_struct(), shape=(vis_resolution, vis_resolution)
+    )
     vis_uvs.copy_from_numpy(vis_uvs_np)
 
     for model_name, model in models:
         print(f"Training model {model_name}")
 
-        assert len(model.parameters()) == 1, "Only one set of parameters is supported in this sample"
-        assert model.fan_in == 2 and model.fan_out == 3, "Model must have 2 inputs (UV) and 3 outputs (RGB)"
+        assert len(model.parameters()) == 1, (
+            "Only one set of parameters is supported in this sample"
+        )
+        assert model.fan_in == 2 and model.fan_out == 3, (
+            "Model must have 2 inputs (UV) and 3 outputs (RGB)"
+        )
 
         ##
         ## Set up optimizer and specialize the slang functions to our model
@@ -147,7 +171,7 @@ def training_main():
             "paramH": parameters,
             "grad": grads,
             "learningRate": learning_rate,
-            "gradScale": grad_scale
+            "gradScale": grad_scale,
         }
         num_params = parameters.shape[0]
 
@@ -155,7 +179,6 @@ def training_main():
         optimizer_step = module.OptimizerStep
         train_texture = module[f"TrainTexture<{model.type_name}, {loss_name} >"]
         eval_model = module[f"EvalModel<{model.type_name} >"]
-        eval_loss = module[f"EvalLoss<{loss_name} >"]
 
         # Begin main training loop
         iteration = 1
@@ -163,14 +186,16 @@ def training_main():
             start = time.time()
 
             cmd = device.create_command_encoder()
-            #cmd.begin_compute_pass()
+            # cmd.begin_compute_pass()
             # Each batch is submitted to a command buffer
             for batch in range(num_batches_per_epoch):
                 # Compute gradients
                 train_texture.append_to(cmd, model, rng, target_tex, loss_scale)
                 # Do one parameter optimization step using those gradients
-                optimizer_step.append_to(cmd, idx=grid((num_params, )), iteration=iteration, **optimizer_state)
-                #optimizer_step.append_to(cmd, idx=spy.call_id((num_params, )), iteration=iteration, moments1=optimizer_state["moments1"])
+                optimizer_step.append_to(
+                    cmd, idx=grid((num_params,)), iteration=iteration, **optimizer_state
+                )
+                # optimizer_step.append_to(cmd, idx=spy.call_id((num_params, )), iteration=iteration, moments1=optimizer_state["moments1"])
                 iteration += 1
 
             device.submit_command_buffer(cmd.finish())
@@ -181,23 +206,27 @@ def training_main():
             elapsed = end - start
             num_samples_per_epoch = math.prod(batch_shape) * num_batches_per_epoch
             progress = (num_samples_per_epoch * (epoch + 1)) // 1000000
-            info = (f"Epoch {epoch + 1} complete, "
-                    f"{progress}/{sample_target // 1000000} MSamples: "
-                    f"Time: {elapsed:.3f}s "
-                    f"Throughput: {num_samples_per_epoch / elapsed * 1e-6:.2f} MSamples/s")
+            info = (
+                f"Epoch {epoch + 1} complete, "
+                f"{progress}/{sample_target // 1000000} MSamples: "
+                f"Time: {elapsed:.3f}s "
+                f"Throughput: {num_samples_per_epoch / elapsed * 1e-6:.2f} MSamples/s"
+            )
             print(info)
 
         print("Training complete!")
 
         # Evaluate the trained model and write out an image
         prediction = eval_model(model, vis_uvs, _result=np.ndarray)
-        Image.fromarray((prediction * 255).astype(np.uint8)).save(OUTPUT_DIR / f"SlangpyTraining-{model_name}.png")
+        Image.fromarray((prediction * 255).astype(np.uint8)).save(
+            OUTPUT_DIR / f"SlangpyTraining-{model_name}.png"
+        )
 
         # strore the trained model weights as JSON for later use
         model_dict = model.serialize()
         with open(OUTPUT_DIR / f"SlangpyTraining-{model_name}-weights.json", "w") as f:
             f.write(json.dumps(model_dict, indent=4))
-    
+
 
 if __name__ == "__main__":
     training_main()

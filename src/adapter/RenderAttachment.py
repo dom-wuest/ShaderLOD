@@ -1,7 +1,8 @@
 from slangpy import ShaderCursor
 
+
 class RenderAttachment:
-    """Interface for any attachables to a render pass, 
+    """Interface for any attachables to a render pass,
     e.g. buffers, textures, neural networks, etc."""
 
     def attach(self, cursor: ShaderCursor):

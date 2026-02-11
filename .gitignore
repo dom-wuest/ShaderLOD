@@ -32,7 +32,6 @@ env/
 .uv/
 
 # IDEs
-.vscode/
 .idea/
 *.swp
 *.swo
@@ -72,6 +71,4 @@ output/
 *_autogen.h
 
 # Allow specific files 
-#(VSCode settings)
-!.vscode/settings.json
 !samples/SlangpyTraining/nvidia-logo.png

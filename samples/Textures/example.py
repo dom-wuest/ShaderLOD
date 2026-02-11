@@ -6,24 +6,27 @@ from renderer.Windowed import WindowedApp
 from renderer.Renderer import FragmentRenderer
 from renderer.Texture import Texture2D, TextureSamplerConfig, TextureAttachment
 
+from common.DeviceUtils import create_spy_device
+
+
 def main():
     """Main entry point for windowed example."""
     # Get the sample shader path
     sample_dir = Path(__file__).parent
     shader_path = sample_dir / "texture_sample.slang"
-    
+
     if not shader_path.exists():
         raise FileNotFoundError(f"Shader not found: {shader_path}")
-    
+
     # Create device
-    device = spy.create_device(
+    device = create_spy_device(
+        __file__,
         enable_debug_layers=False,
-        include_paths=[sample_dir],
     )
-    
+
     # Create window
     window = spy.Window(width=1280, height=720, resizable=False)
-    
+
     # Create renderer
     renderer = FragmentRenderer(
         device=device,
@@ -40,7 +43,7 @@ def main():
     )
 
     renderer.attach(TextureAttachment(channel0, 0))
-    
+
     # Create windowed app and run
     app = WindowedApp(device, window, renderer, title_pattern="Texture Sample - {} FPS")
     app.run()

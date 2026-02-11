@@ -15,7 +15,7 @@ ByteAddressBuffer weights;
 
 float3 evalModel(float2 uv)
 {
-    // Auto-generated defines from texture-training.py
+    // Auto-generated defines from SlangpyTraining.py
     MODEL_TYPE model = MODEL_INITIALIZER;
     let inputParams = rtxns::CoopVecFromVector<VECTOR_FORMAT>(uv);
 
