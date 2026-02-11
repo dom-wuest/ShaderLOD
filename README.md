@@ -1,5 +1,31 @@
 # MA - Learned Surrogates For Shader Subroutines
 
+## Setup
+
+### Requirements
+- **uv package manager** - This project uses [uv](https://docs.astral.sh/uv/) for Python package management
+- **GPU with Cooperative Vector Extension support** - Required for running neural shader operations
+
+### Dependencies
+This project requires Python 3.10 or higher and the following dependencies:
+- `imageio>=2.37.2`
+- `imageio-ffmpeg>=0.6.0`
+- `matplotlib>=3.10.8`
+- `numpy>=2.2.6`
+- `pillow>=12.1.0`
+- `slangpy==0.38.1`
+
+### Environment Sync
+To set up the development environment, run:
+```bash
+uv sync
+```
+
+This will create a virtual environment and install all required dependencies as specified in `pyproject.toml`.
+
+## Documentation
+For detailed examples, see [docs/samples.md](docs/samples.md).
+
 ## License
 For more information see [LICENSE](LICENSE).
 
