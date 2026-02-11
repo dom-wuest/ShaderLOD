@@ -67,6 +67,9 @@ htmlcov/
 *.mp4
 output/
 
+# wandb
+wandb/
+
 # Generated files
 *_autogen.h
 
