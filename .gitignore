@@ -75,3 +75,4 @@ wandb/
 
 # Allow specific files 
 !samples/SlangpyTraining/nvidia-logo.png
+!experiments/ContextReuseBenchmark/context_reuse_target.jpg
