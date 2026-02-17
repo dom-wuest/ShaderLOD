@@ -4,10 +4,10 @@ from pathlib import Path
 
 from adapter.RenderAttachment import RenderAttachment
 
-TRAIN_BUFFER_SHADER_PATH = Path(__file__).parent / "shaders"
+TRAINING_BUFFER_SHADER_PATH = Path(__file__).parent / "shaders"
 
 
-class TrainBuffer:
+class TrainingBuffer:
     def __init__(
         self, device: spy.Device, dtype: spy.DataType, elem_size: int, num_elems: int
     ):
@@ -58,7 +58,7 @@ class TrainBuffer:
     def type_name(self) -> str:
         """Get the Slang type name for the elements stored in the training buffer."""
         dtype_name = "half" if self.dtype == spy.DataType.float16 else "float"
-        return f"TrainBuffer<{dtype_name}, {self.elem_size}>"
+        return f"TrainingBuffer<{dtype_name}, {self.elem_size}>"
 
     def get_this(self):
         return {
@@ -68,10 +68,10 @@ class TrainBuffer:
         }
 
 
-class TrainBufferAttachment(RenderAttachment):
+class TrainingBufferAttachment(RenderAttachment):
     """Render attachment that manages a training buffer and its associated counter."""
 
-    def __init__(self, training_buffer: TrainBuffer, name_prefix: str = "tb"):
+    def __init__(self, training_buffer: TrainingBuffer, name_prefix: str = "tb"):
         self.training_buffer = training_buffer
         self.name_prefix = name_prefix
 

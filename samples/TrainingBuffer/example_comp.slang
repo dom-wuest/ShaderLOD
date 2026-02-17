@@ -1,7 +1,7 @@
 import slangpy;
-__exported import TrainBuffer;
+__exported import TrainingBuffer;
 
-void DrawToTexture(RWTexture2D<float4> outputTex, TrainBuffer<float, 5> trainBuf, uint index) {
+void DrawToTexture(RWTexture2D<float4> outputTex, TrainingBuffer<float, 5> trainBuf, uint index) {
     var data = trainBuf.get(index);
     var uv = float2(data[0], data[1]);
     var color = float3(data[2], data[3], data[4]);
@@ -12,12 +12,12 @@ void DrawToTexture(RWTexture2D<float4> outputTex, TrainBuffer<float, 5> trainBuf
     outputTex.Store(pixelCoord, float4(color, 1.0));
 }
 
-float2 GetElem(TrainBuffer<float, 5> trainBuf, uint index) {
+float2 GetElem(TrainingBuffer<float, 5> trainBuf, uint index) {
     var data = trainBuf.get(index);
     return float2(data[0], data[1]);
 }
 
-float3 GetColor(TrainBuffer<float, 5> trainBuf, uint index) {
+float3 GetColor(TrainingBuffer<float, 5> trainBuf, uint index) {
     var data = trainBuf.get(index);
     return float3(data[2], data[3], data[4]);
 }

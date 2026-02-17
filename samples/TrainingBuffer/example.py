@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 
 from renderer.Renderer import FragmentRenderer
 from renderer.Headless import HeadlessApp
-from train_buffer.TrainBuffer import TrainBuffer, TrainBufferAttachment
+from training_buffer.TrainingBuffer import TrainingBuffer, TrainingBufferAttachment
 
 from common.DeviceUtils import create_spy_device
 
@@ -37,10 +37,10 @@ def main():
         height=512,
     )
 
-    trainBuf = TrainBuffer(
+    trainBuf = TrainingBuffer(
         device, dtype=spy.DataType.float32, num_elems=1024 * 1024, elem_size=5
     )
-    renderer.attach(TrainBufferAttachment(trainBuf, "tb"))
+    renderer.attach(TrainingBufferAttachment(trainBuf, "tb"))
 
     # Create headless renderer
     headless = HeadlessApp(device, renderer)

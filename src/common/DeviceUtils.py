@@ -13,10 +13,10 @@ def create_spy_device(caller_file, **kwargs):
 
         include_paths.append(RTXNS_SHADER_DIR)
 
-    if "rtxns.TrainBuffer" in sys.modules:
-        from train_buffer.TrainBuffer import TRAIN_BUFFER_SHADER_PATH
+    if "training_buffer.TrainingBuffer" in sys.modules:
+        from training_buffer.TrainingBuffer import TRAINING_BUFFER_SHADER_PATH
 
-        include_paths.append(TRAIN_BUFFER_SHADER_PATH)
+        include_paths.append(TRAINING_BUFFER_SHADER_PATH)
 
     # Merge with any user-provided include paths
     if "include_paths" in kwargs:

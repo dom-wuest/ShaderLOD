@@ -1,4 +1,4 @@
-struct TrainBuffer<T : __BuiltinFloatingPointType, let N : int> {
+struct TrainingBuffer<T : __BuiltinFloatingPointType, let N : int> {
     RWStructuredBuffer<T> data;
     RWByteAddressBuffer counter;
     uint maxEntries;
