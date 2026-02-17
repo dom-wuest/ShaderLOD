@@ -193,19 +193,45 @@ class FragmentRenderer:
                 raise ValueError("Shader does not have expected 'pc' field for shader constants")
             
             pc_struct = cursor["pc"]
-            # If uniforms are provided, bind them (placeholder for future expansion)
+            # If uniforms are provided, bind them to matching fields in pc.
             if uniforms:
                 for name, value in uniforms.items():
-                    if name == "iResolution" and pc_struct.has_field("iResolution"):
-                        pc_struct["iResolution"] = spy.float2(value[0], value[1])
-                    elif name == "iMouse" and pc_struct.has_field("iMouse"):
-                        pc_struct["iMouse"] = spy.float2(value[0], value[1])
-                    elif name == "iFrame" and pc_struct.has_field("iFrame"):
-                        pc_struct["iFrame"] = int(value)
-                    elif name == "iTime" and pc_struct.has_field("iTime"):
-                        pc_struct["iTime"] = float(value)
-                    else:
+                    if not pc_struct.has_field(name):
                         raise ValueError(f"Unknown uniform: {name}")
+
+                    if isinstance(value, (tuple, list)):
+                        if len(value) == 2:
+                            pc_struct[name] = spy.float2(float(value[0]), float(value[1]))
+                        elif len(value) == 3:
+                            pc_struct[name] = spy.float3(
+                                float(value[0]), float(value[1]), float(value[2])
+                            )
+                        elif len(value) == 4:
+                            pc_struct[name] = spy.float4(
+                                float(value[0]),
+                                float(value[1]),
+                                float(value[2]),
+                                float(value[3]),
+                            )
+                        else:
+                            raise ValueError(
+                                f"Unsupported uniform vector length for '{name}': {len(value)}"
+                            )
+                    elif hasattr(value, "x") and hasattr(value, "y"):
+                        # Support slangpy vector types (e.g. spy.float2) used by existing apps.
+                        pc_struct[name] = spy.float2(float(value.x), float(value.y))
+                    elif isinstance(value, bool):
+                        pc_struct[name] = int(value)
+                    elif isinstance(value, int):
+                        pc_struct[name] = int(value)
+                    elif isinstance(value, float):
+                        pc_struct[name] = float(value)
+                    elif isinstance(value, np.generic):
+                        pc_struct[name] = float(value.item())
+                    else:
+                        raise ValueError(
+                            f"Unsupported uniform type for '{name}': {type(value).__name__}"
+                        )
 
             # Bind all configured attachments (e.g., textures, buffers, ...)
             for attachment in self.attachments:

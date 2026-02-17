@@ -1,0 +1,34 @@
+struct PC {
+    float2 iResolution;
+    float2 iMouse;
+    float iTime;
+    int iFrame;
+};
+ConstantBuffer<PC> pc;
+
+struct VertexOutput {
+    float4 position : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+[shader("vertex")]
+VertexOutput vertex_main(float2 position: POSITION) {
+    VertexOutput output;
+    output.position = float4(position, 0.0, 1.0);
+    output.uv = position * 0.5 + 0.5;
+    return output;
+}
+
+float3 synthetic_signal(float2 uv, float timeValue)
+{
+    float r = 0.5 + 0.5 * sin(6.28318 * (uv.x + 0.25 * timeValue));
+    float g = 0.5 + 0.5 * cos(6.28318 * (uv.y + 0.17 * timeValue));
+    float b = 0.5 + 0.5 * sin(6.28318 * (uv.x + uv.y + 0.12 * timeValue));
+    return saturate(float3(r, g, b));
+}
+
+[shader("fragment")]
+float4 fragment_main(VertexOutput input) : SV_TARGET {
+    float3 color = synthetic_signal(input.uv, pc.iTime);
+    return float4(color, 1.0);
+}

@@ -31,7 +31,6 @@ VertexOutput vertex_main(float2 position: POSITION) {
     VertexOutput output;
     output.position = float4(position, 0.0, 1.0);
     output.uv = position * 0.5 + 0.5;
-    output.uv.y = 1.0 - output.uv.y;
     return output;
 }
 
