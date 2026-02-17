@@ -5,7 +5,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, cast
 
 import numpy as np
 import slangpy as spy
@@ -22,6 +22,9 @@ TRAINING_LOOP_SHADER_PATH = Path(__file__).parent / "shaders" / "training.slang"
 class LearningRateScheduler(Protocol):
     def get_learning_rate(self, optimizer_step: int) -> float:
         """Return the learning rate for the given 1-based optimizer step."""
+        raise NotImplementedError(
+            "LearningRateScheduler must implement get_learning_rate(...)"
+        )
 
 
 class UniformSamplingStrategy(Protocol):
@@ -29,6 +32,9 @@ class UniformSamplingStrategy(Protocol):
         self, *, phase: str, epoch: int, render_index: int
     ) -> dict[str, Any]:
         """Return renderer uniforms for collecting one render pass of samples."""
+        raise NotImplementedError(
+            "UniformSamplingStrategy must implement sample_uniforms(...)"
+        )
 
 
 class EarlyStoppingCriterion(Protocol):
@@ -41,6 +47,9 @@ class EarlyStoppingCriterion(Protocol):
         validation_loss: float,
     ) -> "EarlyStoppingDecision":
         """Decide whether training should stop at the end of the current epoch."""
+        raise NotImplementedError(
+            "EarlyStoppingCriterion must implement should_stop(...)"
+        )
 
 
 @dataclass
@@ -150,7 +159,7 @@ class TrainingLoopResult:
     final_train_loss: float
     final_validation_loss: float
     total_duration_s: float
-    history: list[dict[str, float | int | str]]
+    history: list[dict[str, Any]]
 
 
 @dataclass
@@ -172,7 +181,12 @@ def _resolve_learning_rate(
 ) -> float:
     if hasattr(scheduler, "get_learning_rate"):
         return float(scheduler.get_learning_rate(optimizer_step))
-    return float(scheduler(optimizer_step))
+    if callable(scheduler):
+        scheduler_fn = cast(Callable[[int], float], scheduler)
+        return float(scheduler_fn(optimizer_step))
+    raise TypeError(
+        "learning_rate_scheduler must define get_learning_rate(...) or be callable"
+    )
 
 
 def _sample_uniforms(
@@ -191,7 +205,12 @@ def _sample_uniforms(
             render_index=render_index,
         )
     else:
-        uniforms = strategy(phase=phase, epoch=epoch, render_index=render_index)
+        if not callable(strategy):
+            raise TypeError(
+                "Uniform sampling strategy must define sample_uniforms(...) or be callable."
+            )
+        strategy_fn = cast(Callable[..., dict[str, Any]], strategy)
+        uniforms = strategy_fn(phase=phase, epoch=epoch, render_index=render_index)
 
     if uniforms is None:
         return {}
@@ -218,7 +237,12 @@ def _resolve_early_stopping(
             validation_loss=validation_loss,
         )
     else:
-        result = criteria(
+        if not callable(criteria):
+            raise TypeError(
+                "Early stopping criteria must define should_stop(...) or be callable."
+            )
+        criteria_fn = cast(Callable[..., Any], criteria)
+        result = criteria_fn(
             epoch=epoch,
             optimizer_step=optimizer_step,
             train_loss=train_loss,
@@ -238,6 +262,18 @@ def _resolve_early_stopping(
     return EarlyStoppingDecision(bool(result), "")
 
 
+def _to_json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 def _collect_samples(
     *,
     renderer: FragmentRenderer,
@@ -250,12 +286,13 @@ def _collect_samples(
     epoch: int,
     start_render_index: int,
     max_renders: int,
-) -> tuple[int, int, float]:
+) -> tuple[int, int, float, list[dict[str, Any]]]:
     target_buffer.clear()
 
     render_index = start_render_index
     renders_used = 0
     start = time.time()
+    uniforms_used: list[dict[str, Any]] = []
 
     while _safe_count(target_buffer) < target_count:
         if renders_used >= max_renders:
@@ -271,13 +308,14 @@ def _collect_samples(
             epoch=epoch,
             render_index=render_index,
         )
+        uniforms_used.append(uniforms)
         renderer.render(uniforms)
 
         render_index += 1
         renders_used += 1
 
     duration_s = time.time() - start
-    return render_index, renders_used, duration_s
+    return render_index, renders_used, duration_s, uniforms_used
 
 
 def _build_epoch_indices(
@@ -449,10 +487,7 @@ def train_model(
     for parameter, gradient in zip(model.parameters(), model.gradients()):
         param_float = training_module.ConvertToFloat(parameter)
         shape = parameter.shape
-        if hasattr(shape, "as_list"):
-            num_params = int(np.prod(shape.as_list()))
-        else:
-            num_params = int(np.prod(tuple(shape)))
+        num_params = int(np.prod(shape.as_list()))
         optimizer_states.append(
             _OptimizerState(
                 moments1=spy.NDBuffer.zeros_like(param_float),
@@ -500,7 +535,7 @@ def train_model(
     epoch = 0
     finish_reason = "max_iter"
     early_stop_detail = ""
-    history: list[dict[str, float | int | str]] = []
+    history: list[dict[str, Any]] = []
     final_train_loss = float("nan")
     final_validation_loss = float("nan")
 
@@ -510,17 +545,20 @@ def train_model(
 
     renderer.attach(validation_attachment)
     try:
-        validation_render_index, validation_renders, validation_collect_duration_s = (
-            _collect_samples(
-                renderer=renderer,
-                target_buffer=validation_buffer,
-                target_count=validation_samples,
-                uniform_sampling_strategy=uniform_sampling_strategy,
-                phase="validation",
-                epoch=0,
-                start_render_index=validation_render_index,
-                max_renders=config.max_sample_collection_renders,
-            )
+        (
+            validation_render_index,
+            validation_renders,
+            validation_collect_duration_s,
+            validation_uniforms_used,
+        ) = _collect_samples(
+            renderer=renderer,
+            target_buffer=validation_buffer,
+            target_count=validation_samples,
+            uniform_sampling_strategy=uniform_sampling_strategy,
+            phase="validation",
+            epoch=0,
+            start_render_index=validation_render_index,
+            max_renders=config.max_sample_collection_renders,
         )
     finally:
         renderer.detach(validation_attachment)
@@ -531,6 +569,17 @@ def train_model(
             f"Collected only {validation_count}/{validation_samples} validation samples"
         )
 
+    run.log(
+        {
+            "train/epoch": 0,
+            "validation/sample_collection_duration_s": validation_collect_duration_s,
+            "validation/sample_collection_renders": validation_renders,
+            "validation/sample_collection_uniforms": _to_json_safe(
+                validation_uniforms_used
+            ),
+        }
+    )
+
     renderer.attach(train_attachment)
     initial_artifact_logged = not config.log_initial_dataset_artifact
 
@@ -539,17 +588,20 @@ def train_model(
             epoch += 1
             epoch_start = time.time()
 
-            training_render_index, train_renders, train_collect_duration_s = (
-                _collect_samples(
-                    renderer=renderer,
-                    target_buffer=train_buffer,
-                    target_count=config.samples_per_epoch,
-                    uniform_sampling_strategy=uniform_sampling_strategy,
-                    phase="train",
-                    epoch=epoch,
-                    start_render_index=training_render_index,
-                    max_renders=config.max_sample_collection_renders,
-                )
+            (
+                training_render_index,
+                train_renders,
+                train_collect_duration_s,
+                train_uniforms_used,
+            ) = _collect_samples(
+                renderer=renderer,
+                target_buffer=train_buffer,
+                target_count=config.samples_per_epoch,
+                uniform_sampling_strategy=uniform_sampling_strategy,
+                phase="train",
+                epoch=epoch,
+                start_render_index=training_render_index,
+                max_renders=config.max_sample_collection_renders,
             )
 
             train_count = _safe_count(train_buffer)
@@ -663,12 +715,14 @@ def train_model(
                 "train/sample_collection_duration_s": train_collect_duration_s,
                 "train/training_duration_s": train_duration_s,
                 "train/sample_collection_renders": train_renders,
+                "train/sample_collection_uniforms": _to_json_safe(train_uniforms_used),
                 "validation/loss": validation_loss,
                 "validation/num_samples": validation_samples,
                 "validation/duration_s": validation_duration_s,
             }
             run.log(epoch_log)
             history.append(epoch_log)
+            train_buffer.clear()
 
             if math.isnan(train_loss) or math.isnan(validation_loss):
                 finish_reason = "NaN"

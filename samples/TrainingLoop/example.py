@@ -1,10 +1,14 @@
+import json
 from pathlib import Path
 
 import slangpy as spy
 import wandb
 
+from adapter.NeuralAttachment import NeuralAttachment
 from common.DeviceUtils import create_spy_device
 from renderer.Renderer import FragmentRenderer
+from renderer.Windowed import WindowedApp
+from rtxns.NeuralModules import InferenceModule
 from rtxns.NeuralModules import (
     FrequencyEncoding,
     LeakyReLUAct,
@@ -23,6 +27,8 @@ from training_loop.training import (
 
 def main() -> None:
     sample_dir = Path(__file__).parent
+    output_dir = sample_dir.parent.parent / "output"
+    output_dir.mkdir(exist_ok=True)
 
     device = create_spy_device(
         __file__,
@@ -105,6 +111,41 @@ def main() -> None:
         print(f"Final training loss: {result.final_train_loss:.6f}")
         print(f"Final validation loss: {result.final_validation_loss:.6f}")
         print(f"Duration (s): {result.total_duration_s:.3f}")
+
+    model_dict = model.serialize()
+    model_json_path = output_dir / "TrainingLoop-weights.json"
+    with open(model_json_path, "w", encoding="utf-8") as f:
+        json.dump(model_dict, f, indent=4)
+    print(f"Saved trained model weights to: {model_json_path}")
+
+    inference_model = InferenceModule(device, model_dict)
+    defines = [
+        ("MODEL_TYPE", f"{inference_model.inference_type_name}"),
+        ("MODEL_INITIALIZER", f"{inference_model.get_initializer()}"),
+        ("VECTOR_FORMAT", inference_model.elem_name),
+    ]
+    initializer_header = sample_dir / "model_initializer_autogen.h"
+    with open(initializer_header, "w", encoding="utf-8") as f:
+        for key, value in defines:
+            f.write(f"#define {key} {value}\n")
+    print(f"Saved inference initializer header to: {initializer_header}")
+
+    window = spy.Window(width=1024, height=1024, resizable=True)
+    inference_renderer = FragmentRenderer(
+        device=device,
+        slang_path=sample_dir / "inference_view.slang",
+        width=window.width,
+        height=window.height,
+    )
+    inference_renderer.attach(NeuralAttachment(inference_model, buffer_name="weights"))
+
+    app = WindowedApp(
+        device,
+        window,
+        inference_renderer,
+        title_pattern="TrainingLoop Inference - {} FPS",
+    )
+    app.run()
 
 
 if __name__ == "__main__":

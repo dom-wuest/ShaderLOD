@@ -21,9 +21,13 @@ Current implementation assumptions:
 | `train/sample_collection_duration_s` | float | Time spent rendering training samples into the training buffer. |
 | `train/training_duration_s` | float | Time spent running optimization batches only. |
 | `train/sample_collection_renders` | int | Number of `renderer.render(...)` calls used to fill the training buffer for the epoch. |
+| `train/sample_collection_uniforms` | list[dict] | Uniform dictionaries used for each render call while collecting training samples in that epoch. |
 | `validation/loss` | float | Mean validation loss on the fixed validation buffer. |
 | `validation/num_samples` | int | Number of validation samples used to compute validation loss. |
 | `validation/duration_s` | float | Time spent computing validation loss. |
+| `validation/sample_collection_duration_s` | float | Logged at `train/epoch = 0`; time spent collecting the fixed validation dataset. |
+| `validation/sample_collection_renders` | int | Logged at `train/epoch = 0`; number of render calls used for validation dataset collection. |
+| `validation/sample_collection_uniforms` | list[dict] | Logged at `train/epoch = 0`; uniforms used for each validation collection render call. |
 
 ## Run summary (`run.summary`)
 
