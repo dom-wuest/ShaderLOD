@@ -23,6 +23,19 @@ uv sync
 
 This will create a virtual environment and install all required dependencies as specified in `pyproject.toml`.
 
+### Jupyter Notebook Output Stripping
+This project uses [`nbstripout`](https://github.com/kynan/nbstripout) to automatically remove cell outputs from Jupyter notebooks before committing to Git, keeping notebook files small and diffs readable.
+
+After cloning or on a new machine, run:
+```bash
+nbstripout --install --attributes .gitattributes
+```
+
+To manually clean outputs from all notebooks:
+```bash
+nbstripout **/*.ipynb
+```
+
 ## Documentation
 For detailed examples, see [docs/samples.md](docs/samples.md).
 
