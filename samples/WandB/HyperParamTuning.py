@@ -12,21 +12,14 @@ import slangpy as spy
 from slangpy.experimental.gridarg import grid
 
 import numpy as np
-import json
 import math
 import time
 from pathlib import Path
-from PIL import Image
 
 from rtxns.NeuralModules import (
-    CoopVecModule,
     TrainableMLP,
-    FrequencyEncoding,
-    ModuleChain,
 )
 from rtxns.NeuralModules import (
-    NoneAct,
-    ReLUAct,
     LeakyReLUAct,
     SigmoidAct,
 )
@@ -35,12 +28,14 @@ from common.DeviceUtils import create_spy_device
 
 
 # 1: Define objective/training function
-def objective(config):
+def objective(run: wandb.Run):
     SAMPLE_DIR = Path(__file__).parent
     OUTPUT_DIR = SAMPLE_DIR.parent.parent / "output"
 
     # create output directory if it doesn't exist
     OUTPUT_DIR.mkdir(exist_ok=True)
+
+    config = run.config
 
     # Create device, the function automatically detects which modules are
     # imported and adds their shader directories to the include path,
@@ -75,11 +70,11 @@ def objective(config):
     ## for faster feedback.
     ##
     batch_shape = (256, 256)
-    learning_rate = 0.005
+    learning_rate = config.lr
     grad_scale = 128.0
     loss_scale = grad_scale / math.prod(batch_shape)
 
-    sample_target = 1000000000
+    sample_target = config.num_samples_b * 1000000000
     num_batches_per_epoch = 5000
     num_epochs = sample_target // (num_batches_per_epoch * math.prod(batch_shape))
 
@@ -175,7 +170,7 @@ def objective(config):
         )
         info += f" Loss: {loss_val:.3f}"
         print(info)
-        # wandb.log({"loss": loss_val, "epoch": epoch + 1})
+        run.log({"train-loss": loss_val, "epoch": epoch + 1, "train-time": elapsed})
 
     print("Training complete!")
     return loss_val
@@ -193,22 +188,24 @@ def objective(config):
 
 
 def main():
-    with wandb.init(project="ma-lsfss") as run:
-        score = objective(run.config)
+    with wandb.init(project="ma-lsfss", tags=["sample-hyp", "bayes"]) as run:
+        score = objective(run)
         run.log({"score": score})
 
 
 # 2: Define the search space
 sweep_configuration = {
-    "method": "random",
+    "method": "bayes",
     "metric": {"goal": "minimize", "name": "score"},
     "parameters": {
         "num_hidden_layers": {"values": [1, 2, 3, 4, 5]},
         "hidden_width": {"values": [16, 32, 64]},
+        "num_samples_b": {"max": 10, "min": 1},
+        "lr": {"max": 0.1, "min": 0.001},
     },
 }
 
 # 3: Start the sweep
 sweep_id = wandb.sweep(sweep=sweep_configuration, project="ma-lsfss")
 
-wandb.agent(sweep_id, function=main, count=10)
+wandb.agent(sweep_id, function=main, count=15)
