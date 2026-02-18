@@ -23,6 +23,18 @@ uv sync
 
 This will create a virtual environment and install all required dependencies as specified in `pyproject.toml`.
 
+### VS Code Setup
+Use the OS-specific workspace file so IntelliSense picks the correct virtual environment automatically:
+
+- Windows: open `project.windows.code-workspace`
+- Linux: open `project.linux.code-workspace`
+
+Recommended VS Code extensions:
+
+- Python (`ms-python.python`)
+- Slang language (`shader-slang.slang-language-extension`)
+- Ruff (`charliermarsh.ruff`)
+
 ### Jupyter Notebook Output Stripping
 This project uses [`nbstripout`](https://github.com/kynan/nbstripout) to automatically remove cell outputs from Jupyter notebooks before committing to Git, keeping notebook files small and diffs readable.
 
