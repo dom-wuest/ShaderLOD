@@ -36,7 +36,9 @@ def get_slang_context(sample_dir):
 
     # Create device once (or per run), and load long-lived module resources.
     device = create_spy_device(
-        __file__,
+        include_paths=[
+            sample_dir
+        ],  # Ensure the sample directory is in the include path for loading modules
         enable_debug_layers=False,
         enable_compilation_reports=False,
     )

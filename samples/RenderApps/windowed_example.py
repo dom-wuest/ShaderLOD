@@ -24,7 +24,7 @@ def main():
 
     # Create device
     device = create_spy_device(
-        __file__,
+        include_paths=[sample_dir],
         enable_debug_layers=False,
     )
 

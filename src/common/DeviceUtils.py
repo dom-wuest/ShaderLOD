@@ -3,24 +3,53 @@ from pathlib import Path
 import slangpy as spy
 
 
-def create_spy_device(caller_file, **kwargs):
-    """Create a slangpy device with automatically detected include paths."""
-    include_paths = [Path(caller_file).parent]
+def create_spy_device(
+    include_paths: list[str] = [],
+    enable_debug_layers=False,
+    label="",
+    enable_compilation_reports=False,
+):
+    """Create a slangpy device with common settings and auto-detected include paths from imported modules.
+
+    Args:
+        include_paths: List of paths to include in compiler search.
+        enable_debug_layers: Enable debug layers. Defaults to False.
+        label: Device label. Defaults to empty string.
+        enable_compilation_reports: Enable compilation reports. Defaults to False.
+    """
+
+    spy_dir = Path(spy.__file__).parent / "slang"
+
+    auto_include_paths = include_paths + [spy_dir]
 
     # Auto-detect shader directories from imported modules
     if "rtxns.NeuralModules" in sys.modules:
         from rtxns.NeuralModules import RTXNS_SHADER_DIR
 
-        include_paths.append(RTXNS_SHADER_DIR)
+        if RTXNS_SHADER_DIR not in auto_include_paths:
+            auto_include_paths.append(RTXNS_SHADER_DIR)
 
     if "training_buffer.TrainingBuffer" in sys.modules:
         from training_buffer.TrainingBuffer import TRAINING_BUFFER_SHADER_PATH
 
-        include_paths.append(TRAINING_BUFFER_SHADER_PATH)
+        if TRAINING_BUFFER_SHADER_PATH not in auto_include_paths:
+            auto_include_paths.append(TRAINING_BUFFER_SHADER_PATH)
 
-    # Merge with any user-provided include paths
-    if "include_paths" in kwargs:
-        include_paths.extend(kwargs["include_paths"])
+    device = spy.Device(
+        type=spy.DeviceType.vulkan,
+        compiler_options=spy.SlangCompilerOptions(
+            {
+                "include_paths": auto_include_paths,
+                "disable_warnings": [
+                    "41018",  # Overzealous uninitialized-out-parameter warning
+                    "41012",  # Coop vec capability warning
+                ],
+            }
+        ),
+        enable_debug_layers=enable_debug_layers,
+        label=label,
+        enable_compilation_reports=enable_compilation_reports,
+    )
 
-    kwargs["include_paths"] = include_paths
-    return spy.create_device(**kwargs)
+    print("Selected adapter", device.info.adapter_name)
+    return device

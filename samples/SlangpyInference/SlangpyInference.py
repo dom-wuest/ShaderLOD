@@ -25,7 +25,10 @@ def main():
     output_dir = sample_dir.parent.parent / "output"
 
     # Create device
-    device = create_spy_device(__file__, enable_debug_layers=False)
+    device = create_spy_device(
+        include_paths=[sample_dir],
+        enable_debug_layers=False,
+    )
 
     if not shader_path.exists():
         raise FileNotFoundError(f"Shader not found: {shader_path}")
@@ -56,7 +59,7 @@ def main():
             f.write(f"#define {d[0]} {d[1]}\n")
 
     # Create window
-    window = spy.Window(width=1280, height=1280, resizable=False)
+    window = spy.Window(width=1280, height=720, resizable=False)
 
     # Create renderer
     renderer = FragmentRenderer(

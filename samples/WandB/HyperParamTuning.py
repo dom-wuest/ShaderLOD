@@ -38,10 +38,9 @@ def objective(run: wandb.Run):
     config = run.config
 
     # Create device, the function automatically detects which modules are
-    # imported and adds their shader directories to the include path,
-    # along with the __file__ directory of the caller
+    # imported and adds their shader directories to the include path
     device = create_spy_device(
-        __file__,
+        include_paths=[SAMPLE_DIR],
         enable_debug_layers=False,
         enable_compilation_reports=False,
     )

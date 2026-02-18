@@ -25,7 +25,9 @@ def main():
 
     # Create device
     device = create_spy_device(
-        __file__,
+        include_paths=[
+            sample_dir
+        ],  # Ensure the sample directory is in the include path for loading modules
         enable_debug_layers=False,
     )
 

@@ -3,9 +3,6 @@ Windowed mode for fragment shader rendering.
 Creates a window and displays the rendered output in real-time.
 """
 
-from pathlib import Path
-from typing import Optional
-
 import slangpy as spy
 
 from .Renderer import FragmentRenderer
@@ -42,7 +39,9 @@ class WindowedApp:
 
         # Create surface for the window
         self.surface = self.device.create_surface(self.window)
-        self.surface.configure(width=self.window.width, height=self.window.height, vsync=False)
+        self.surface.configure(
+            width=self.window.width, height=self.window.height, vsync=False
+        )
 
         # State
         self.running = True
@@ -104,8 +103,10 @@ class WindowedApp:
         return {
             "iTime": self.time,
             "iFrame": self.frame_count,
-            "iResolution": spy.float2(float(self.renderer.width), float(self.renderer.height)),
-            "iMouse": self.mouse_pos
+            "iResolution": spy.float2(
+                float(self.renderer.width), float(self.renderer.height)
+            ),
+            "iMouse": self.mouse_pos,
         }
 
     def run(self):
@@ -161,4 +162,3 @@ class WindowedApp:
     def cleanup(self):
         """Clean up resources."""
         self.renderer.cleanup()
-

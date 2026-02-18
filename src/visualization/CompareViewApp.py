@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
 import slangpy as spy
 
 from renderer.Renderer import FragmentRenderer
+from visualization.TextureBindingAttachment import TextureBindingAttachment
+
+COMPARE_VIEW_SHADER_PATH = Path(__file__).parent / "shaders" / "compare_view.slang"
 
 
 class CompareViewApp:
@@ -27,14 +31,12 @@ class CompareViewApp:
         window: spy.Window,
         reference_renderer: FragmentRenderer,
         mlp_renderer: FragmentRenderer,
-        composite_renderer: FragmentRenderer,
         title_pattern: str = "Compare View - {} FPS",
     ):
         self.device = device
         self.window = window
         self.reference_renderer = reference_renderer
         self.mlp_renderer = mlp_renderer
-        self.composite_renderer = composite_renderer
         self.title_pattern = title_pattern
 
         self.surface = self.device.create_surface(self.window)
@@ -58,6 +60,34 @@ class CompareViewApp:
         self.window.on_keyboard_event = self.on_keyboard_event
         self.window.on_mouse_event = self.on_mouse_event
         self.window.on_resize = self.on_resize
+
+        sampler = device.create_sampler(
+            min_filter=spy.TextureFilteringMode.linear,
+            mag_filter=spy.TextureFilteringMode.linear,
+        )
+
+        self.composite_renderer = FragmentRenderer(
+            device=device,
+            slang_path=COMPARE_VIEW_SHADER_PATH,
+            width=window.width,
+            height=window.height,
+        )
+        self.composite_renderer.attach(
+            TextureBindingAttachment(
+                reference_renderer.render_texture,
+                texture_field="sourceA",
+                sampler_field="sourceA_sampler",
+                sampler=sampler,
+            )
+        )
+        self.composite_renderer.attach(
+            TextureBindingAttachment(
+                mlp_renderer.render_texture,
+                texture_field="sourceB",
+                sampler_field="sourceB_sampler",
+                sampler=sampler,
+            )
+        )
 
     def on_keyboard_event(self, event: spy.KeyboardEvent):
         if event.type != spy.KeyboardEventType.key_press:

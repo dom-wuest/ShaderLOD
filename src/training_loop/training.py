@@ -466,8 +466,9 @@ def train_model(
         raise ValueError("Model parameters() and gradients() sizes do not match")
 
     try:
+        # IMPORTANT: in Slangpy 0.38.1, loading from file requires posix paths even on Windows
         training_module = spy.Module.load_from_file(
-            device, str(TRAINING_LOOP_SHADER_PATH)
+            device, TRAINING_LOOP_SHADER_PATH.as_posix()
         )
     except Exception as exc:
         raise RuntimeError(

@@ -22,7 +22,7 @@ from training_loop.training import (
     TrainingLoopConfig,
     train_model,
 )
-from visualization import COMPARE_VIEW_SHADER_PATH, CompareViewApp, TextureBindingAttachment
+from visualization import CompareViewApp
 
 
 def main() -> None:
@@ -31,7 +31,7 @@ def main() -> None:
     output_dir.mkdir(exist_ok=True)
 
     device = create_spy_device(
-        __file__,
+        include_paths=[sample_dir],
         enable_debug_layers=False,
         enable_compilation_reports=False,
     )
@@ -147,40 +147,11 @@ def main() -> None:
     )
     inference_renderer.attach(NeuralAttachment(inference_model, buffer_name="weights"))
 
-    sampler = device.create_sampler(
-        min_filter=spy.TextureFilteringMode.linear,
-        mag_filter=spy.TextureFilteringMode.linear,
-    )
-
-    compare_renderer = FragmentRenderer(
-        device=device,
-        slang_path=COMPARE_VIEW_SHADER_PATH,
-        width=window.width,
-        height=window.height,
-    )
-    compare_renderer.attach(
-        TextureBindingAttachment(
-            reference_renderer.render_texture,
-            texture_field="sourceA",
-            sampler_field="sourceA_sampler",
-            sampler=sampler,
-        )
-    )
-    compare_renderer.attach(
-        TextureBindingAttachment(
-            inference_renderer.render_texture,
-            texture_field="sourceB",
-            sampler_field="sourceB_sampler",
-            sampler=sampler,
-        )
-    )
-
     app = CompareViewApp(
         device,
         window,
         reference_renderer=reference_renderer,
         mlp_renderer=inference_renderer,
-        composite_renderer=compare_renderer,
         title_pattern="TrainingLoop Compare - {}",
     )
     app.run()

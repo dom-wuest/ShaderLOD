@@ -20,7 +20,7 @@ def main():
 
     # Create device
     device = create_spy_device(
-        __file__,
+        include_paths=[sample_dir],
         enable_debug_layers=False,
     )
 
@@ -37,7 +37,7 @@ def main():
 
     channel0 = Texture2D(
         device,
-        sample_dir.parent / "SlangpyTraining" / "kit-logo.jpg",
+        sample_dir.parent / "SlangpyTraining" / "nvidia-logo.png",
         sampler_config=TextureSamplerConfig(filter="linear", wrap="repeat"),
         vflip=True,
     )
