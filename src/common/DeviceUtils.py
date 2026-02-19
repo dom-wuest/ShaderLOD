@@ -4,7 +4,7 @@ import slangpy as spy
 
 
 def create_spy_device(
-    include_paths: list[str] = [],
+    include_paths: list[Path | str] = [],
     enable_debug_layers=False,
     label="",
     enable_compilation_reports=False,
