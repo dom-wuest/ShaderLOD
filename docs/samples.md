@@ -10,6 +10,14 @@ Demonstrates headless rendering using Slangpy shaders. Renders a simple gradient
 ### windowed_example.py
 Interactive windowed rendering example showing how to display shader output in real-time using the windowed renderer.
 
+### shadertoy_windowed_config.py
+Interactive windowed sample that loads a converted Shadertoy directly from `slangtoys/<id>/shader.json`, auto-selects the `image` pass (`renderpass_<idx>.slang`), and attaches supported inputs (textures/cubemaps/volumes) from `media/`.
+
+Run:
+```bash
+python samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
+```
+
 ## SlangpyTraining
 
 ### SlangpyTraining.py

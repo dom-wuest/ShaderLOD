@@ -49,6 +49,7 @@ class WindowedApp:
         self.frame_count = 0
         self.time = 0.0
         self.mouse_pos = spy.float2(0.0, 0.0)
+        self.mouse_click_pos = spy.float2(0.0, 0.0)
         self.mouse_down = False
 
         # Setup event handlers
@@ -73,11 +74,13 @@ class WindowedApp:
 
     def on_mouse_event(self, event: spy.MouseEvent):
         """Handle mouse events."""
-        if event.type == spy.MouseEventType.move and self.mouse_down:
+        if event.type == spy.MouseEventType.move:
             self.mouse_pos = event.pos
         elif event.type == spy.MouseEventType.button_down:
             if event.button == spy.MouseButton.left:
                 self.mouse_down = True
+                self.mouse_click_pos = event.pos
+                self.mouse_pos = event.pos
         elif event.type == spy.MouseEventType.button_up:
             if event.button == spy.MouseButton.left:
                 self.mouse_down = False
@@ -101,10 +104,15 @@ class WindowedApp:
         return {
             "iTime": self.time,
             "iFrame": self.frame_count,
-            "iResolution": spy.float2(
-                float(self.renderer.width), float(self.renderer.height)
+            "iResolution": spy.float3(
+                float(self.renderer.width), float(self.renderer.height), 1.0
             ),
-            "iMouse": self.mouse_pos,
+            "iMouse": spy.float4(
+                float(self.mouse_pos.x if self.mouse_down else self.mouse_click_pos.x),
+                float(self.mouse_pos.y if self.mouse_down else self.mouse_click_pos.y),
+                float(self.mouse_click_pos.x if self.mouse_down else -abs(self.mouse_click_pos.x)),
+                float(self.mouse_click_pos.y if self.mouse_down else -abs(self.mouse_click_pos.y)),
+            ),
         }
 
     def run(self):

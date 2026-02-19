@@ -51,6 +51,14 @@ nbstripout **/*.ipynb
 ## Documentation
 For detailed examples, see [docs/samples.md](docs/samples.md).
 
+## Shadertoys
+To use Shadertoys in this project, the need to be cross-compiled from GLSL to Slang. We provide a `convert_shadertoy.py` script to do this, see [docs/convert_shadertoys.md](docs/convert_shadertoys.md)
+
+To run a converted Shadertoy interactively from its `shader.json`, use:
+```bash
+python samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
+```
+
 ## License
 For more information see [LICENSE](LICENSE).
 

@@ -60,10 +60,10 @@ class HeadlessApp:
             uniforms = {
                 "iTime": time,
                 "iFrame": frame,
-                "iResolution": spy.float2(
-                    float(self.renderer.width), float(self.renderer.height)
+                "iResolution": spy.float3(
+                    float(self.renderer.width), float(self.renderer.height), 1.0
                 ),
-                "iMouse": spy.float2(0.0, 0.0),
+                "iMouse": spy.float4(0.0, 0.0, 0.0, 0.0),
             }
 
         print(f"Rendering frame {frame} at time {time:.2f}s...")
@@ -98,10 +98,10 @@ class HeadlessApp:
             uniforms = {
                 "iTime": time,
                 "iFrame": frame,
-                "iResolution": spy.float2(
-                    float(self.renderer.width), float(self.renderer.height)
+                "iResolution": spy.float3(
+                    float(self.renderer.width), float(self.renderer.height), 1.0
                 ),
-                "iMouse": spy.float2(0.0, 0.0),
+                "iMouse": spy.float4(0.0, 0.0, 0.0, 0.0),
             }
 
             # Render
@@ -138,10 +138,10 @@ class HeadlessApp:
             uniforms = {
                 "iTime": time,
                 "iFrame": frame,
-                "iResolution": spy.float2(
-                    float(self.renderer.width), float(self.renderer.height)
+                "iResolution": spy.float3(
+                    float(self.renderer.width), float(self.renderer.height), 1.0
                 ),
-                "iMouse": spy.float2(0.0, 0.0),
+                "iMouse": spy.float4(0.0, 0.0, 0.0, 0.0),
             }
 
             # Render

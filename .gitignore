@@ -70,6 +70,11 @@ output/
 # wandb
 wandb/
 
+# shadertoys
+shadertoys/
+slangtoys/
+media/
+
 # Generated files
 *_autogen.h
 

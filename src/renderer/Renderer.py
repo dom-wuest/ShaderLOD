@@ -193,6 +193,24 @@ class FragmentRenderer:
                 raise ValueError("Shader does not have expected 'pc' field for shader constants")
             
             pc_struct = cursor["pc"]
+
+            def _assign_vector_uniform(name: str, values: tuple[float, ...]) -> None:
+                # Try exact size first, then gracefully downcast (e.g. float4 -> float2 shaders).
+                constructors = {2: spy.float2, 3: spy.float3, 4: spy.float4}
+                attempted: set[int] = set()
+                for size in (len(values), 4, 3, 2):
+                    if size not in constructors or size in attempted or len(values) < size:
+                        continue
+                    attempted.add(size)
+                    try:
+                        pc_struct[name] = constructors[size](*values[:size])
+                        return
+                    except Exception:
+                        continue
+                raise ValueError(
+                    f"Could not bind vector uniform '{name}' with {len(values)} value(s)"
+                )
+
             # If uniforms are provided, bind them to matching fields in pc.
             if uniforms:
                 for name, value in uniforms.items():
@@ -201,25 +219,48 @@ class FragmentRenderer:
 
                     if isinstance(value, (tuple, list)):
                         if len(value) == 2:
-                            pc_struct[name] = spy.float2(float(value[0]), float(value[1]))
+                            _assign_vector_uniform(name, (float(value[0]), float(value[1])))
                         elif len(value) == 3:
-                            pc_struct[name] = spy.float3(
-                                float(value[0]), float(value[1]), float(value[2])
+                            _assign_vector_uniform(
+                                name, (float(value[0]), float(value[1]), float(value[2]))
                             )
                         elif len(value) == 4:
-                            pc_struct[name] = spy.float4(
-                                float(value[0]),
-                                float(value[1]),
-                                float(value[2]),
-                                float(value[3]),
+                            _assign_vector_uniform(
+                                name,
+                                (
+                                    float(value[0]),
+                                    float(value[1]),
+                                    float(value[2]),
+                                    float(value[3]),
+                                ),
                             )
                         else:
                             raise ValueError(
                                 f"Unsupported uniform vector length for '{name}': {len(value)}"
                             )
                     elif hasattr(value, "x") and hasattr(value, "y"):
-                        # Support slangpy vector types (e.g. spy.float2) used by existing apps.
-                        pc_struct[name] = spy.float2(float(value.x), float(value.y))
+                        # Support slangpy-like vector types used by apps and shadertoy uniforms.
+                        if hasattr(value, "z") and hasattr(value, "w"):
+                            _assign_vector_uniform(
+                                name,
+                                (
+                                    float(value.x),
+                                    float(value.y),
+                                    float(value.z),
+                                    float(value.w),
+                                ),
+                            )
+                        elif hasattr(value, "z"):
+                            _assign_vector_uniform(
+                                name,
+                                (
+                                    float(value.x),
+                                    float(value.y),
+                                    float(value.z),
+                                ),
+                            )
+                        else:
+                            _assign_vector_uniform(name, (float(value.x), float(value.y)))
                     elif isinstance(value, bool):
                         pc_struct[name] = int(value)
                     elif isinstance(value, int):
