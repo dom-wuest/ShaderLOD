@@ -9,12 +9,18 @@ TRAINING_BUFFER_SHADER_PATH = Path(__file__).parent / "shaders"
 
 class TrainingBuffer:
     def __init__(
-        self, device: spy.Device, dtype: spy.DataType, elem_size: int, num_elems: int
+        self,
+        device: spy.Device,
+        dtype: spy.DataType,
+        elem_size: int,
+        num_elems: int,
+        acceptance_probability: float = 1.0,
     ):
         self.device = device
         self.dtype = dtype
         self.np_dtype = np.float16 if dtype == spy.DataType.float16 else np.float32
         self.dtype_size = 2 if dtype == spy.DataType.float16 else 4
+        self.acceptance_probability = acceptance_probability
         self.elem_size = elem_size
         self.num_elems = num_elems
 
@@ -80,15 +86,18 @@ class TrainingBufferAttachment(RenderAttachment):
         data_name = f"{self.name_prefix}_data"
         counter_name = f"{self.name_prefix}_counter"
         maxEntriesName = f"{self.name_prefix}_maxEntries"
+        acceptanceProbName = f"{self.name_prefix}_acceptanceProbability"
 
         if (
             not cursor.has_field(data_name)
             or not cursor.has_field(counter_name)
             or not cursor.has_field(maxEntriesName)
+            or not cursor.has_field(acceptanceProbName)
         ):
             raise ValueError(
-                f"Shader cursor must have fields '{data_name}', '{counter_name}', and '{maxEntriesName}' for TrainingBufferAttachment"
+                f"Shader cursor must have fields '{data_name}', '{counter_name}', '{maxEntriesName}', and '{acceptanceProbName}' for TrainingBufferAttachment"
             )
         cursor[data_name] = self.training_buffer.data
         cursor[counter_name] = self.training_buffer.counter
+        cursor[acceptanceProbName] = self.training_buffer.acceptance_probability
         cursor[maxEntriesName] = self.training_buffer.num_elems

@@ -62,23 +62,32 @@ class ConstantLearningRateScheduler:
 
 @dataclass
 class TimeUniformSampler:
-    """Basic uniform sampler for shaders using iResolution, iTime, iFrame, iMouse."""
+    """Uniformly sample iTime within a configured interval for each render."""
 
     resolution: tuple[float, float]
-    time_step: float = 1.0 / 60.0
-    start_time: float = 0.0
+    time_interval: tuple[float, float] = (0.0, 1.0)
     start_frame: int = 0
     mouse: tuple[float, float] = (0.0, 0.0)
+    random_seed: int | None = None
+    _rng: np.random.Generator = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        min_time, max_time = self.time_interval
+        if max_time < min_time:
+            raise ValueError("time_interval must satisfy min_time <= max_time")
+        self._rng = np.random.default_rng(self.random_seed)
 
     def sample_uniforms(
         self, *, phase: str, epoch: int, render_index: int
     ) -> dict[str, Any]:
         frame = self.start_frame + render_index
+        min_time, max_time = self.time_interval
+        sampled_time = float(self._rng.uniform(min_time, max_time))
         return {
             "iResolution": self.resolution,
             "iMouse": self.mouse,
             "iFrame": frame,
-            "iTime": self.start_time + frame * self.time_step,
+            "iTime": sampled_time,
         }
 
 
@@ -143,6 +152,7 @@ class TrainingLoopConfig:
     training_buffer_capacity: int | None = None
     training_buffer_dtype: spy.DataType = spy.DataType.float32
     training_buffer_name_prefix: str = "tb"
+    training_buffer_acceptance_probability: float = 1.0
     grad_scale: float = 128.0
     shuffle_training_samples: bool = True
     random_seed: int = 12345
@@ -505,12 +515,14 @@ def train_model(
         dtype=config.training_buffer_dtype,
         elem_size=num_features,
         num_elems=train_capacity,
+        acceptance_probability=config.training_buffer_acceptance_probability,
     )
     validation_buffer = TrainingBuffer(
         device=device,
         dtype=config.training_buffer_dtype,
         elem_size=num_features,
         num_elems=validation_samples,
+        acceptance_probability=config.training_buffer_acceptance_probability,
     )
 
     train_attachment = TrainingBufferAttachment(

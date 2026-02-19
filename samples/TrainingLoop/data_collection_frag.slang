@@ -1,8 +1,10 @@
 import TrainingBuffer;
+import rng;
 
 RWStructuredBuffer<float> tb_data;
 RWByteAddressBuffer tb_counter;
 uniform uint tb_maxEntries;
+uniform float tb_acceptanceProbability;
 
 struct PC {
     float2 iResolution;
@@ -38,9 +40,9 @@ float4 fragment_main(VertexOutput input) : SV_TARGET {
     float3 color = synthetic_signal(input.uv, pc.iTime);
 
     uint2 pixelCoord = uint2(input.uv * pc.iResolution);
-    bool writeSample = (((pixelCoord.x + pixelCoord.y + uint(pc.iFrame)) & 1u) == 0u);
+    var rng = RNG(pixelCoord, uint(pc.iFrame));
 
-    if (writeSample) {
+    if (rng.next_1d() < tb_acceptanceProbability) {
         var tb = TrainingBuffer<float, 5>(tb_data, tb_counter, tb_maxEntries);
         tb.append({input.uv.x, input.uv.y, color.r, color.g, color.b});
     }

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import slangpy as spy
 
+from common import save_framebuffer_to_image
 from renderer.Renderer import FragmentRenderer
 from visualization.TextureBindingAttachment import TextureBindingAttachment
 
@@ -98,12 +99,11 @@ class CompareViewApp:
         elif event.key == spy.KeyCode.space:
             self.running = not self.running
         elif event.key == spy.KeyCode.s:
-            bitmap = self.composite_renderer.render_texture.to_bitmap()
-            bitmap.convert(
-                spy.Bitmap.PixelFormat.rgb,
-                spy.Bitmap.ComponentType.uint8,
-                srgb_gamma=True,
-            ).write_async("compare_screenshot.png")
+            save_framebuffer_to_image(
+                self.composite_renderer.render_texture,
+                "compare_screenshot.png",
+                async_write=True,
+            )
             print("Screenshot saved to compare_screenshot.png")
         elif event.key == spy.KeyCode.q:
             self.view_mode = 0

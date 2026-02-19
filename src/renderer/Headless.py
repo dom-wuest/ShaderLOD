@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Optional
 import numpy as np
 import imageio
-from PIL import Image
 import slangpy as spy
 
+from common import save_framebuffer_to_image
 from .Renderer import FragmentRenderer
 
 
@@ -71,13 +71,7 @@ class HeadlessApp:
         # Render the fragment shader
         framebuffer = self.renderer.render(uniforms)
 
-        # Convert to bitmap and save
-        bitmap = framebuffer.to_bitmap()
-        bitmap.convert(
-            spy.Bitmap.PixelFormat.rgb,
-            spy.Bitmap.ComponentType.uint8,
-            srgb_gamma=True,
-        ).write(str(output_path))
+        save_framebuffer_to_image(framebuffer, output_path)
 
         print(f"Saved output to: {output_path}")
 
@@ -113,23 +107,14 @@ class HeadlessApp:
             # Render
             framebuffer = self.renderer.render(uniforms)
 
-            # Save
-            bitmap = framebuffer.to_bitmap()
-            bitmap.convert(
-                spy.Bitmap.PixelFormat.rgb,
-                spy.Bitmap.ComponentType.uint8,
-                srgb_gamma=True,
-            ).write(str(output_file))
+            save_framebuffer_to_image(framebuffer, output_file)
 
-            print(f"[{frame+1}/{num_frames}] Saved: {output_file}")
+            print(f"[{frame + 1}/{num_frames}] Saved: {output_file}")
 
         print(f"Sequence complete! Saved {num_frames} frames.")
 
     def render_and_save_video(
-        self,
-        num_frames: int,
-        fps: int = 30,
-        output_name: str = "output.mp4"
+        self, num_frames: int, fps: int = 30, output_name: str = "output.mp4"
     ):
         """
         Render a sequence of frames and encode them into a video file.
@@ -140,7 +125,7 @@ class HeadlessApp:
             output_video: Output video file path (default: output.mp4)
             codec: Video codec (default: "libx264" for H.264 MP4, etc.)
         """
-        
+
         output_path = self.output_dir / output_name
         print(f"Rendering video: {num_frames} frames at {fps} fps")
         print(f"Output: {output_path}")
@@ -149,7 +134,7 @@ class HeadlessApp:
         frames = []
         for frame in range(num_frames):
             time = frame / fps
-            
+
             uniforms = {
                 "iTime": time,
                 "iFrame": frame,
@@ -161,25 +146,28 @@ class HeadlessApp:
 
             # Render
             framebuffer = self.renderer.render(uniforms)
-            
-            frame_data = framebuffer.to_numpy()[:,:,0:3] * 255.0  # Get RGB channels and convert to [0,255]
-            frame_data = np.clip(frame_data, 0, 255).astype(np.uint8)  # Ensure valid uint8 range
+
+            frame_data = (
+                framebuffer.to_numpy()[:, :, 0:3] * 255.0
+            )  # Get RGB channels and convert to [0,255]
+            frame_data = np.clip(frame_data, 0, 255).astype(
+                np.uint8
+            )  # Ensure valid uint8 range
             frames.append(frame_data)
-            
+
             if (frame + 1) % max(1, num_frames // 10) == 0 or frame == num_frames - 1:
-                print(f"[{frame+1}/{num_frames}] Rendered")
+                print(f"[{frame + 1}/{num_frames}] Rendered")
 
         # Write video
-        print(f"Encoding video codec...")
+        print("Encoding video codec...")
         try:
-            
             writer = imageio.get_writer(output_path, fps=fps)
 
             for f in frames:
                 writer.append_data(f)
 
             writer.close()
-            
+
             print(f"Video complete! Saved to: {output_path}")
         except Exception as e:
             print(f"Error encoding video: {e}")
@@ -187,4 +175,3 @@ class HeadlessApp:
     def cleanup(self):
         """Clean up resources."""
         self.renderer.cleanup()
-

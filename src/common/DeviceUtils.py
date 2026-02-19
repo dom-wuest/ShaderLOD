@@ -19,8 +19,9 @@ def create_spy_device(
     """
 
     spy_dir = Path(spy.__file__).parent / "slang"
+    common_shaders_dir = Path(__file__).parent / "shaders"
 
-    auto_include_paths = include_paths + [spy_dir]
+    auto_include_paths = include_paths + [spy_dir, common_shaders_dir]
 
     # Auto-detect shader directories from imported modules
     if "rtxns.NeuralModules" in sys.modules:

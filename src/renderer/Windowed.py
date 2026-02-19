@@ -5,6 +5,7 @@ Creates a window and displays the rendered output in real-time.
 
 import slangpy as spy
 
+from common import save_framebuffer_to_image
 from .Renderer import FragmentRenderer
 
 
@@ -62,12 +63,9 @@ class WindowedApp:
                 self.window.close()
             elif event.key == spy.KeyCode.s:
                 # Save screenshot
-                bitmap = self.renderer.render_texture.to_bitmap()
-                bitmap.convert(
-                    spy.Bitmap.PixelFormat.rgb,
-                    spy.Bitmap.ComponentType.uint8,
-                    srgb_gamma=True,
-                ).write_async("screenshot.png")
+                save_framebuffer_to_image(
+                    self.renderer.render_texture, "screenshot.png", async_write=True
+                )
                 print("Screenshot saved to screenshot.png")
             elif event.key == spy.KeyCode.space:
                 # Toggle pause

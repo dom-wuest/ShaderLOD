@@ -5,7 +5,7 @@ import slangpy as spy
 import wandb
 
 from adapter.NeuralAttachment import NeuralAttachment
-from common.DeviceUtils import create_spy_device
+from common import create_spy_device, save_framebuffer_to_image
 from renderer.Renderer import FragmentRenderer
 from rtxns.NeuralModules import InferenceModule
 from rtxns.NeuralModules import (
@@ -59,18 +59,19 @@ def main() -> None:
     loop_config = TrainingLoopConfig(
         batch_size=2048,
         samples_per_epoch=32768,
-        max_iterations=300,
+        max_iterations=3000,
         validation_samples=2048,
         training_buffer_name_prefix="tb",
         grad_scale=128.0,
         random_seed=7,
         log_initial_dataset_artifact=True,
+        training_buffer_acceptance_probability=0.05,
     )
 
     learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=0.003)
     uniform_sampler = TimeUniformSampler(
         resolution=(renderer.width, renderer.height),
-        time_step=1.0 / 120.0,
+        time_interval=(0.0, 0.0),
     )
     early_stopping = PatienceEarlyStopping(patience=8, min_delta=1e-5)
 
@@ -146,6 +147,16 @@ def main() -> None:
         height=window.height,
     )
     inference_renderer.attach(NeuralAttachment(inference_model, buffer_name="weights"))
+
+    result_uniforms = uniform_sampler.sample_uniforms(
+        phase="inference", epoch=0, render_index=0
+    )
+    save_framebuffer_to_image(
+        reference_renderer.render(result_uniforms), "reference.png"
+    )
+    save_framebuffer_to_image(
+        inference_renderer.render(result_uniforms), "inference.png"
+    )
 
     app = CompareViewApp(
         device,
