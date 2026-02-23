@@ -23,6 +23,11 @@ uv sync
 
 This will create a virtual environment and install all required dependencies as specified in `pyproject.toml`.
 
+For full development tooling setup (Git hooks, notebook stripping, formatter checks, commit message checks), run:
+```bash
+uv run tools/setup.py
+```
+
 ### VS Code Setup
 Use the OS-specific workspace file so IntelliSense picks the correct virtual environment automatically:
 
@@ -35,17 +40,49 @@ Recommended VS Code extensions:
 - Slang language (`shader-slang.slang-language-extension`)
 - Ruff (`charliermarsh.ruff`)
 
-### Jupyter Notebook Output Stripping
-This project uses [`nbstripout`](https://github.com/kynan/nbstripout) to automatically remove cell outputs from Jupyter notebooks before committing to Git, keeping notebook files small and diffs readable.
+### Development Tooling
 
-After cloning or on a new machine, run:
+The repository uses Git hooks (`prek` + `.pre-commit-config.yaml`) for:
+- `ruff-format --check` on Python files
+- `nbstripout` on notebooks
+- `commitizen` commit message validation (`commit-msg` hook)
+
+Install hooks and filters with:
 ```bash
-nbstripout --install --attributes .gitattributes
+uv run tools/setup.py
 ```
+
+Run all hooks manually:
+```bash
+uv run --group dev prek run --all-files
+```
+
+### Versioning And Changelog
+
+Commitizen is configured to:
+- enforce Conventional Commits on commit messages,
+- bump project version from `pyproject.toml`,
+- update `CHANGELOG.md` automatically when bumping.
+
+Use:
+```bash
+uv run --group dev cz bump
+```
+
+Recommended global install:
+```bash
+uv tool install commitizen
+```
+Then:
+```bash
+cz bump
+```
+
+### Jupyter Notebook Output Stripping
 
 To manually clean outputs from all notebooks:
 ```bash
-nbstripout **/*.ipynb
+uv run --group dev nbstripout **/*.ipynb
 ```
 
 ## Documentation
