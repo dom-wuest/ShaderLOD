@@ -2,88 +2,18 @@
 
 ## Setup
 
-### Requirements
-- **uv package manager** - This project uses [uv](https://docs.astral.sh/uv/) for Python package management
-- **GPU with Cooperative Vector Extension support** - Required for running neural shader operations
-
-### Dependencies
-This project requires Python 3.10 or higher and the following dependencies:
-- `imageio>=2.37.2`
-- `imageio-ffmpeg>=0.6.0`
-- `matplotlib>=3.10.8`
-- `numpy>=2.2.6`
-- `pillow>=12.1.0`
-- `slangpy==0.38.1`
-
-### Environment Sync
-To set up the development environment, run:
+Install dependencies via [uv](https://docs.astral.sh/uv/):
 ```bash
 uv sync
 ```
 
-This will create a virtual environment and install all required dependencies as specified in `pyproject.toml`.
-
-For full development tooling setup (Git hooks, notebook stripping, formatter checks, commit message checks), run:
+Run an example script:
 ```bash
-uv run tools/setup.py
+uv run samples/RenderApps/windowed_example.py
 ```
 
-### VS Code Setup
-Use the OS-specific workspace file so IntelliSense picks the correct virtual environment automatically:
-
-- Windows: open `project.windows.code-workspace`
-- Linux: open `project.linux.code-workspace`
-
-Recommended VS Code extensions:
-
-- Python (`ms-python.python`)
-- Slang language (`shader-slang.slang-language-extension`)
-- Ruff (`charliermarsh.ruff`)
-
-### Development Tooling
-
-The repository uses Git hooks (`prek` + `.pre-commit-config.yaml`) for:
-- `ruff-format --check` on Python files
-- `nbstripout` on notebooks
-- `commitizen` commit message validation (`commit-msg` hook)
-
-Install hooks and filters with:
-```bash
-uv run tools/setup.py
-```
-
-Run all hooks manually:
-```bash
-uv run --group dev prek run --all-files
-```
-
-### Versioning And Changelog
-
-Commitizen is configured to:
-- enforce Conventional Commits on commit messages,
-- bump project version from `pyproject.toml`,
-- update `CHANGELOG.md` automatically when bumping.
-
-Use:
-```bash
-uv run --group dev cz bump
-```
-
-Recommended global install:
-```bash
-uv tool install commitizen
-```
-Then:
-```bash
-cz bump
-```
-
-### Jupyter Notebook Output Stripping
-
-To manually clean outputs from all notebooks:
-```bash
-uv run --group dev nbstripout **/*.ipynb
-```
+## Contribution
+Development setup, tooling, commit conventions, formatting, and notebook-output handling are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 For detailed examples, see [docs/samples.md](docs/samples.md).
@@ -93,7 +23,7 @@ To use Shadertoys in this project, the need to be cross-compiled from GLSL to Sl
 
 To run a converted Shadertoy interactively from its `shader.json`, use:
 ```bash
-python samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
+uv run samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
 ```
 
 ## License

@@ -3,27 +3,62 @@
 ## Development Setup
 
 1. Install [uv](https://docs.astral.sh/uv/).
-2. Run:
+2. Install runtime dependencies:
+   ```bash
+   uv sync
+   ```
+3. Install additional developer dependencies and Git hooks:
    ```bash
    uv run tools/setup.py
    ```
 
 This script does the following:
-- installs project dependencies (including the `dev` group),
+- installs the `dev` dependency group,
 - installs Git hooks from `.pre-commit-config.yaml` via `prek`,
 - installs `nbstripout` Git filters using `.gitattributes`,
 - creates `CHANGELOG.md` if it does not exist.
 
+Dependency model:
+- normal/runtime dependencies are listed in `[project.dependencies]` in `pyproject.toml`,
+- additional developer tooling is listed in `[dependency-groups].dev`.
+
+## Global Tool Installation (Optional, Recommended)
+
+You can run frequently used tools globally with `uv tool`.
+
+Examples:
+```bash
+uv tool install commitizen ruff nbstripout
+```
+
+Then you can use commands directly, without `uv run --group dev` prefix.
+
+## VS Code Workspace
+
+Use the workspace file for your OS so VS Code picks the project environment automatically:
+- Windows: `project.windows.code-workspace`
+- Linux: `project.linux.code-workspace`
+
+Recommended extensions:
+- Python (`ms-python.python`)
+- Slang language (`shader-slang.slang-language-extension`)
+- Ruff (`charliermarsh.ruff`)
+
 ## Code Quality Checks
 
 Hooks run automatically on commit:
-- `ruff-format --check` for Python formatting,
+- `ruff format --check` for Python formatting,
 - `nbstripout` for notebook output stripping,
 - `commitizen` for commit message validation (`commit-msg` hook).
 
 Run hooks manually on all files:
 ```bash
-uv run --group dev prek run --all-files
+prek run --all-files
+```
+
+Format checks locally (without committing):
+```bash
+ruff format --check .
 ```
 
 ## Conventional Commits
@@ -42,18 +77,8 @@ Breaking changes:
 
 ## Versioning And Changelog
 
-Commitizen is configured in `pyproject.toml` and updates `CHANGELOG.md` on version bumps.
+Commitizen is configured in `pyproject.toml` and updates `CHANGELOG.md` on version bumps. To create a new version, run:
 
-Using project environment:
-```bash
-uv run --group dev cz bump
-```
-
-Recommended global installation:
-```bash
-uv tool install commitizen
-```
-Then use:
 ```bash
 cz bump
 ```
@@ -64,5 +89,5 @@ Notebook outputs are stripped through `nbstripout` during commits and via Git fi
 
 If you need to re-install filters manually:
 ```bash
-uv run --group dev nbstripout --install --attributes .gitattributes
+nbstripout --install --attributes .gitattributes
 ```
