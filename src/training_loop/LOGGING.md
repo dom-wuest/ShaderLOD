@@ -52,3 +52,42 @@ When `TrainingLoopConfig.log_initial_dataset_artifact=True`, one artifact is log
 | `${dataset_artifact_name}-${run.id}` (`type=dataset`) | `samples.npz` with arrays `training_samples` and `validation_samples`. |
 
 Each sample row is packed as `[input_0, ..., input_(fan_in-1), output_0, ..., output_(fan_out-1)]`.
+
+## Evaluation metrics (`evaluate_renderer_pair`)
+
+The evaluation loop logs one entry per frame under `eval/*` and summary values under `run.summary`.
+
+### Per-frame metrics (`run.log`)
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `eval/frame` | int | 1-based frame index. |
+| `eval/metric_name` | string | Metric identifier (for example `mse`). |
+| `eval/error` | float | Scalar metric value for the current reference/inference frame pair. |
+| `eval/reference/render_time_ms` | float | Preferred render timing for reference renderer (GPU timing if available, else wall-clock). |
+| `eval/inference/render_time_ms` | float | Preferred render timing for inference renderer (GPU timing if available, else wall-clock). |
+| `eval/reference/render_wall_time_ms` | float | Wall-clock render time for the reference renderer. |
+| `eval/inference/render_wall_time_ms` | float | Wall-clock render time for the inference renderer. |
+| `eval/reference/render_gpu_time_ms` | float | GPU timestamp duration for reference render (when available). |
+| `eval/inference/render_gpu_time_ms` | float | GPU timestamp duration for inference render (when available). |
+| `eval/speedup_ratio` | float | `reference_render_time_ms / inference_render_time_ms` for the frame. |
+| `eval/uniforms` | dict | Uniforms used for the frame render pair. |
+
+### Run summary (`run.summary`)
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `eval/metric_name` | string | Metric identifier used for the run. |
+| `eval/num_frames` | int | Number of evaluated frame pairs. |
+| `eval/error_mean` | float | Mean frame-wise error. |
+| `eval/error_std` | float | Standard deviation of frame-wise error. |
+| `eval/error_min` | float | Minimum frame-wise error. |
+| `eval/error_max` | float | Maximum frame-wise error. |
+| `eval/reference/render_time_ms_mean` | float | Mean preferred render time for reference renderer. |
+| `eval/inference/render_time_ms_mean` | float | Mean preferred render time for inference renderer. |
+| `eval/reference/render_wall_time_ms_mean` | float | Mean reference wall-clock render time. |
+| `eval/inference/render_wall_time_ms_mean` | float | Mean inference wall-clock render time. |
+| `eval/reference/render_gpu_time_ms_mean` | float | Mean reference GPU render time (when available). |
+| `eval/inference/render_gpu_time_ms_mean` | float | Mean inference GPU render time (when available). |
+| `eval/speedup_ratio_mean` | float | Mean `reference_render_time_ms / inference_render_time_ms`. |
+| `eval/total_duration_s` | float | End-to-end evaluation duration in seconds. |

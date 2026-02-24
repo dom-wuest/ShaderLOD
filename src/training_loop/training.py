@@ -15,6 +15,11 @@ from slangpy.experimental.gridarg import grid
 from renderer.Renderer import FragmentRenderer
 from rtxns.NeuralModules import CoopVecModule
 from training_buffer.TrainingBuffer import TrainingBuffer, TrainingBufferAttachment
+from training_loop.sampling import (
+    UniformSamplingCallable,
+    UniformSamplingStrategy,
+    sample_uniforms,
+)
 
 TRAINING_LOOP_SHADER_PATH = Path(__file__).parent / "shaders" / "training.slang"
 
@@ -24,16 +29,6 @@ class LearningRateScheduler(Protocol):
         """Return the learning rate for the given 1-based optimizer step."""
         raise NotImplementedError(
             "LearningRateScheduler must implement get_learning_rate(...)"
-        )
-
-
-class UniformSamplingStrategy(Protocol):
-    def sample_uniforms(
-        self, *, phase: str, epoch: int, render_index: int
-    ) -> dict[str, Any]:
-        """Return renderer uniforms for collecting one render pass of samples."""
-        raise NotImplementedError(
-            "UniformSamplingStrategy must implement sample_uniforms(...)"
         )
 
 
@@ -58,37 +53,6 @@ class ConstantLearningRateScheduler:
 
     def get_learning_rate(self, optimizer_step: int) -> float:
         return float(self.learning_rate)
-
-
-@dataclass
-class TimeUniformSampler:
-    """Uniformly sample iTime within a configured interval for each render."""
-
-    resolution: tuple[float, float]
-    time_interval: tuple[float, float] = (0.0, 1.0)
-    start_frame: int = 0
-    mouse: tuple[float, float] = (0.0, 0.0)
-    random_seed: int | None = None
-    _rng: np.random.Generator = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        min_time, max_time = self.time_interval
-        if max_time < min_time:
-            raise ValueError("time_interval must satisfy min_time <= max_time")
-        self._rng = np.random.default_rng(self.random_seed)
-
-    def sample_uniforms(
-        self, *, phase: str, epoch: int, render_index: int
-    ) -> dict[str, Any]:
-        frame = self.start_frame + render_index
-        min_time, max_time = self.time_interval
-        sampled_time = float(self._rng.uniform(min_time, max_time))
-        return {
-            "iResolution": self.resolution,
-            "iMouse": self.mouse,
-            "iFrame": frame,
-            "iTime": sampled_time,
-        }
 
 
 @dataclass
@@ -199,38 +163,6 @@ def _resolve_learning_rate(
     )
 
 
-def _sample_uniforms(
-    strategy: UniformSamplingStrategy
-    | Callable[..., dict[str, Any]]
-    | Callable[[str, int, int], dict[str, Any]],
-    *,
-    phase: str,
-    epoch: int,
-    render_index: int,
-) -> dict[str, Any]:
-    if hasattr(strategy, "sample_uniforms"):
-        uniforms = strategy.sample_uniforms(
-            phase=phase,
-            epoch=epoch,
-            render_index=render_index,
-        )
-    else:
-        if not callable(strategy):
-            raise TypeError(
-                "Uniform sampling strategy must define sample_uniforms(...) or be callable."
-            )
-        strategy_fn = cast(Callable[..., dict[str, Any]], strategy)
-        uniforms = strategy_fn(phase=phase, epoch=epoch, render_index=render_index)
-
-    if uniforms is None:
-        return {}
-    if not isinstance(uniforms, dict):
-        raise TypeError(
-            "Uniform sampling strategy must return a dict[str, Any] of renderer uniforms."
-        )
-    return uniforms
-
-
 def _resolve_early_stopping(
     criteria: EarlyStoppingCriterion | Callable[..., Any],
     *,
@@ -289,9 +221,7 @@ def _collect_samples(
     renderer: FragmentRenderer,
     target_buffer: TrainingBuffer,
     target_count: int,
-    uniform_sampling_strategy: UniformSamplingStrategy
-    | Callable[..., dict[str, Any]]
-    | Callable[[str, int, int], dict[str, Any]],
+    uniform_sampling_strategy: UniformSamplingStrategy | UniformSamplingCallable,
     phase: str,
     epoch: int,
     start_render_index: int,
@@ -312,7 +242,7 @@ def _collect_samples(
                 "max_sample_collection_renders."
             )
 
-        uniforms = _sample_uniforms(
+        uniforms = sample_uniforms(
             uniform_sampling_strategy,
             phase=phase,
             epoch=epoch,
@@ -413,9 +343,7 @@ def train_model(
     run: wandb.Run,
     renderer: FragmentRenderer,
     learning_rate_scheduler: LearningRateScheduler | Callable[[int], float],
-    uniform_sampling_strategy: UniformSamplingStrategy
-    | Callable[..., dict[str, Any]]
-    | Callable[[str, int, int], dict[str, Any]],
+    uniform_sampling_strategy: UniformSamplingStrategy | UniformSamplingCallable,
     early_stopping_criteria: EarlyStoppingCriterion | Callable[..., Any],
     loss_name: str,
     config: TrainingLoopConfig,

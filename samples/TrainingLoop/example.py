@@ -15,10 +15,11 @@ from rtxns.NeuralModules import (
     SigmoidAct,
     TrainableMLP,
 )
+from training_loop.evaluation import MSETextureMetric, evaluate_renderer_pair
+from training_loop.sampling import TimeUniformSampler
 from training_loop.training import (
     ConstantLearningRateScheduler,
     PatienceEarlyStopping,
-    TimeUniformSampler,
     TrainingLoopConfig,
     train_model,
 )
@@ -131,20 +132,18 @@ def main() -> None:
             f.write(f"#define {key} {value}\n")
     print(f"Saved inference initializer header to: {initializer_header}")
 
-    window = spy.Window(width=1280, height=720, resizable=True)
-
     reference_renderer = FragmentRenderer(
         device=device,
         slang_path=sample_dir / "reference_view.slang",
-        width=window.width,
-        height=window.height,
+        width=256,
+        height=256,
     )
 
     inference_renderer = FragmentRenderer(
         device=device,
         slang_path=sample_dir / "inference_view.slang",
-        width=window.width,
-        height=window.height,
+        width=256,
+        height=256,
     )
     inference_renderer.attach(NeuralAttachment(inference_model, buffer_name="weights"))
 
@@ -158,6 +157,41 @@ def main() -> None:
         inference_renderer.render(result_uniforms), "inference.png"
     )
 
+    eval_sampler = TimeUniformSampler(
+        resolution=(reference_renderer.width, reference_renderer.height),
+        time_interval=(0.0, 0.0),
+        random_seed=17,
+    )
+    eval_metric = MSETextureMetric(channel_count=3)
+
+    print("Starting evaluation of trained model against reference renderer...")
+    with wandb.init(
+        project="ma-lsfss",
+        mode="offline",
+        tags=["sample", "training-loop", "evaluation"],
+    ) as eval_run:
+        eval_result = evaluate_renderer_pair(
+            reference_renderer=reference_renderer,
+            inference_renderer=inference_renderer,
+            metric=eval_metric,
+            uniform_sampling_strategy=eval_sampler,
+            num_frames=100,
+            run=eval_run,
+            device=device,
+        )
+
+    print(f"Evaluation metric: {eval_result.metric_name}")
+    print(f"Frames: {eval_result.num_frames}")
+    print(f"Mean error: {eval_result.error_mean:.8f}")
+    print(
+        "Mean render time (ms): "
+        f"reference={eval_result.reference_render_time_ms_mean:.4f}, "
+        f"inference={eval_result.inference_render_time_ms_mean:.4f}"
+    )
+    print(f"Mean speedup (reference/inference): {eval_result.speedup_ratio_mean:.4f}x")
+    print(f"Evaluation duration (s): {eval_result.total_duration_s:.3f}")
+
+    window = spy.Window(width=1280, height=720, resizable=True)
     app = CompareViewApp(
         device,
         window,
