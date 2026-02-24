@@ -32,7 +32,9 @@ class TextureSamplerConfig:
 
     @property
     def use_mipmaps(self) -> bool:
-        return self.filter.lower() == "mipmap"
+        # WARNING: this might be broken in slangpy for some reason
+        # return self.filter.lower() == "mipmap"
+        return False
 
     def to_slangpy_sampler(self, device: spy.Device) -> spy.Sampler:
         """Create a slangpy sampler from this configuration."""
@@ -85,7 +87,7 @@ def _texture_loader_options(
     options = spy.TextureLoader.Options()
     options.load_as_srgb = sampler_config.srgb
     options.allocate_mips = sampler_config.use_mipmaps
-    options.generate_mips = False  # this is broken in slangpy for some reason, so we disable it and rely on the GPU to generate mips if needed
+    options.generate_mips = sampler_config.use_mipmaps
     return options
 
 
