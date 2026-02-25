@@ -61,3 +61,29 @@ def test_parallel_reducer_reuse_same_context(
     second = reducer.reduce_texture_sum(input_texture)
 
     np.testing.assert_allclose(first, second, rtol=0.0, atol=0.0)
+
+
+def test_parallel_reduction_single_channel_texture(device: spy.Device) -> None:
+    width, height = 65, 33
+    values = np.random.default_rng(7).random((height, width), dtype=np.float32)
+    input_texture = device.create_texture(
+        width=width,
+        height=height,
+        format=spy.Format.r32_float,
+        usage=spy.TextureUsage.shader_resource,
+        data=values,
+    )
+
+    reducer = ParallelReducer(device, channel_count=1)
+    gpu_sum = reducer.reduce_texture_sum(input_texture)
+    expected_sum = np.array([float(np.sum(values, dtype=np.float64))], dtype=np.float32)
+
+    np.testing.assert_allclose(gpu_sum, expected_sum, rtol=2e-3, atol=1e-2)
+
+
+def test_parallel_reduction_rejects_channel_mismatch(
+    input_texture: spy.Texture, device: spy.Device
+) -> None:
+    reducer = ParallelReducer(device, channel_count=1)
+    with pytest.raises(ValueError, match="channel mismatch"):
+        reducer.reduce_texture_sum(input_texture)

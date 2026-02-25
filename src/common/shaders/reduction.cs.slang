@@ -25,8 +25,9 @@
  # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  **************************************************************************/
- 
-typedef vector<float, 4> DataType;
+
+extern static const int CHANNELS = 4; // Number of channels to reduce. Default to 4 for RGBA reduction.
+typedef vector<float, CHANNELS> DataType;
 
 groupshared DataType gIntermediateCache[32];
 
@@ -48,11 +49,13 @@ void reduceSum(DataType value, uint dstIdx, uint groupThreadIdx, RWStructuredBuf
     {
         value = gIntermediateCache[groupThreadIdx];
         value = WaveActiveSum(value);
+
         if (groupThreadIdx == 0)
             gResult[dstIdx] = value;
     }
 }
 
+[shader("compute")]
 [numthreads(32, 32, 1)]
 void initialPass(
     uint3 globalThreadId: SV_DispatchThreadID, 
@@ -74,6 +77,7 @@ void initialPass(
     reduceSum(value, tileIdx, groupThreadIdx, gResult);
 }
 
+[shader("compute")]
 [numthreads(1024, 1, 1)]
 void finalPass(
     uint3 globalThreadId: SV_DispatchThreadID,
