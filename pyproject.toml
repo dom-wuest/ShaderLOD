@@ -29,8 +29,13 @@ dev = [
     "commitizen>=4.13.8",
     "nbstripout>=0.9.0",
     "prek>=0.3.3",
+    "pytest>=8.4.2",
     "ruff>=0.15.2",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
 
 [tool.commitizen]
 name = "cz_conventional_commits"

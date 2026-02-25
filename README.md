@@ -12,6 +12,24 @@ Run an example script:
 uv run samples/RenderApps/windowed_example.py
 ```
 
+## Tests
+Tests are placed in a top-level `tests/` directory (common Python project layout), while reusable runtime code stays in `src/`.
+
+Install dev dependencies:
+```bash
+uv sync --group dev
+```
+
+Run the test suite:
+```bash
+uv run pytest
+```
+
+Run only the parallel reduction tests:
+```bash
+uv run pytest tests/test_parallel_reduction.py
+```
+
 ## Contribution
 Development setup, tooling, commit conventions, formatting, and notebook-output handling are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 
