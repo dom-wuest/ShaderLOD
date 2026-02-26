@@ -160,9 +160,6 @@ def evaluate_renderer_pair(
             epoch=0,
             render_index=frame_idx,
         )
-        print(
-            f"Evaluating frame {frame_idx + 1}/{num_frames} with uniforms: {uniforms}"
-        )
 
         (
             reference_texture,
@@ -186,15 +183,6 @@ def evaluate_renderer_pair(
             device=device,
         )
 
-        print(
-            f"Frame {frame_idx + 1}: "
-            f"reference_time={reference_time_ms:.4f}ms, "
-            f"inference_time={inference_time_ms:.4f}ms, "
-            f"reference_wall_time={reference_wall_time_ms:.4f}ms, "
-            f"inference_wall_time={inference_wall_time_ms:.4f}ms, "
-            f"reference_gpu_time={reference_gpu_time_ms:.4f}ms, "
-            f"inference_gpu_time={inference_gpu_time_ms:.4f}ms"
-        )
         error = _compute_metric(
             metric,
             reference_texture=reference_texture,
