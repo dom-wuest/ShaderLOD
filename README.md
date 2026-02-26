@@ -12,8 +12,8 @@ Run an example script:
 uv run samples/RenderApps/windowed_example.py
 ```
 
-## Tests
-Tests are placed in a top-level `tests/` directory (common Python project layout), while reusable runtime code stays in `src/`.
+## Tests and Benchmarks
+Tests are placed in a top-level `tests/` directory, benchmarks are in then `benchmarks/` directory.
 
 Install dev dependencies:
 ```bash
@@ -25,13 +25,13 @@ Run the test suite:
 uv run pytest
 ```
 
-Run only the parallel reduction tests:
+Run a benchmark:
 ```bash
-uv run pytest tests/test_parallel_reduction.py
+uv run pytest benchmarks/benchmark_mse.py
 ```
 
 ## Contribution
-Development setup, tooling, commit conventions, formatting, and notebook-output handling are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
+Development setup, tooling, commit conventions, formatting and more are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 For detailed examples, see [docs/samples.md](docs/samples.md).
@@ -47,7 +47,7 @@ uv run samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4
 ## License
 For more information see [LICENSE](LICENSE).
 
-### RTXNS SDK
+## Attribution
 *This software contains source code provided by NVIDIA Corporation.*
 
-As part of this project, source code from NVIDIAs [RTXNS SDK](https://github.com/NVIDIA-RTX/RTXNS) is used. For more information see [ATTRIBUTION.md](ATTRIBUTION.md)
+As part of this project, source code from NVIDIAs [Falcor](https://github.com/NVIDIAGameWorks/Falcor) and [RTXNS SDK](https://github.com/NVIDIA-RTX/RTXNS) is used. For more information see [ATTRIBUTION.md](ATTRIBUTION.md)
