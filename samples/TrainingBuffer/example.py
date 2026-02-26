@@ -38,16 +38,24 @@ def main():
     )
 
     trainBuf = TrainingBuffer(
-        device, dtype=spy.DataType.float32, num_elems=1024 * 1024, elem_size=5
+        device,
+        dtype=spy.DataType.float32,
+        num_elems=128 * 128,
+        elem_size=5,
+        acceptance_probability=0.1,
     )
+    print(f"Created training buffer with capacity for {trainBuf.num_elems} entries.")
     renderer.attach(TrainingBufferAttachment(trainBuf, "tb"))
 
+    print("Rendering...")
     # Create headless renderer
     headless = HeadlessApp(device, renderer)
     headless.render_and_save()
 
     count = trainBuf.get_count()
+    writes = trainBuf.get_write_count()
     print(f"Number of entries in training buffer: {count}")
+    print(f"Number of writes to training buffer: {writes}")
     data = trainBuf.get_data()
     print(f"Shape of training buffer data: {data.shape}, dtype: {data.dtype}")
     print(f"First 5 entries:\n{data[:5]}")
@@ -83,7 +91,9 @@ def main():
         usage=spy.TextureUsage.unordered_access | spy.TextureUsage.shader_resource,
         label="OutputTexture",
     )
-    draw_to_texture(tex, trainBuf, spy.grid(count))
+
+    indices = np.arange(count, dtype=np.uint32)
+    draw_to_texture(tex, trainBuf, indices)
 
     # Convert to bitmap and save
     bitmap = tex.to_bitmap()

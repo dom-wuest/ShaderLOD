@@ -10,7 +10,7 @@ struct PC {
 ConstantBuffer<PC> pc;
 
 Texture2D<float4> iChannel0;
-SamplerState iChannel0_sampler;
+SamplerState _iChannel0_sampler;
 
 struct VertexOutput {
     float4 position : SV_POSITION;
@@ -28,5 +28,5 @@ VertexOutput vertex_main(float2 position : POSITION) {
 [shader("fragment")]
 float4 fragment_main(VertexOutput input) : SV_TARGET {
     float2 fragCoord = input.uv * pc.iResolution;
-    return iChannel0.Sample(iChannel0_sampler, input.uv);
+    return iChannel0.Sample(_iChannel0_sampler, input.uv);
 }

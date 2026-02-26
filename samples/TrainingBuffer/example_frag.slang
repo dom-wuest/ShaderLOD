@@ -4,6 +4,7 @@ import rng;
 RWStructuredBuffer<float> tb_data;
 RWByteAddressBuffer tb_counter;
 uniform uint tb_maxEntries;
+uniform float tb_acceptanceProbability;
 
 struct PC {
     float2 iResolution;
@@ -49,6 +50,7 @@ float4 fragment_main(VertexOutput input) : SV_TARGET {
 
     // Append UV and color data to the training buffer
     var tb = TrainingBuffer<float, 5>(tb_data, tb_counter, tb_maxEntries);
-    if (rng.next_1d() < 0.1) tb.append({ input.uv.x, input.uv.y, color.r, color.g, color.b });
+    if (rng.next_1d() < tb_acceptanceProbability) 
+        tb.append({ input.uv.x, input.uv.y, color.r, color.g, color.b });
     return float4(color, 1.0);
 }

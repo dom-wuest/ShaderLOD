@@ -48,9 +48,16 @@ class TrainingBuffer:
         """Reset the atomic counter to zero."""
         self.counter.copy_from_numpy(np.array([0], dtype=np.uint32))
 
-    def get_count(self) -> int:
-        """Read back the current count from the counter buffer."""
+    def get_write_count(self) -> int:
+        """
+        Get the number of writes to the training buffer.
+        This might be more than num_elems if the shader attempted to write more entries than the buffer can hold.
+        """
         return self.counter.to_numpy()[0]
+
+    def get_count(self) -> int:
+        """Read back the current count from the counter buffer. It is bounded by num_elems."""
+        return min(self.counter.to_numpy()[0], self.num_elems)
 
     def get_data(self) -> np.ndarray:
         """Read back the buffer data as a numpy array."""
