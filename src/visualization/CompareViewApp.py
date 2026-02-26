@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 import slangpy as spy
 
 from common import save_framebuffer_to_image
@@ -143,12 +144,12 @@ class CompareViewApp:
         else:
             self.surface.unconfigure()
 
-    def _base_uniforms(self) -> dict[str, float | int | tuple[float, float]]:
+    def _base_uniforms(self) -> dict[str, Any]:
         return {
             "iTime": self.time,
             "iFrame": self.frame_count,
-            "iResolution": (float(self.window.width), float(self.window.height)),
-            "iMouse": (float(self.mouse_pos.x), float(self.mouse_pos.y)),
+            "iResolution": (float(self.window.width), float(self.window.height), 1.0),
+            "iMouse": (float(self.mouse_pos.x), float(self.mouse_pos.y), 0.0, 0.0),
         }
 
     def run(self):

@@ -4,8 +4,8 @@ __exported import NeuralModules;
 #include "model_initializer_autogen.h"
 
 struct PC {
-    float2 iResolution;
-    float2 iMouse;
+    float3 iResolution;
+    float4 iMouse;
     float iTime;
     int iFrame;
 };

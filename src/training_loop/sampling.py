@@ -23,12 +23,12 @@ UniformSamplingCallable: TypeAlias = (
 
 @dataclass
 class TimeUniformSampler:
-    """Uniformly sample iTime within a configured interval for each render."""
+    """Uniformly sample iTime and return Shadertoy-style uniforms."""
 
-    resolution: tuple[float, float]
+    resolution: tuple[float, float, float]
     time_interval: tuple[float, float] = (0.0, 1.0)
     start_frame: int = 0
-    mouse: tuple[float, float] = (0.0, 0.0)
+    mouse: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     random_seed: int | None = None
     _rng: np.random.Generator = field(init=False, repr=False)
 
@@ -36,6 +36,12 @@ class TimeUniformSampler:
         min_time, max_time = self.time_interval
         if max_time < min_time:
             raise ValueError("time_interval must satisfy min_time <= max_time")
+        if len(self.resolution) != 3:
+            raise ValueError(
+                "resolution must be 3D: (width, height, depth_or_pixel_aspect)"
+            )
+        if len(self.mouse) != 4:
+            raise ValueError("mouse must be 4D: (x, y, click_x, click_y)")
         self._rng = np.random.default_rng(self.random_seed)
 
     def sample_uniforms(

@@ -72,7 +72,7 @@ def main() -> None:
 
     learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=0.003)
     uniform_sampler = TimeUniformSampler(
-        resolution=(renderer.width, renderer.height),
+        resolution=(float(renderer.width), float(renderer.height), 1.0),
         time_interval=(0.0, 0.0),
     )
     early_stopping = PatienceEarlyStopping(patience=8, min_delta=1e-5)
@@ -159,7 +159,11 @@ def main() -> None:
     )
 
     eval_sampler = TimeUniformSampler(
-        resolution=(reference_renderer.width, reference_renderer.height),
+        resolution=(
+            float(reference_renderer.width),
+            float(reference_renderer.height),
+            1.0,
+        ),
         time_interval=(0.0, 0.0),
         random_seed=17,
     )
