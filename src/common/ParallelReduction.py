@@ -38,7 +38,7 @@ class ParallelReducer:
         initial_program = device.load_program(
             module_name=REDUCTION_SHADER_PATH.as_posix(),
             entry_point_names=["initialPass"],
-            additional_source=f"export static const int CHANNELS = {channel_count};",
+            additional_source=f"export static const int CHANNELS = {self.channel_count};",
         )
         final_program = device.load_program(
             module_name=REDUCTION_SHADER_PATH.as_posix(),
