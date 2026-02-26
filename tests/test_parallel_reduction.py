@@ -94,6 +94,33 @@ def test_parallel_reducer_reuse_same_context(
     np.testing.assert_allclose(first, second, rtol=0.0, atol=0.0)
 
 
+def test_parallel_reducer_reuse_across_channel_counts(
+    input_texture: spy.Texture, device: spy.Device
+) -> None:
+    reducer = ParallelReducer(device)
+
+    rgba_expected = _sum_over_pixels(input_texture.to_numpy())
+    rgba_first = reducer.reduce_texture_sum(input_texture)
+
+    width, height = 19, 17
+    gray_values = np.random.default_rng(13).random((height, width), dtype=np.float32)
+    gray_texture = device.create_texture(
+        width=width,
+        height=height,
+        format=spy.Format.r32_float,
+        usage=spy.TextureUsage.shader_resource,
+        data=gray_values,
+    )
+    gray_expected = _sum_over_pixels(gray_values)
+    gray_sum = reducer.reduce_texture_sum(gray_texture)
+
+    rgba_second = reducer.reduce_texture_sum(input_texture)
+
+    np.testing.assert_allclose(rgba_first, rgba_expected)
+    np.testing.assert_allclose(gray_sum, gray_expected)
+    np.testing.assert_allclose(rgba_second, rgba_expected)
+
+
 def test_parallel_reduction_single_channel_texture_small(device: spy.Device) -> None:
     width, height = 65, 33
     values = np.random.default_rng(7).random((height, width), dtype=np.float32)
@@ -105,7 +132,7 @@ def test_parallel_reduction_single_channel_texture_small(device: spy.Device) -> 
         data=values,
     )
 
-    reducer = ParallelReducer(device, channel_count=1)
+    reducer = ParallelReducer(device)
     gpu_sum = reducer.reduce_texture_sum(input_texture)
     expected_sum = _sum_over_pixels(values)
 
@@ -123,7 +150,7 @@ def test_parallel_reduction_single_channel_texture_large(device: spy.Device) -> 
         data=values,
     )
 
-    reducer = ParallelReducer(device, channel_count=1)
+    reducer = ParallelReducer(device)
     gpu_sum = reducer.reduce_texture_sum(input_texture)
     expected_sum = _sum_over_pixels(values)
 
@@ -145,7 +172,7 @@ def test_parallel_reduction_single_channel_unorm(device: spy.Device) -> None:
     input_np = input_texture_uint.to_numpy()
     expected_sum = _sum_over_pixels(input_np)
 
-    reducer = ParallelReducer(device, channel_count=1)
+    reducer = ParallelReducer(device)
     gpu_sum = reducer.reduce_texture_sum(input_texture_uint)
 
     np.testing.assert_allclose(gpu_sum, expected_sum)
@@ -176,7 +203,7 @@ def test_rgba_gaussian(device: spy.Device) -> None:
         data=gaussian_uint8,
     )
 
-    reducer = ParallelReducer(device, channel_count=4)
+    reducer = ParallelReducer(device)
     gpu_sum = reducer.reduce_texture_sum(input_texture)
 
     input_np = input_texture.to_numpy()
@@ -202,18 +229,10 @@ def test_single_gaussian_channel(device: spy.Device) -> None:
         data=gaussian_uint8,
     )
 
-    reducer = ParallelReducer(device, channel_count=1)
+    reducer = ParallelReducer(device)
     gpu_sum = reducer.reduce_texture_sum(input_texture)
 
     input_np = input_texture.to_numpy()
     expected_sum = _sum_over_pixels(input_np)
 
     np.testing.assert_allclose(gpu_sum, expected_sum)
-
-
-def test_parallel_reduction_rejects_channel_mismatch(
-    input_texture: spy.Texture, device: spy.Device
-) -> None:
-    reducer = ParallelReducer(device, channel_count=1)
-    with pytest.raises(ValueError, match="channel mismatch"):
-        reducer.reduce_texture_sum(input_texture)

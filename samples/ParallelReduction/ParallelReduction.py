@@ -61,7 +61,7 @@ def main() -> None:
     )
     print(texture_gray)
 
-    reducer_gray = ParallelReducer(device, channel_count=1)
+    reducer_gray = ParallelReducer(device)
     gpu_sum_gray = reducer_gray.reduce_texture_sum(texture_gray)
     input_np = texture_gray.to_numpy()
     input_np_float = _to_expected_float(input_np)
