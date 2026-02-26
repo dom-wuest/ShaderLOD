@@ -164,7 +164,10 @@ def _attach_input(
                     return
                 resolved_path = Path(resolved)
                 if not resolved_path.exists():
-                    _warn(warnings, f"Missing resource for volume channel {channel}: {resolved_path}")
+                    _warn(
+                        warnings,
+                        f"Missing resource for volume channel {channel}: {resolved_path}",
+                    )
                     return
                 volume = Texture3D(
                     device,
@@ -189,18 +192,25 @@ def create_renderer_from_config(
     width: int = 800,
     height: int = 600,
     pass_index: Optional[int] = None,
+    slang_path_override: Optional[Path] = None,
 ) -> FragmentRenderer:
     """
     Create a FragmentRenderer from ShaderConfig and attach compatible resources.
 
     For Shadertoy configs, this auto-selects the `image` pass (unless `pass_index` is set)
-    and loads `renderpass_<idx>.slang` from the same directory.
+    and loads `renderpass_<idx>.slang` from the same directory. When `slang_path_override`
+    is provided, that shader file is used while input attachments still come from the
+    selected pass in the config.
     """
     if config._base_dir is None:
         raise ValueError("ShaderConfig base directory not set")
 
     selected_pass = config.get_image_pass_index() if pass_index is None else pass_index
-    slang_path = config.get_slang_path(selected_pass)
+    slang_path = (
+        config.get_slang_path(selected_pass)
+        if slang_path_override is None
+        else Path(slang_path_override)
+    )
     renderer = FragmentRenderer(device, slang_path, width, height)
 
     warnings: List[str] = []
