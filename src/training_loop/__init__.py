@@ -1,9 +1,12 @@
 from .evaluation import (
     EvaluationResult,
+    evaluate_renderer_pair,
+)
+from .metrics import (
     MSETextureMetric,
+    MSETextureMetricGPU,
     TextureMetric,
     TextureMetricCallable,
-    evaluate_renderer_pair,
 )
 from .sampling import (
     TimeUniformSampler,
@@ -25,6 +28,7 @@ from .training import (
 __all__ = [
     "EvaluationResult",
     "MSETextureMetric",
+    "MSETextureMetricGPU",
     "TextureMetric",
     "TextureMetricCallable",
     "TimeUniformSampler",

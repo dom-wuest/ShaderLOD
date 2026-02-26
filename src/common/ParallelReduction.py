@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import slangpy as spy
 
+from .TextureValidation import validate_texture_for_float_ops
+
 
 REDUCTION_SHADER_PATH = Path(__file__).parent / "shaders" / "reduction.cs.slang"
 
@@ -74,7 +76,6 @@ class ParallelReducer:
         if context is None:
             context = self._create_context(channel_count)
             self._contexts[channel_count] = context
-        self._active_channel_count = channel_count
         return context
 
     def _ensure_buffers(self, *, context: _ReductionContext, tile_count: int) -> None:
@@ -99,35 +100,10 @@ class ParallelReducer:
         context.max_tile_count = tile_count
 
     def _validate_input_texture(self, input_texture: spy.Texture) -> spy.FormatInfo:
-        if input_texture.type != spy.TextureType.texture_2d:
-            raise ValueError(
-                f"ParallelReducer expects a 2D texture, got {input_texture.type!s}"
-            )
-
-        format_info = spy.get_format_info(input_texture.format)
-        if format_info.channel_count <= 0:
-            raise ValueError(
-                "Unsupported texture format channel count for reduction: "
-                f"{format_info.name} (channel_count={format_info.channel_count})"
-            )
-
-        if format_info.is_depth or format_info.is_stencil or format_info.is_compressed:
-            raise ValueError(
-                "Unsupported texture format for reduction: "
-                f"{format_info.name} (depth/stencil/compressed formats are not supported)"
-            )
-
-        if format_info.type not in (
-            spy.FormatType.float,
-            spy.FormatType.unorm,
-            spy.FormatType.unorm_srgb,
-        ):
-            raise ValueError(
-                "Unsupported texture format type for float reduction: "
-                f"{format_info.name} ({format_info.type})"
-            )
-
-        return format_info
+        return validate_texture_for_float_ops(
+            texture=input_texture,
+            owner_name="ParallelReducer",
+        )
 
     def reduce_texture_sum(self, input_texture: spy.Texture) -> np.ndarray:
         """Return sum over all pixels as float32 for each channel."""

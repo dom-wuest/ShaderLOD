@@ -15,7 +15,8 @@ from rtxns.NeuralModules import (
     SigmoidAct,
     TrainableMLP,
 )
-from training_loop.evaluation import MSETextureMetric, evaluate_renderer_pair
+from training_loop.evaluation import evaluate_renderer_pair
+from training_loop.metrics import MSETextureMetricGPU
 from training_loop.sampling import TimeUniformSampler
 from training_loop.training import (
     ConstantLearningRateScheduler,
@@ -162,7 +163,7 @@ def main() -> None:
         time_interval=(0.0, 0.0),
         random_seed=17,
     )
-    eval_metric = MSETextureMetric(channel_count=3)
+    eval_metric_gpu = MSETextureMetricGPU(device=device)
 
     print("Starting evaluation of trained model against reference renderer...")
     with wandb.init(
@@ -173,7 +174,7 @@ def main() -> None:
         eval_result = evaluate_renderer_pair(
             reference_renderer=reference_renderer,
             inference_renderer=inference_renderer,
-            metric=eval_metric,
+            metric=eval_metric_gpu,
             uniform_sampling_strategy=eval_sampler,
             num_frames=100,
             run=eval_run,

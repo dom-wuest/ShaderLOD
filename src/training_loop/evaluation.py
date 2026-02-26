@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, TypeAlias, cast
+from typing import Any, Callable, cast
 
 import numpy as np
 import slangpy as spy
@@ -15,66 +15,10 @@ from .sampling import (
     sample_uniforms,
 )
 
-
-class TextureMetric(Protocol):
-    name: str
-
-    def compute(
-        self,
-        *,
-        reference_texture: spy.Texture,
-        inference_texture: spy.Texture,
-        device: spy.Device,
-    ) -> float:
-        """Return one scalar error value for a reference/inference texture pair."""
-        raise NotImplementedError("TextureMetric must implement compute(...)")
-
-
-TextureMetricCallable: TypeAlias = Callable[..., float]
-
-
-@dataclass
-class MSETextureMetric:
-    """Mean squared error over the first N channels (RGB by default)."""
-
-    channel_count: int = 3
-    name: str = "mse"
-
-    def compute(
-        self,
-        *,
-        reference_texture: spy.Texture,
-        inference_texture: spy.Texture,
-        device: spy.Device,
-    ) -> float:
-        if self.channel_count <= 0:
-            raise ValueError("channel_count must be > 0")
-
-        reference_np = reference_texture.to_numpy()
-        inference_np = inference_texture.to_numpy()
-
-        if reference_np.shape != inference_np.shape:
-            raise ValueError(
-                "Metric input shape mismatch: "
-                f"reference={reference_np.shape}, inference={inference_np.shape}"
-            )
-
-        if reference_np.ndim < 3:
-            raise ValueError(
-                f"Expected texture arrays with >= 3 dims, got {reference_np.ndim}"
-            )
-
-        available_channels = reference_np.shape[-1]
-        if self.channel_count > available_channels:
-            raise ValueError(
-                "channel_count exceeds available texture channels: "
-                f"requested={self.channel_count}, available={available_channels}"
-            )
-
-        diff = reference_np[..., : self.channel_count].astype(
-            np.float64
-        ) - inference_np[..., : self.channel_count].astype(np.float64)
-        return float(np.mean(diff * diff))
+from .metrics import (
+    TextureMetric,
+    TextureMetricCallable,
+)
 
 
 @dataclass
@@ -129,13 +73,11 @@ def _compute_metric(
     *,
     reference_texture: spy.Texture,
     inference_texture: spy.Texture,
-    device: spy.Device,
 ) -> float:
     if hasattr(metric, "compute"):
         value = metric.compute(
             reference_texture=reference_texture,
             inference_texture=inference_texture,
-            device=device,
         )
     else:
         if not callable(metric):
@@ -145,9 +87,7 @@ def _compute_metric(
         metric_fn = cast(Callable[..., float], metric)
         try:
             value = metric_fn(
-                reference_texture=reference_texture,
-                inference_texture=inference_texture,
-                device=device,
+                reference_texture=reference_texture, inference_texture=inference_texture
             )
         except TypeError:
             value = metric_fn(reference_texture, inference_texture)
@@ -259,7 +199,6 @@ def evaluate_renderer_pair(
             metric,
             reference_texture=reference_texture,
             inference_texture=inference_texture,
-            device=device,
         )
 
         speedup_ratio = (
