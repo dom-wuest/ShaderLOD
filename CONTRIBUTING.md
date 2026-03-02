@@ -28,7 +28,9 @@ You can run frequently used tools globally with `uv tool`.
 
 Examples:
 ```bash
-uv tool install commitizen ruff nbstripout
+uv tool install commitizen 
+uv tool install ruff 
+uv tool install nbstripout
 ```
 
 Then you can use commands directly, without `uv run --group dev` prefix.
@@ -63,18 +65,59 @@ ruff format --check .
 
 ## Conventional Commits
 
-Use [Conventional Commits](https://www.conventionalcommits.org/) for all commit messages.
+Use [Conventional Commits](https://www.conventionalcommits.org/) for all commit messages, following the [Angular commit message guidelines](https://github.com/angular/angular/blob/main/contributing-docs/commit-message-guidelines.md).
+
+Format:
+
+```text
+<type>(<scope>): <subject>
+
+<body>
+
+<footer>
+```
+
+Rules:
+- `type` must be one of the supported types listed below.
+- `scope` is optional and should describe the affected module or area.
+- `subject` should be imperative, concise, and without a trailing period.
+- Use the body to explain motivation and behavior changes when useful.
+- Use the footer for references and breaking-change notes.
+
+Supported types:
+
+| Type | Description |
+| --- | --- |
+| `feat` | A new feature. |
+| `fix` | A bug fix. |
+| `docs` | Documentation-only changes. |
+| `style` | Formatting/style changes with no code behavior change (e.g., whitespace). |
+| `refactor` | Code change that is neither a feature nor a fix. |
+| `perf` | Code change that improves performance. |
+| `test` | Adding or correcting tests. |
+| `build` | Build system or external dependency changes. |
+| `ci` | CI configuration and pipeline changes. |
+| `chore` | Other maintenance changes not covered above. |
+| `revert` | Reverts a previous commit. |
 
 Examples:
 - `feat(renderer): add headless benchmark mode`
 - `fix(training): handle zero-sized batch safely`
 - `docs: update setup instructions`
-- `chore: bump dependencies`
+- Commit with body:
+  ```text
+  feat(dataset): add shader metadata cache
 
-Breaking changes:
-- use `!` after type or scope, for example `feat(api)!: change output schema`
-- include `BREAKING CHANGE:` in the commit body when needed.
+  Cache parsed metadata in memory to avoid repeated JSON reads during batch preparation.
+  ```
+- Breaking change:
+  ```text
+  feat(api)!: rename shader_id to shader_key
 
+  BREAKING CHANGE: The public dataset API now exposes `shader_key` instead of `shader_id`.
+  ```
+
+This format is enforced by Commitizen via the `commit-msg` hook.
 ## Versioning And Changelog
 
 Commitizen is configured in `pyproject.toml` and updates `CHANGELOG.md` on version bumps. To create a new version, run:
