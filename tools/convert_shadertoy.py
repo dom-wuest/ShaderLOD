@@ -8,10 +8,12 @@ HLSL into a Slang file with project-specific entry points.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,10 +22,15 @@ from typing import Any
 REQUIRED_TOOLS = ("glslangValidator", "spirv-cross", "slangc")
 SUPPORTED_SAMPLER_TYPES = {
     "texture": "sampler2D",
+    "2d": "sampler2D",
+    "texture2d": "sampler2D",
+    "tex2d": "sampler2D",
     "buffer": "sampler2D",
     "video": "sampler2D",
     "keyboard": "sampler2D",
     "cubemap": "samplerCube",
+    "cube": "samplerCube",
+    "texturecube": "samplerCube",
     "volume": "sampler3D",
 }
 
@@ -137,7 +144,9 @@ def _extract_generated_uniform_symbols(hlsl_text: str) -> dict[str, str]:
     ):
         match = re.search(rf"\b\w+\s+(\w+_{suffix})\b", hlsl_text)
         if not match:
-            raise ConversionError(f"Could not find generated uniform symbol for {suffix}")
+            raise ConversionError(
+                f"Could not find generated uniform symbol for {suffix}"
+            )
         mapping[match.group(1)] = target
     return mapping
 
@@ -259,7 +268,9 @@ def _inject_missing_static_initializers(
     return updated
 
 
-def _channel_declarations(inputs: list[dict[str, Any]], warnings: list[str]) -> list[str]:
+def _channel_declarations(
+    inputs: list[dict[str, Any]], warnings: list[str]
+) -> list[str]:
     """Create GLSL channel declarations from renderpass inputs.
 
     Unsupported input types are mapped to sampler2D as a compatibility fallback,
@@ -269,7 +280,10 @@ def _channel_declarations(inputs: list[dict[str, Any]], warnings: list[str]) -> 
 
     for inp in inputs:
         channel = inp.get("channel")
-        ctype = inp.get("ctype", "")
+        raw_type = inp.get("ctype")
+        if raw_type is None:
+            raw_type = inp.get("type")
+        ctype = str(raw_type).strip().lower() if raw_type is not None else ""
         if channel is None:
             warnings.append(f"Input without channel index encountered: ctype={ctype!r}")
             continue
@@ -298,7 +312,9 @@ def _channel_declarations(inputs: list[dict[str, Any]], warnings: list[str]) -> 
     lines = []
     for channel in sorted(selected):
         _, sampler = selected[channel]
-        lines.append(f"layout(binding={1 + channel}) uniform {sampler} iChannel{channel};")
+        lines.append(
+            f"layout(binding={1 + channel}) uniform {sampler} iChannel{channel};"
+        )
     return lines
 
 
@@ -374,7 +390,9 @@ def adapt_hlsl_to_slang(
         code = re.sub(rf"\b{re.escape(src_name)}\b", dst_name, code)
     code = _sanitize_slang_identifiers(code)
     if global_initializers:
-        code = _inject_missing_static_initializers(code, global_initializers, warnings or [])
+        code = _inject_missing_static_initializers(
+            code, global_initializers, warnings or []
+        )
 
     code = re.sub(r"^\s*static\s+float4\s+gl_FragCoord;\s*$", "", code, flags=re.M)
     code = re.sub(r"^\s*static\s+float4\s+outColor;\s*$", "", code, flags=re.M)
@@ -483,7 +501,9 @@ def convert_shader(
                 glsl_to_hlsl(glsl_path, spv_path, hlsl_path)
                 hlsl_text = hlsl_path.read_text(encoding="utf-8")
             else:
-                with tempfile.TemporaryDirectory(prefix=f"shadertoy_{shader_id}_{idx}_") as td:
+                with tempfile.TemporaryDirectory(
+                    prefix=f"shadertoy_{shader_id}_{idx}_"
+                ) as td:
                     temp_dir = Path(td)
                     glsl_path = temp_dir / "shader.frag"
                     spv_path = temp_dir / "shader.spv"
@@ -492,7 +512,9 @@ def convert_shader(
                     glsl_to_hlsl(glsl_path, spv_path, hlsl_path)
                     hlsl_text = hlsl_path.read_text(encoding="utf-8")
 
-            source_initializers = _extract_global_initializers(str(renderpass.get("code", "")))
+            source_initializers = _extract_global_initializers(
+                str(renderpass.get("code", ""))
+            )
             slang_text = adapt_hlsl_to_slang(
                 hlsl_text,
                 idx,
@@ -533,3 +555,67 @@ def convert_shader(
         renderpasses=pass_results,
         warnings=all_warnings,
     )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Convert one or many Shadertoy shader.json files into per-renderpass Slang files."
+        )
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=Path("shadertoys"),
+        help="Path to shader.json or a directory containing <id>/shader.json files.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("slangtoys"),
+        help="Output root directory for converted shaders.",
+    )
+    parser.add_argument(
+        "--no-validate",
+        action="store_true",
+        help="Skip slangc entry-point compilation checks.",
+    )
+    parser.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="Keep intermediate GLSL/SPIR-V/HLSL files in _tmp_<shader_id>/.",
+    )
+    args = parser.parse_args()
+
+    try:
+        shader_jsons = find_shader_jsons(args.input)
+    except ConversionError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    had_error = False
+    for shader_json in shader_jsons:
+        try:
+            result = convert_shader(
+                shader_json,
+                args.output,
+                validate=not args.no_validate,
+                keep_temp=args.keep_temp,
+            )
+            print(
+                "SUCCESS: "
+                f"{result.url} | {result.shader_name} by {result.username} | "
+                f"passes={len(result.renderpasses)} | warnings={len(result.warnings)} | "
+                f"output={result.output_dir}"
+            )
+            for warning in result.warnings:
+                print(f"  WARN: {warning}")
+        except ConversionError as exc:
+            had_error = True
+            print(f"ERROR: {exc}", file=sys.stderr)
+
+    return 1 if had_error else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

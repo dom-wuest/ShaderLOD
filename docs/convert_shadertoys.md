@@ -13,13 +13,19 @@ The converter requires these command line tools to be installed and available in
 Convert all shaders under `shadertoys/<id>/shader.json` into `slangtoys/<id>/`:
 
 ```bash
-python tools/convert_shadertoy.py --input shadertoys --output slangtoys
+uv run tools/convert_shadertoy.py
 ```
 
 Convert a single shader:
 
 ```bash
-python tools/convert_shadertoy.py --input shadertoys/Xds3zN/shader.json --output slangtoys
+uv run tools/convert_shadertoy.py --input shadertoys/Xds3zN/shader.json --output slangtoys
+```
+
+Example:
+
+```bash
+uv run tools/convert_shadertoy.py --input shadertoys/Xds3zN/shader.json
 ```
 
 Output layout:
@@ -46,7 +52,7 @@ Use the converter from other scripts:
 
 ```python
 from pathlib import Path
-from tools.shadertoy_converter import convert_shader
+from tools.convert_shadertoy import convert_shader
 
 result = convert_shader(
     Path("shadertoys/Xds3zN/shader.json"),
@@ -61,7 +67,7 @@ print(result.url, result.output_dir)
 After conversion, launch a windowed app directly from the generated `shader.json`:
 
 ```bash
-python samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
+uv run samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
 ```
 
 Notes:
