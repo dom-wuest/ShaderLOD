@@ -161,6 +161,15 @@ def _sanitize_slang_identifiers(code: str) -> str:
     return code
 
 
+def _strip_hlsl_register_bindings(code: str) -> str:
+    """Remove HLSL register bindings (for example `: register(t1)`) for Slang."""
+    return re.sub(
+        r"\s*:\s*register\(\s*[tusb]\d+\s*(?:,\s*space\d+\s*)?\)",
+        "",
+        code,
+    )
+
+
 def _strip_glsl_comments(glsl_text: str) -> str:
     no_block = re.sub(r"/\*.*?\*/", "", glsl_text, flags=re.S)
     return re.sub(r"//.*?$", "", no_block, flags=re.M)
@@ -384,6 +393,7 @@ def adapt_hlsl_to_slang(
     # Keep resource declarations after cbuffer (iChannel textures/samplers),
     # but remove generated pipeline wrappers and replace generated uniform symbols.
     code = hlsl_text[cbuffer_match.end() :]
+    code = _strip_hlsl_register_bindings(code)
 
     uniform_map = _extract_generated_uniform_symbols(hlsl_text)
     for src_name, dst_name in uniform_map.items():
