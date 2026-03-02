@@ -88,7 +88,10 @@ def main() -> None:
         help="Fixed iTime value used for final still renders and evaluation sampling",
     )
     parser.add_argument(
-        "--max-iterations", type=int, default=10000, help="Maximum training iterations"
+        "--max-iterations",
+        type=int,
+        default=1000000,
+        help="Maximum training iterations",
     )
     parser.add_argument(
         "--eval-frames", type=int, default=100, help="Number of evaluation frames"
@@ -180,15 +183,15 @@ def main() -> None:
     model = ModuleChain(encoding, mlp)
 
     training_config = TrainingLoopConfig(
-        batch_size=2048,
-        samples_per_epoch=32768,
+        batch_size=128 * 128,
+        samples_per_epoch=128 * 128 * 500,
         max_iterations=args.max_iterations,
-        validation_samples=2048,
+        validation_samples=128 * 128,
         training_buffer_name_prefix="tb",
         grad_scale=128.0,
         random_seed=7,
         log_initial_dataset_artifact=True,
-        training_buffer_acceptance_probability=0.05,
+        training_buffer_acceptance_probability=0.2,
     )
     learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=learning_rate)
     early_stopping = PatienceEarlyStopping(patience=8, min_delta=1e-5)
