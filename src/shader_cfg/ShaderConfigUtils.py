@@ -40,6 +40,38 @@ def _is_remote_path(path: Union[Path, str]) -> bool:
     return text.startswith("http://") or text.startswith("https://")
 
 
+def _discover_cubemap_faces(single_path: Path) -> Optional[List[Path]]:
+    """Resolve 6 cubemap face files from a single Shadertoy cubemap source path.
+
+    Supported local layouts:
+    - `<name>_0.ext` ... `<name>_5.ext`
+    - `<name>.ext` plus `<name>_1.ext` ... `<name>_5.ext`
+    - `<name>_1.ext` ... `<name>_6.ext`
+    """
+    parent = single_path.parent
+    stem = single_path.stem
+    suffix = single_path.suffix
+
+    # Preferred numeric face convention.
+    faces_0_to_5 = [parent / f"{stem}_{i}{suffix}" for i in range(6)]
+    if all(p.exists() for p in faces_0_to_5):
+        return faces_0_to_5
+
+    # Shadertoy mirror layout often uses the base file as first face.
+    faces_base_plus_1_to_5 = [single_path] + [
+        parent / f"{stem}_{i}{suffix}" for i in range(1, 6)
+    ]
+    if all(p.exists() for p in faces_base_plus_1_to_5):
+        return faces_base_plus_1_to_5
+
+    # Alternate numbering.
+    faces_1_to_6 = [parent / f"{stem}_{i}{suffix}" for i in range(1, 7)]
+    if all(p.exists() for p in faces_1_to_6):
+        return faces_1_to_6
+
+    return None
+
+
 def _attach_input(
     device: spy.Device,
     renderer: FragmentRenderer,
@@ -93,7 +125,7 @@ def _attach_input(
         renderer.attach(TextureAttachment(tex2d, channel))
         return
 
-    if ctype == "cubemap":
+    if ctype in {"cubemap", "cube", "texturecube"}:
         if isinstance(resolved, list):
             local_paths = [Path(p) for p in resolved if not _is_remote_path(p)]
             missing = [p for p in local_paths if not p.exists()]
@@ -125,11 +157,24 @@ def _attach_input(
             )
             return
 
-        # Shadertoy cube maps are often shipped as single-file assets; this path is not decoded yet.
-        _warn(
-            warnings,
-            f"Skipping cubemap channel {channel}: single-file cubemap '{resolved}' is not supported; provide 6 face files.",
+        resolved_path = Path(resolved)
+        faces = _discover_cubemap_faces(resolved_path)
+        if faces is None:
+            _warn(
+                warnings,
+                "Skipping cubemap channel "
+                f"{channel}: could not resolve 6 cubemap faces from '{resolved_path}'. "
+                "Supported layouts are <name>_0..5.ext, <name>.ext + <name>_1..5.ext, or <name>_1..6.ext.",
+            )
+            return
+
+        cubemap = TextureCubemap(
+            device,
+            faces,
+            sampler_config=sampler_config,
+            vflip=input_config.sampler.vflip,
         )
+        renderer.attach(TextureAttachment(cubemap, channel))
         return
 
     if ctype == "volume":
@@ -265,22 +310,35 @@ def texture_cubemap_from_config(
     if input_config is None:
         raise ValueError(f"No input configuration found for channel {channel}")
 
-    if input_config.ctype.lower() != "cubemap":
+    if input_config.ctype.lower() not in {"cubemap", "cube", "texturecube"}:
         raise ValueError(f"Channel {channel} is not a cubemap input")
 
     resolved = config.resolve_input_paths(input_config)
-    if not isinstance(resolved, list) or len(resolved) != 6:
-        raise ValueError(
-            f"Cubemap channel {channel} requires exactly 6 local face paths"
-        )
-    if any(_is_remote_path(p) for p in resolved):
-        raise ValueError(f"Cubemap channel {channel} points to remote URL(s)")
-    resolved_paths = [Path(p) for p in resolved]
-    missing = [p for p in resolved_paths if not p.exists()]
-    if missing:
-        raise FileNotFoundError(
-            f"Cubemap channel {channel} has missing faces: {', '.join(str(p) for p in missing)}"
-        )
+    if isinstance(resolved, list):
+        if len(resolved) != 6:
+            raise ValueError(
+                f"Cubemap channel {channel} requires exactly 6 local face paths"
+            )
+        if any(_is_remote_path(p) for p in resolved):
+            raise ValueError(f"Cubemap channel {channel} points to remote URL(s)")
+        resolved_paths = [Path(p) for p in resolved]
+        missing = [p for p in resolved_paths if not p.exists()]
+        if missing:
+            raise FileNotFoundError(
+                f"Cubemap channel {channel} has missing faces: {', '.join(str(p) for p in missing)}"
+            )
+    else:
+        if _is_remote_path(resolved):
+            raise ValueError(
+                f"Cubemap channel {channel} points to remote URL: {resolved}"
+            )
+        resolved_paths = _discover_cubemap_faces(Path(resolved))
+        if resolved_paths is None:
+            raise ValueError(
+                "Cubemap channel "
+                f"{channel} could not resolve 6 faces from '{resolved}'. "
+                "Supported layouts are <name>_0..5.ext, <name>.ext + <name>_1..5.ext, or <name>_1..6.ext."
+            )
 
     return TextureCubemap(
         device,

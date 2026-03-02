@@ -52,16 +52,32 @@ class InputConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "InputConfig":
         # Back-compat for old config keys: `type` instead of `ctype`.
-        ctype = str(data.get("ctype", data.get("type", "texture")))
-        src: Union[str, List[str]] = data.get("src", "")
-        if not isinstance(src, (str, list)):
-            src = str(src)
+        ctype = str(data.get("ctype", data.get("type", "texture"))).strip().lower()
+
+        # Support Shadertoy schema (`filepath`) and local schema (`src`).
+        raw_src: Any = data.get("src")
+        if raw_src is None:
+            raw_src = data.get("filepath")
+        if raw_src is None:
+            raw_src = data.get("filepaths")
+        if raw_src is None:
+            raw_src = data.get("previewfilepath", "")
+
+        src: Union[str, List[str]]
+        if isinstance(raw_src, list):
+            src = [str(p) for p in raw_src]
+        elif isinstance(raw_src, str):
+            src = raw_src
+        else:
+            src = str(raw_src) if raw_src is not None else ""
         return cls(
             channel=int(data["channel"]),
             ctype=ctype,
             src=src,
             sampler=SamplerConfig.from_dict(data.get("sampler", {})),
-            input_id=int(data["id"]) if "id" in data and str(data["id"]).isdigit() else None,
+            input_id=int(data["id"])
+            if "id" in data and str(data["id"]).isdigit()
+            else None,
         )
 
 
@@ -78,7 +94,9 @@ class RenderPassConfig:
     @classmethod
     def from_dict(cls, index: int, data: Dict[str, Any]) -> "RenderPassConfig":
         raw_inputs = data.get("inputs", [])
-        inputs = [InputConfig.from_dict(inp) for inp in raw_inputs if isinstance(inp, dict)]
+        inputs = [
+            InputConfig.from_dict(inp) for inp in raw_inputs if isinstance(inp, dict)
+        ]
         return cls(
             index=index,
             pass_type=str(data.get("type", "unknown")),
@@ -102,7 +120,9 @@ class ShaderConfig:
     _base_dir: Optional[Path] = None
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any], base_dir: Optional[Path] = None) -> "ShaderConfig":
+    def from_dict(
+        cls, data: Dict[str, Any], base_dir: Optional[Path] = None
+    ) -> "ShaderConfig":
         # Shadertoy schema
         if "renderpass" in data:
             info = data.get("info", {})
@@ -132,7 +152,7 @@ class ShaderConfig:
     @classmethod
     def load(cls, json_path: Union[str, Path]) -> "ShaderConfig":
         """Load shader configuration from a JSON file."""
-        json_path = Path(json_path)
+        json_path = Path(json_path).resolve()
         with json_path.open("r", encoding="utf-8") as f:
             data = json.load(f)
         return cls.from_dict(data, base_dir=json_path.parent)
@@ -156,7 +176,9 @@ class ShaderConfig:
             return 0
         return image_pass.index
 
-    def get_inputs_for_pass(self, pass_index: Optional[int] = None) -> List[InputConfig]:
+    def get_inputs_for_pass(
+        self, pass_index: Optional[int] = None
+    ) -> List[InputConfig]:
         """Get input configuration for one pass."""
         if not self.renderpasses:
             return self.inputs
@@ -180,7 +202,9 @@ class ShaderConfig:
         idx = self.get_image_pass_index() if pass_index is None else pass_index
         return self._base_dir / f"renderpass_{idx}.slang"
 
-    def get_input_by_channel(self, channel: int, pass_index: Optional[int] = None) -> Optional[InputConfig]:
+    def get_input_by_channel(
+        self, channel: int, pass_index: Optional[int] = None
+    ) -> Optional[InputConfig]:
         """Get input configuration for a specific channel."""
         for inp in self.get_inputs_for_pass(pass_index):
             if inp.channel == channel:
@@ -194,7 +218,7 @@ class ShaderConfig:
             return src_path
 
         if self._base_dir is None:
-            return Path(src_path.lstrip("/"))
+            return Path(src_path.lstrip("/")).resolve()
 
         # Shadertoy sources are typically `/media/<...>`.
         if src_path.startswith("/media/"):
@@ -202,8 +226,13 @@ class ShaderConfig:
             for root in [self._base_dir, *self._base_dir.parents]:
                 candidate = root / "media" / rel
                 if candidate.exists():
-                    return candidate
-            return self._base_dir.parents[1] / "media" / rel if len(self._base_dir.parents) > 1 else self._base_dir / "media" / rel
+                    return candidate.resolve()
+            fallback = (
+                self._base_dir.parents[1] / "media" / rel
+                if len(self._base_dir.parents) > 1
+                else self._base_dir / "media" / rel
+            )
+            return fallback.resolve()
 
         # Relative path fallback.
         return (self._base_dir / src_path).resolve()
@@ -212,7 +241,9 @@ class ShaderConfig:
         self, input_config: InputConfig
     ) -> Union[Path, str, List[Union[Path, str]]]:
         """Resolve one input to local path(s)."""
-        if isinstance(input_config.src, Sequence) and not isinstance(input_config.src, str):
+        if isinstance(input_config.src, Sequence) and not isinstance(
+            input_config.src, str
+        ):
             return [self.resolve_media_path(str(p)) for p in input_config.src]
         return self.resolve_media_path(str(input_config.src))
 

@@ -114,7 +114,7 @@ class Texture2D:
     def _load_texture(self) -> None:
         loader = spy.TextureLoader(self.device)
         print(f"Loading texture: {self.path}")
-        bitmap = spy.Bitmap.load_from_file(str(self.path))
+        bitmap = spy.Bitmap.load_from_file(self.path)
         if self.vflip:
             bitmap.vflip()
         self.texture = loader.load_texture(
@@ -157,24 +157,29 @@ class TextureCubemap:
     def _load_cubemap(self) -> None:
         loader = spy.TextureLoader(self.device)
         options = _texture_loader_options(self.sampler_config)
-
-        print(f"Loading cubemap with faces: {[str(p) for p in self.paths]}")
-        bitmaps = [spy.Bitmap.load_from_file(str(p)) for p in self.paths]
+        bitmaps = [spy.Bitmap.load_from_file(p) for p in self.paths]
         if self.vflip:
             for bitmap in bitmaps:
                 bitmap.vflip()
 
         try:
-            tex_arr = loader.load_texture_array(bitmaps, options=options)
-        except Exception:
-            tex_arr = loader.load_texture_array(
-                [str(p) for p in self.paths], options=options
-            )
+            textures = [
+                loader.load_texture(bitmap, options=options) for bitmap in bitmaps
+            ]
+        except Exception as e:
+            raise RuntimeError(f"Failed to load cubemap faces: {e}")
 
-        face_size = tex_arr.width
+        assert len(textures) == 6
+        assert all(tex.format == textures[0].format for tex in textures)
+        assert all(
+            tex.width == textures[0].width and tex.height == textures[0].height
+            for tex in textures
+        )
+
+        face_size = textures[0].width
         cubemap = self.device.create_texture(
             type=spy.TextureType.texture_cube,
-            format=tex_arr.format,
+            format=textures[0].format,
             width=face_size,
             height=face_size,
             usage=spy.TextureUsage.shader_resource,
@@ -188,8 +193,8 @@ class TextureCubemap:
                 dst_layer=i,
                 dst_mip=0,
                 dst_offset=[0, 0, 0],
-                src=tex_arr,
-                src_layer=i,
+                src=textures[i],
+                src_layer=0,
                 src_mip=0,
                 src_offset=[0, 0, 0],
             )
