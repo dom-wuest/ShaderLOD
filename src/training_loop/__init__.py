@@ -14,6 +14,15 @@ from .sampling import (
     UniformSamplingStrategy,
     sample_uniforms,
 )
+from .batch_provider import (
+    DatasetBatchProvider,
+    InMemoryDatasetBatchProvider,
+)
+from .dataset import (
+    CollectedDataset,
+    DatasetCollectionConfig,
+    collect_dataset,
+)
 from .training import (
     ConstantLearningRateScheduler,
     EarlyStoppingDecision,
@@ -36,6 +45,11 @@ __all__ = [
     "UniformSamplingStrategy",
     "evaluate_renderer_pair",
     "sample_uniforms",
+    "DatasetBatchProvider",
+    "InMemoryDatasetBatchProvider",
+    "DatasetCollectionConfig",
+    "CollectedDataset",
+    "collect_dataset",
     "ConstantLearningRateScheduler",
     "EarlyStoppingDecision",
     "LearningRateScheduler",

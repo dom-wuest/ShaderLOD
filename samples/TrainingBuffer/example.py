@@ -45,7 +45,6 @@ def main():
         dtype=spy.DataType.float32,
         num_elems=128 * 128,
         elem_size=5,
-        acceptance_probability=0.1,
     )
     print(f"Created training buffer with capacity for {trainBuf.num_elems} entries.")
     renderer.attach(AtomicTrainingSampleBufferAttachment(trainBuf, "tb"))

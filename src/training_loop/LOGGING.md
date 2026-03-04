@@ -1,56 +1,81 @@
 # Training Loop Logging Reference
 
-The `train_model(...)` loop logs the following values to the provided `wandb.run`.
+The dataset + training pipeline is split into two stages:
+
+1. `collect_dataset(...)` logs `dataset/*` metrics for one-time sample collection/splitting.
+2. `train_model(...)` logs `train/*` and `validation/*` metrics for optimization/evaluation.
 
 Current implementation assumptions:
 
 - Model element type must be `half` (`model.elem_name == "half"`).
-- Training/validation `AtomicTrainingSampleBuffer` dtype must be `float32` (sample rows are consumed as `float` in shader code).
+- Dataset buffers consumed by `train_model(...)` must be `float32`.
 
-## Per-epoch metrics (`run.log`)
+## Dataset collection metrics (`collect_dataset`, `run.log`)
+
+### Per-frame collection metrics
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `dataset/collection/frame` | int | 1-based frame number during collection. |
+| `dataset/collection/render_index` | int | 0-based render index passed to the sampling strategy. |
+| `dataset/collection/samples_collected_this_frame` | int | Number of newly appended samples from this render call. |
+| `dataset/collection/samples_collected_total` | int | Running total collected samples after this frame. |
+| `dataset/collection/uniforms` | dict | Uniforms used for this frame's render call. |
+
+### Collection summary metrics
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `dataset/collection/frames_rendered` | int | Number of render calls used to collect the full dataset. |
+| `dataset/collection/total_duration_s` | float | End-to-end collection duration in seconds. |
+| `dataset/collection/target_total_samples` | int | Requested `train_samples + validation_samples`. |
+| `dataset/collection/uniforms_used` | list[dict] | Uniforms used for all collection render calls. |
+| `dataset/collection/samples_per_frame` | list[int] | Per-frame collected sample counts. |
+| `dataset/train/num_samples` | int | Number of training samples in the final split. |
+| `dataset/validation/num_samples` | int | Number of validation samples in the final split. |
+| `dataset/train/sample_dim_min` | list[float] | Per-dimension minimum over training samples. |
+| `dataset/train/sample_dim_mean` | list[float] | Per-dimension mean over training samples. |
+| `dataset/train/sample_dim_max` | list[float] | Per-dimension maximum over training samples. |
+| `dataset/validation/sample_dim_min` | list[float] | Per-dimension minimum over validation samples. |
+| `dataset/validation/sample_dim_mean` | list[float] | Per-dimension mean over validation samples. |
+| `dataset/validation/sample_dim_max` | list[float] | Per-dimension maximum over validation samples. |
+
+The same collection summary keys are also written to `run.summary`.
+
+## Training metrics (`train_model`, `run.log`)
 
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `train/epoch` | int | 1-based epoch index. |
-| `train/optimizer_step` | int | Last optimizer step index completed in the epoch. |
-| `train/loss` | float | Mean training loss on the epoch's collected training buffer. |
-| `train/num_samples` | int | Number of training samples used for epoch loss evaluation (`samples_per_epoch`). |
+| `train/optimizer_step` | int | Last optimizer step completed in the epoch. |
+| `train/loss` | float | Mean training loss over the full training dataset. |
+| `train/num_samples` | int | Number of training samples used for train-loss evaluation. |
 | `train/num_batches` | int | Number of optimization batches executed in the epoch. |
-| `train/learning_rate_last` | float | Learning rate used for the last batch in the epoch. |
-| `train/epoch_duration_s` | float | End-to-end epoch time in seconds (collection + optimization + validation). |
-| `train/sample_collection_duration_s` | float | Time spent rendering training samples into the training buffer. |
-| `train/training_duration_s` | float | Time spent running optimization batches only. |
-| `train/loss_eval_duration_s` | float | Time spent evaluating training loss on the collected training dataset. |
-| `train/sample_collection_renders` | int | Number of `renderer.render(...)` calls used to fill the training buffer for the epoch. |
-| `train/sample_collection_uniforms` | list[dict] | Uniform dictionaries used for each render call while collecting training samples in that epoch. |
-| `validation/loss` | float | Mean validation loss on the fixed validation buffer. |
-| `validation/num_samples` | int | Number of validation samples used to compute validation loss. |
-| `validation/duration_s` | float | Time spent computing validation loss. |
-| `validation/sample_collection_duration_s` | float | Logged at `train/epoch = 0`; time spent collecting the fixed validation dataset. |
-| `validation/sample_collection_renders` | int | Logged at `train/epoch = 0`; number of render calls used for validation dataset collection. |
-| `validation/sample_collection_uniforms` | list[dict] | Logged at `train/epoch = 0`; uniforms used for each validation collection render call. |
-| `train/config/training_buffer_acceptance_probability` | float | Logged at `train/epoch = 0`; acceptance probability used for training-buffer sample collection. |
-| `train/config/validation_buffer_acceptance_probability` | float | Logged at `train/epoch = 0`; acceptance probability used for validation-buffer sample collection. |
+| `train/learning_rate_last` | float | Learning rate used by the last batch in the epoch. |
+| `train/epoch_duration_s` | float | End-to-end epoch duration in seconds. |
+| `train/training_duration_s` | float | Time spent in optimization batches only. |
+| `train/loss_eval_duration_s` | float | Time spent evaluating training loss. |
+| `validation/loss` | float | Mean validation loss over the full validation dataset. |
+| `validation/num_samples` | int | Number of validation samples used for validation loss. |
+| `validation/duration_s` | float | Time spent evaluating validation loss. |
 
-## Run summary (`run.summary`)
+## Training summary (`train_model`, `run.summary`)
 
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `train/final_loss` | float | Training loss from the last completed epoch. |
 | `validation/final_loss` | float | Validation loss from the last completed epoch. |
 | `train/epochs_completed` | int | Number of completed epochs. |
-| `train/iterations_completed` | int | Number of completed optimizer steps (batches). |
-| `train/total_duration_s` | float | Total training-loop wall time in seconds. |
+| `train/iterations_completed` | int | Number of completed optimizer steps. |
+| `train/total_duration_s` | float | Total optimization-loop duration in seconds. |
 | `finish/reason` | string | Finish code: `max_iter`, `early_stop`, or `NaN`. |
-| `train/config/training_buffer_acceptance_probability` | float | Effective acceptance probability used for the training buffer. |
-| `train/config/validation_buffer_acceptance_probability` | float | Effective acceptance probability used for the validation buffer (`TrainingLoopConfig.validation_buffer_acceptance_probability` or training probability fallback). |
-| `validation/sample_collection_duration_s` | float | Time spent collecting the initial validation dataset. |
-| `validation/sample_collection_renders` | int | Number of renders used to collect validation samples. |
-| `finish/early_stop_detail` | string | Additional detail from the early-stopping criterion (only set when early stopping triggers). |
+| `finish/early_stop_detail` | string | Additional early-stop detail (when early stopping triggers). |
+| `dataset/train/num_samples` | int | Training sample count used by the dataset provider. |
+| `dataset/validation/num_samples` | int | Validation sample count used by the dataset provider. |
 
-## Dataset artifact
+## Dataset artifact (`collect_dataset`)
 
-When `TrainingLoopConfig.log_initial_dataset_artifact=True`, one artifact is logged once before the first optimization batch:
+When `DatasetCollectionConfig.log_dataset_artifact=True`, one artifact is logged:
 
 | Artifact | Contents |
 | --- | --- |

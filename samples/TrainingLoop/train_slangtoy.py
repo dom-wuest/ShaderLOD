@@ -22,6 +22,8 @@ from shader_cfg.ShaderConfigUtils import create_renderer_from_config
 from training_loop.evaluation import evaluate_renderer_pair
 from training_loop.metrics import MSETextureMetricGPU
 from training_loop.sampling import TimeUniformSampler
+from training_loop.dataset import DatasetCollectionConfig, collect_dataset
+from training_loop.batch_provider import InMemoryDatasetBatchProvider
 from training_loop.training import (
     ConstantLearningRateScheduler,
     PatienceEarlyStopping,
@@ -184,14 +186,18 @@ def main() -> None:
 
     training_config = TrainingLoopConfig(
         batch_size=128 * 128,
-        samples_per_epoch=128 * 128 * 500,
         max_iterations=args.max_iterations,
-        validation_samples=128 * 128,
-        training_buffer_name_prefix="tb",
         grad_scale=128.0,
         random_seed=7,
-        log_initial_dataset_artifact=True,
-        training_buffer_acceptance_probability=0.2,
+    )
+    dataset_config = DatasetCollectionConfig(
+        sample_shape=(model.fan_in + model.fan_out,),
+        train_samples=128 * 128 * 500,
+        validation_samples=128 * 128,
+        buffer_name_prefix="tb",
+        random_seed=7,
+        max_collection_renders=20_000,
+        log_dataset_artifact=True,
     )
     learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=learning_rate)
     early_stopping = PatienceEarlyStopping(patience=8, min_delta=1e-5)
@@ -215,13 +221,24 @@ def main() -> None:
         mode="offline",
         tags=["sample", "training-loop", "train-slangtoy"],
     ) as training_run:
+        collected_dataset = collect_dataset(
+            device=device,
+            run=training_run,
+            renderer=collect_renderer,
+            uniform_sampling_strategy=train_sampler,
+            config=dataset_config,
+        )
+        batch_provider = InMemoryDatasetBatchProvider(
+            device=device,
+            training_buffer=collected_dataset.train_buffer,
+            validation_buffer=collected_dataset.validation_buffer,
+        )
         train_result = train_model(
             model=model,
             device=device,
             run=training_run,
-            renderer=collect_renderer,
+            batch_provider=batch_provider,
             learning_rate_scheduler=learning_rate_scheduler,
-            uniform_sampling_strategy=train_sampler,
             early_stopping_criteria=early_stopping,
             loss_name=loss_name,
             config=training_config,
@@ -243,8 +260,14 @@ def main() -> None:
             model_encoding_num_frequencies
         )
         training_run.summary["train/config/learning_rate"] = learning_rate
-        training_run.summary["train/config/samples_per_epoch"] = (
-            training_config.samples_per_epoch
+        training_run.summary["train/config/train_samples"] = (
+            dataset_config.train_samples
+        )
+        training_run.summary["train/config/validation_samples"] = (
+            dataset_config.validation_samples
+        )
+        training_run.summary["dataset/collection/config/max_collection_renders"] = (
+            dataset_config.max_collection_renders
         )
 
         print(f"Training finished: {train_result.finish_reason}")

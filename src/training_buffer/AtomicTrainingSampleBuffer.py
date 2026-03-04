@@ -1,7 +1,10 @@
-import slangpy as spy
-import numpy as np
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+import slangpy as spy
 
 from adapter.RenderAttachment import RenderAttachment
 
@@ -9,24 +12,22 @@ TRAINING_BUFFER_SHADER_PATH = Path(__file__).parent / "shaders"
 
 
 class AtomicTrainingSampleBuffer:
-    """GPU-side append-only sample buffer with an atomic write counter.
+    """GPU-side append-only sample buffer backed by an atomic write counter.
 
-    This class is intended for renderer-driven dataset collection where many shader
-    invocations append samples concurrently in arbitrary order.
+    Use this buffer only for concurrent sample collection where many shader
+    invocations append samples in undefined order.
 
-    The backing storage is:
-    - `data`: a flat structured buffer storing packed sample rows
-    - `counter`: a single `uint` incremented atomically by shader threads
+    Storage layout:
+    - `data`: flat structured buffer containing packed sample rows
+    - `counter`: one `uint` byte-address buffer incremented via atomics
 
-    Each appended sample is expected to contain `elem_size` scalar values.
+    One logical sample contains `elem_size` scalar values.
 
     Args:
-        device: SlangPy device that allocates and owns the GPU buffers.
-        dtype: Element scalar type (`float16` or `float32` typically).
-        elem_size: Number of scalar values in one logical sample row.
-        num_elems: Maximum number of sample rows stored in `data`.
-        acceptance_probability: Optional probability used by shader-side logic to
-            probabilistically accept candidate samples.
+        device: SlangPy device owning the GPU buffers.
+        dtype: Scalar element type (`float16` or `float32`).
+        elem_size: Number of scalars in each logical sample row.
+        num_elems: Maximum number of logical sample rows.
     """
 
     def __init__(
@@ -35,20 +36,16 @@ class AtomicTrainingSampleBuffer:
         dtype: spy.DataType,
         elem_size: int,
         num_elems: int,
-        acceptance_probability: float = 1.0,
     ):
         if elem_size <= 0:
             raise ValueError("elem_size must be > 0")
         if num_elems <= 0:
             raise ValueError("num_elems must be > 0")
-        if acceptance_probability < 0.0 or acceptance_probability > 1.0:
-            raise ValueError("acceptance_probability must be within [0, 1]")
 
         self.device = device
         self.dtype = dtype
         self.np_dtype = np.float16 if dtype == spy.DataType.float16 else np.float32
         self.dtype_size = 2 if dtype == spy.DataType.float16 else 4
-        self.acceptance_probability = acceptance_probability
         self.elem_size = elem_size
         self.num_elems = num_elems
 
@@ -75,31 +72,30 @@ class AtomicTrainingSampleBuffer:
     def clear(self) -> None:
         """Reset the atomic write counter to zero.
 
-        This does not clear buffer contents in `data`; it only resets how many
-        entries are considered valid.
+        This does not clear underlying `data`; it only resets the valid sample
+        count tracked by `counter`.
         """
         self.counter.copy_from_numpy(np.array([0], dtype=np.uint32))
 
     def get_write_count(self) -> int:
-        """Return the raw number of attempted appends.
+        """Return the raw number of append attempts.
 
-        The value may exceed `num_elems` when shader threads keep appending after
-        capacity is reached.
+        This may exceed `num_elems` when more threads append than capacity allows.
         """
-        return self.counter.to_numpy()[0]
+        return int(self.counter.to_numpy()[0])
 
     def get_count(self) -> int:
-        """Return the number of readable sample rows currently stored.
+        """Return the number of readable rows currently stored.
 
-        This value is clamped to `num_elems`.
+        The value is clamped to `num_elems`.
         """
-        return min(self.counter.to_numpy()[0], self.num_elems)
+        return min(int(self.counter.to_numpy()[0]), int(self.num_elems))
 
     def get_data(self) -> np.ndarray:
-        """Read back valid sample rows as a `numpy.ndarray`.
+        """Read valid sample rows back to CPU memory.
 
         Returns:
-            Array with shape `(get_count(), elem_size)` and dtype matching `dtype`.
+            `numpy.ndarray` with shape `(get_count(), elem_size)`.
         """
         return (
             self.data.to_numpy()
@@ -109,16 +105,12 @@ class AtomicTrainingSampleBuffer:
 
     @property
     def type_name(self) -> str:
-        """Return the Slang generic type name for this buffer."""
+        """Return the matching Slang generic type name for this instance."""
         dtype_name = "half" if self.dtype == spy.DataType.float16 else "float"
         return f"AtomicTrainingSampleBuffer<{dtype_name}, {self.elem_size}>"
 
     def get_this(self) -> dict[str, Any]:
-        """Return shader-binding payload for direct cursor assignment.
-
-        This is a low-level helper for integrations that bind fields manually.
-        Prefer `AtomicTrainingSampleBufferAttachment` for renderer integration.
-        """
+        """Return low-level field mapping for SlangPy struct binding."""
         return {
             "data": self.data,
             "counter": self.counter,
@@ -127,13 +119,12 @@ class AtomicTrainingSampleBuffer:
 
 
 class AtomicTrainingSampleBufferAttachment(RenderAttachment):
-    """Renderer attachment that binds an atomic sample buffer to shader fields.
+    """Bind an :class:`AtomicTrainingSampleBuffer` to shader fields.
 
-    Required shader fields are derived from `name_prefix`:
-    - `<prefix>_data` (`RWStructuredBuffer`)
-    - `<prefix>_counter` (`RWByteAddressBuffer`)
-    - `<prefix>_maxEntries` (`uint`)
-    - `<prefix>_acceptanceProbability` (`float`)
+    Required shader fields for `name_prefix="tb"` are:
+    - `tb_data`
+    - `tb_counter`
+    - `tb_maxEntries`
     """
 
     def __init__(
@@ -141,33 +132,29 @@ class AtomicTrainingSampleBufferAttachment(RenderAttachment):
         training_buffer: AtomicTrainingSampleBuffer,
         name_prefix: str = "tb",
     ):
-        """Create an attachment for a specific atomic sample buffer."""
         self.training_buffer = training_buffer
         self.name_prefix = name_prefix
 
     def attach(self, cursor: spy.ShaderCursor) -> None:
-        """Attach the atomic sample buffer to the provided shader cursor.
+        """Attach the collector buffer to the target shader cursor.
 
         Raises:
-            ValueError: If one or more required shader fields are missing.
+            ValueError: If one or more required fields are not present.
         """
         data_name = f"{self.name_prefix}_data"
         counter_name = f"{self.name_prefix}_counter"
-        maxEntriesName = f"{self.name_prefix}_maxEntries"
-        acceptanceProbName = f"{self.name_prefix}_acceptanceProbability"
+        max_entries_name = f"{self.name_prefix}_maxEntries"
 
         if (
             not cursor.has_field(data_name)
             or not cursor.has_field(counter_name)
-            or not cursor.has_field(maxEntriesName)
-            or not cursor.has_field(acceptanceProbName)
+            or not cursor.has_field(max_entries_name)
         ):
             raise ValueError(
                 f"Shader cursor must have fields '{data_name}', '{counter_name}', "
-                f"'{maxEntriesName}', and '{acceptanceProbName}' for "
-                "AtomicTrainingSampleBufferAttachment"
+                f"and '{max_entries_name}' for AtomicTrainingSampleBufferAttachment"
             )
+
         cursor[data_name] = self.training_buffer.data
         cursor[counter_name] = self.training_buffer.counter
-        cursor[acceptanceProbName] = self.training_buffer.acceptance_probability
-        cursor[maxEntriesName] = self.training_buffer.num_elems
+        cursor[max_entries_name] = self.training_buffer.num_elems

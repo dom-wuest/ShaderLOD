@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
+import numpy as np
 import slangpy as spy
 import wandb
 
@@ -20,6 +22,9 @@ from rtxns.NeuralModules import (
 )
 from shader_cfg.ShaderConfig import load_shader_config
 from shader_cfg.ShaderConfigUtils import create_renderer_from_config
+from training_buffer.TrainingSampleBuffer import TrainingSampleBuffer
+from training_loop.batch_provider import InMemoryDatasetBatchProvider
+from training_loop.dataset import DatasetCollectionConfig, collect_dataset
 from training_loop.evaluation import evaluate_renderer_pair
 from training_loop.metrics import MSETextureMetricGPU
 from training_loop.sampling import TimeUniformSampler
@@ -32,6 +37,151 @@ from training_loop.training import (
 
 _DEFAULT_BATCH_SIZES = [4096, 8192, 16384, 32768, 65536]
 _SWEEP_METHOD = "bayes"
+_MODEL_INPUT_WIDTH = 2
+_MODEL_ENCODING_NUM_FREQUENCIES = 3
+_MODEL_HIDDEN_LAYERS = 4
+_MODEL_HIDDEN_WIDTH = 32
+_MODEL_OUTPUT_WIDTH = 3
+_LEARNING_RATE = 0.005
+
+
+def _dataset_cache_key(
+    *,
+    shader_id: str,
+    collect_shader_path: Path,
+    width: int,
+    height: int,
+    train_time_interval: tuple[float, float],
+    train_samples: int,
+    validation_samples: int,
+    random_seed: int,
+) -> str:
+    stat = collect_shader_path.stat()
+    payload = {
+        "shader_id": shader_id,
+        "collect_shader_path": str(collect_shader_path.resolve()),
+        "collect_shader_mtime_ns": int(stat.st_mtime_ns),
+        "collect_shader_size": int(stat.st_size),
+        "width": int(width),
+        "height": int(height),
+        "train_time_interval": [
+            float(train_time_interval[0]),
+            float(train_time_interval[1]),
+        ],
+        "train_samples": int(train_samples),
+        "validation_samples": int(validation_samples),
+        "random_seed": int(random_seed),
+    }
+    encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha1(encoded).hexdigest()[:16]
+
+
+def _save_dataset_cache(
+    *,
+    cache_npz_path: Path,
+    cache_meta_path: Path,
+    train_samples_np: np.ndarray,
+    validation_samples_np: np.ndarray,
+    metadata: dict[str, Any],
+) -> None:
+    cache_npz_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        cache_npz_path,
+        training_samples=train_samples_np,
+        validation_samples=validation_samples_np,
+    )
+    cache_meta_path.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _load_dataset_cache(
+    *,
+    cache_npz_path: Path,
+    cache_meta_path: Path,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    with np.load(cache_npz_path) as loaded:
+        train_samples_np = np.asarray(loaded["training_samples"])
+        validation_samples_np = np.asarray(loaded["validation_samples"])
+
+    metadata: dict[str, Any] = {}
+    if cache_meta_path.exists():
+        metadata = json.loads(cache_meta_path.read_text(encoding="utf-8"))
+    return train_samples_np, validation_samples_np, metadata
+
+
+def _upload_training_sample_buffer(
+    *,
+    device: spy.Device,
+    sample_rows: np.ndarray,
+) -> TrainingSampleBuffer:
+    if sample_rows.ndim != 2:
+        raise ValueError(
+            f"Expected cached sample array with 2 dims, got shape {sample_rows.shape}"
+        )
+    buffer = TrainingSampleBuffer(
+        device=device,
+        dtype=spy.DataType.float32,
+        elem_size=int(sample_rows.shape[1]),
+        num_elems=int(sample_rows.shape[0]),
+    )
+    buffer.copy_from_numpy(sample_rows)
+    return buffer
+
+
+def _build_model(device: spy.Device) -> ModuleChain:
+    encoding = FrequencyEncoding(
+        spy.DataType.float16,
+        _MODEL_INPUT_WIDTH,
+        _MODEL_ENCODING_NUM_FREQUENCIES,
+    )
+    mlp = TrainableMLP(
+        device=device,
+        dtype=spy.DataType.float16,
+        num_hidden_layers=_MODEL_HIDDEN_LAYERS,
+        input_width=encoding.fan_out,
+        hidden_width=_MODEL_HIDDEN_WIDTH,
+        output_width=_MODEL_OUTPUT_WIDTH,
+        hidden_act=LeakyReLUAct(),
+        output_act=SigmoidAct(),
+    )
+    return ModuleChain(encoding, mlp)
+
+
+def _derive_run_seed(*, run_id: str, base_seed: int) -> int:
+    digest = hashlib.sha1(run_id.encode("utf-8")).hexdigest()
+    run_component = int(digest[:8], 16)
+    # Keep seed in positive int32 range for numpy Generator.
+    return int((int(base_seed) + run_component) % (2**31 - 1))
+
+
+def _resolve_dataset_cache_paths(
+    *,
+    args: argparse.Namespace,
+    shader_id: str,
+    collect_shader_path: Path,
+    train_samples: int,
+    validation_samples: int,
+    dataset_random_seed: int,
+) -> tuple[str, Path, Path]:
+    dataset_cache_dir = args.output_dir / shader_id / "dataset_cache"
+    cache_key = _dataset_cache_key(
+        shader_id=shader_id,
+        collect_shader_path=collect_shader_path,
+        width=int(args.width),
+        height=int(args.height),
+        train_time_interval=(
+            float(args.train_time_interval[0]),
+            float(args.train_time_interval[1]),
+        ),
+        train_samples=train_samples,
+        validation_samples=validation_samples,
+        random_seed=dataset_random_seed,
+    )
+    cache_npz_path = dataset_cache_dir / f"dataset-{cache_key}.npz"
+    cache_meta_path = dataset_cache_dir / f"dataset-{cache_key}.json"
+    return cache_key, cache_npz_path, cache_meta_path
 
 
 def _validate_wandb_import() -> None:
@@ -103,13 +253,28 @@ def _parse_args() -> argparse.Namespace:
         help="Fixed iTime value used for final still renders and evaluation sampling",
     )
     parser.add_argument(
-        "--total-train-samples",
+        "--train-buffer-samples",
         type=int,
-        default=128 * 128 * 2_000,
+        default=256 * 256,  # full image
         help=(
-            "Target total number of training samples per run; must be divisible "
-            "by all batch sizes for exact comparability"
+            "Number of samples stored in the pre-collected training dataset buffer. "
+            "Must be divisible by all batch sizes for exact sample accounting."
         ),
+    )
+    parser.add_argument(
+        "--num-epochs",
+        type=int,
+        default=1,
+        help=(
+            "Number of full-dataset epochs. "
+            "Total target samples seen = num_epochs * train_buffer_samples."
+        ),
+    )
+    parser.add_argument(
+        "--validation-samples",
+        type=int,
+        default=4096,
+        help="Number of samples in the fixed validation dataset buffer.",
     )
     parser.add_argument(
         "--eval-frames", type=int, default=100, help="Number of evaluation frames"
@@ -174,10 +339,27 @@ def _parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
-        "--batches-per-epoch",
+        "--max-collection-renders",
         type=int,
-        default=50,
-        help="Epoch sample budget in multiples of batch size",
+        default=2_000,
+        help="Maximum number of render calls allowed during one-time dataset collection",
+    )
+    parser.add_argument(
+        "--dataset-random-seed",
+        type=int,
+        default=7,
+        help="Random seed used once for dataset collection + train/validation split.",
+    )
+    parser.add_argument(
+        "--training-seed-base",
+        type=int,
+        default=7,
+        help="Base value used to derive a different training seed for each sweep run.",
+    )
+    parser.add_argument(
+        "--prepare-dataset-only",
+        action="store_true",
+        help="Collect/cache the dataset in a dedicated run and exit without starting sweep.",
     )
 
     return parser.parse_args()
@@ -190,16 +372,24 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("all --batch-sizes values must be > 0")
     if args.sweep_count <= 0:
         raise ValueError("--sweep-count must be > 0")
-    if args.total_train_samples <= 0:
-        raise ValueError("--total-train-samples must be > 0")
-    if args.batches_per_epoch <= 0:
-        raise ValueError("--batches-per-epoch must be > 0")
+    if args.train_buffer_samples <= 0:
+        raise ValueError("--train-buffer-samples must be > 0")
+    if args.num_epochs <= 0:
+        raise ValueError("--num-epochs must be > 0")
+    if args.validation_samples <= 0:
+        raise ValueError("--validation-samples must be > 0")
+    if args.max_collection_renders <= 0:
+        raise ValueError("--max-collection-renders must be > 0")
+    if args.dataset_random_seed < 0:
+        raise ValueError("--dataset-random-seed must be >= 0")
+    if args.training_seed_base < 0:
+        raise ValueError("--training-seed-base must be >= 0")
     for batch_size in args.batch_sizes:
-        if args.total_train_samples % batch_size != 0:
+        if args.train_buffer_samples % batch_size != 0:
             raise ValueError(
-                "--total-train-samples must be divisible by each batch size to keep "
-                "the exact same sample budget across runs. "
-                f"Got total_train_samples={args.total_train_samples}, "
+                "--train-buffer-samples must be divisible by each batch size for "
+                "exact per-epoch sample accounting. "
+                f"Got train_buffer_samples={args.train_buffer_samples}, "
                 f"batch_size={batch_size}."
             )
     if args.mse_ref <= 0.0:
@@ -243,6 +433,125 @@ def _create_or_use_sweep(args: argparse.Namespace) -> str:
     return sweep_id
 
 
+def _collect_dataset_once(args: argparse.Namespace) -> tuple[Path, Path]:
+    config_path = _require_file(args.config, "shader config")
+    config = load_shader_config(config_path)
+    shader_dir = config_path.parent
+    collect_shader_path = _require_file(
+        shader_dir / "renderpass_0_collect.slang",
+        "training collection shader (renderpass_0_collect.slang)",
+    )
+
+    train_samples = int(args.train_buffer_samples)
+    validation_samples = int(args.validation_samples)
+    dataset_seed = int(args.dataset_random_seed)
+    sample_width = _MODEL_INPUT_WIDTH + _MODEL_OUTPUT_WIDTH
+
+    cache_key, cache_npz_path, cache_meta_path = _resolve_dataset_cache_paths(
+        args=args,
+        shader_id=config.shader_id,
+        collect_shader_path=collect_shader_path,
+        train_samples=train_samples,
+        validation_samples=validation_samples,
+        dataset_random_seed=dataset_seed,
+    )
+    if cache_npz_path.exists() and cache_meta_path.exists():
+        print(f"Dataset cache already exists: {cache_npz_path}")
+        return cache_npz_path, cache_meta_path
+
+    device = create_spy_device(
+        include_paths=[shader_dir, Path(__file__).parent],
+        enable_debug_layers=False,
+        enable_compilation_reports=False,
+    )
+    collect_renderer = create_renderer_from_config(
+        device=device,
+        config=config,
+        width=args.width,
+        height=args.height,
+        pass_index=config.get_image_pass_index(),
+        slang_path_override=collect_shader_path,
+    )
+    train_sampler = TimeUniformSampler(
+        resolution=(
+            float(collect_renderer.width),
+            float(collect_renderer.height),
+            1.0,
+        ),
+        time_interval=(
+            float(args.train_time_interval[0]),
+            float(args.train_time_interval[1]),
+        ),
+    )
+    dataset_config = DatasetCollectionConfig(
+        sample_shape=(sample_width,),
+        train_samples=train_samples,
+        validation_samples=validation_samples,
+        buffer_name_prefix="tb",
+        random_seed=dataset_seed,
+        max_collection_renders=int(args.max_collection_renders),
+        log_dataset_artifact=True,
+        dataset_artifact_name=f"{config.shader_id}-dataset",
+    )
+
+    run_name = f"dataset-collection-{config.shader_id}-{cache_key}"
+    with wandb.init(
+        project=args.project,
+        entity=args.entity,
+        mode=args.wandb_mode,
+        name=run_name,
+        job_type="dataset_collection",
+        tags=["sample", "training-loop", "batch-size-sweep", "dataset-collection"],
+    ) as dataset_run:
+        collected_dataset = collect_dataset(
+            device=device,
+            run=dataset_run,
+            renderer=collect_renderer,
+            uniform_sampling_strategy=train_sampler,
+            config=dataset_config,
+        )
+
+        train_samples_np = collected_dataset.train_buffer.get_data().copy()
+        validation_samples_np = collected_dataset.validation_buffer.get_data().copy()
+        metadata: dict[str, Any] = {
+            "dataset/cache_key": cache_key,
+            "dataset/cache_npz_path": str(cache_npz_path.resolve()),
+            "dataset/cache_meta_path": str(cache_meta_path.resolve()),
+            "dataset/config/shader_id": config.shader_id,
+            "dataset/config/train_buffer_samples": train_samples,
+            "dataset/config/validation_samples": validation_samples,
+            "dataset/config/width": int(args.width),
+            "dataset/config/height": int(args.height),
+            "dataset/config/train_time_interval": [
+                float(args.train_time_interval[0]),
+                float(args.train_time_interval[1]),
+            ],
+            "dataset/config/random_seed": dataset_seed,
+            "dataset/collection/frames_rendered": int(
+                collected_dataset.frames_rendered
+            ),
+            "dataset/collection/total_duration_s": float(
+                collected_dataset.collection_duration_s
+            ),
+            "dataset/collection/samples_per_frame": collected_dataset.samples_per_frame,
+            "dataset/collection/uniforms_used": collected_dataset.uniforms_used,
+        }
+        _save_dataset_cache(
+            cache_npz_path=cache_npz_path,
+            cache_meta_path=cache_meta_path,
+            train_samples_np=train_samples_np,
+            validation_samples_np=validation_samples_np,
+            metadata=metadata,
+        )
+
+        dataset_run.summary["dataset/collection/run_name"] = run_name
+        for key, value in metadata.items():
+            dataset_run.summary[key] = value
+
+    print(f"Collected dataset once and cached to: {cache_npz_path}")
+    return cache_npz_path, cache_meta_path
+
+
 def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
     config_path = _require_file(args.config, "shader config")
     config = load_shader_config(config_path)
@@ -262,12 +571,12 @@ def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
     )
 
     batch_size = int(run.config.get("batch_size", args.batch_sizes[0]))
-    target_total_train_samples = int(args.total_train_samples)
-    target_iterations = target_total_train_samples // batch_size
-    # Cap epoch dataset size to avoid oversized buffers for very large batches.
-    samples_per_epoch = min(
-        target_total_train_samples, batch_size * int(args.batches_per_epoch)
-    )
+    train_samples_in_buffer = int(args.train_buffer_samples)
+    num_epochs = int(args.num_epochs)
+    validation_samples = int(args.validation_samples)
+    iterations_per_epoch = train_samples_in_buffer // batch_size
+    target_iterations = int(num_epochs * iterations_per_epoch)
+    target_total_train_samples_seen = int(num_epochs * train_samples_in_buffer)
 
     output_dir = args.output_dir / config.shader_id / f"batch_{batch_size}" / run.id
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -278,14 +587,6 @@ def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
         enable_compilation_reports=False,
     )
 
-    collect_renderer = create_renderer_from_config(
-        device=device,
-        config=config,
-        width=args.width,
-        height=args.height,
-        pass_index=config.get_image_pass_index(),
-        slang_path_override=collect_shader_path,
-    )
     reference_renderer = create_renderer_from_config(
         device=device,
         config=config,
@@ -303,78 +604,84 @@ def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
         slang_path_override=infer_shader_path,
     )
 
-    model_input_width = 2
-    model_encoding_num_frequencies = 3
-    model_hidden_layers = 4
-    model_hidden_width = 32
-    model_output_width = 3
-    learning_rate = 0.005
-
-    encoding = FrequencyEncoding(
-        spy.DataType.float16,
-        model_input_width,
-        model_encoding_num_frequencies,
-    )
-    mlp = TrainableMLP(
-        device=device,
-        dtype=spy.DataType.float16,
-        num_hidden_layers=model_hidden_layers,
-        input_width=encoding.fan_out,
-        hidden_width=model_hidden_width,
-        output_width=model_output_width,
-        hidden_act=LeakyReLUAct(),
-        output_act=SigmoidAct(),
-    )
-    model = ModuleChain(encoding, mlp)
-
-    # Adjust acceptance probability to meet samples_per_epoch budget given the total number of pixels
-    num_frames_per_epoch = 4
-    train_sample_acceptance_probability = min(
-        samples_per_epoch / (num_frames_per_epoch * args.width * args.height), 1.0
-    )
-
-    # one fixed validation set of 4096 samples for all runs; acceptance probability adjusted based on total pixels to avoid oversized buffers
-    validation_samples = 4096
-    validation_sample_acceptance_probability = min(
-        validation_samples / (num_frames_per_epoch * args.width * args.height), 1.0
-    )
+    model = _build_model(device)
+    run_seed = _derive_run_seed(run_id=run.id, base_seed=int(args.training_seed_base))
 
     training_config = TrainingLoopConfig(
         batch_size=batch_size,
-        samples_per_epoch=samples_per_epoch,
         max_iterations=target_iterations,
-        validation_samples=validation_samples,
-        training_buffer_name_prefix="tb",
         grad_scale=128.0,
-        random_seed=7,
-        log_initial_dataset_artifact=True,
-        training_buffer_acceptance_probability=train_sample_acceptance_probability,
-        validation_buffer_acceptance_probability=validation_sample_acceptance_probability,
+        random_seed=run_seed,
     )
-    learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=learning_rate)
+    dataset_seed = int(args.dataset_random_seed)
+    learning_rate_scheduler = ConstantLearningRateScheduler(
+        learning_rate=_LEARNING_RATE
+    )
     no_early_stopping = NoEarlyStopping()
 
-    train_sampler = TimeUniformSampler(
-        resolution=(
-            float(collect_renderer.width),
-            float(collect_renderer.height),
-            1.0,
-        ),
-        time_interval=(
-            float(args.train_time_interval[0]),
-            float(args.train_time_interval[1]),
-        ),
+    loss_name = f"rtxns::mlp::L2<float, {model.fan_out}>"
+
+    cache_key, cache_npz_path, cache_meta_path = _resolve_dataset_cache_paths(
+        args=args,
+        shader_id=config.shader_id,
+        collect_shader_path=collect_shader_path,
+        train_samples=train_samples_in_buffer,
+        validation_samples=validation_samples,
+        dataset_random_seed=dataset_seed,
+    )
+    if not cache_npz_path.exists():
+        raise RuntimeError(
+            "Dataset cache does not exist for this sweep configuration. "
+            "Run dataset preparation first or re-run this script without deleting cache. "
+            f"Expected cache: {cache_npz_path}"
+        )
+
+    cached_train_samples, cached_validation_samples, _ = _load_dataset_cache(
+        cache_npz_path=cache_npz_path,
+        cache_meta_path=cache_meta_path,
+    )
+    if cached_train_samples.shape[0] != train_samples_in_buffer:
+        raise RuntimeError(
+            "Cached training sample count does not match requested configuration: "
+            f"{cached_train_samples.shape[0]} != {train_samples_in_buffer}"
+        )
+    if cached_validation_samples.shape[0] != validation_samples:
+        raise RuntimeError(
+            "Cached validation sample count does not match requested configuration: "
+            f"{cached_validation_samples.shape[0]} != {validation_samples}"
+        )
+    if cached_train_samples.shape[1] != model.fan_in + model.fan_out:
+        raise RuntimeError(
+            "Cached training sample width does not match current model IO shape: "
+            f"{cached_train_samples.shape[1]} != {model.fan_in + model.fan_out}"
+        )
+    if cached_validation_samples.shape[1] != model.fan_in + model.fan_out:
+        raise RuntimeError(
+            "Cached validation sample width does not match current model IO shape: "
+            f"{cached_validation_samples.shape[1]} != {model.fan_in + model.fan_out}"
+        )
+
+    train_buffer = _upload_training_sample_buffer(
+        device=device,
+        sample_rows=cached_train_samples,
+    )
+    validation_buffer = _upload_training_sample_buffer(
+        device=device,
+        sample_rows=cached_validation_samples,
     )
 
-    loss_name = f"rtxns::mlp::L2<float, {model.fan_out}>"
+    batch_provider = InMemoryDatasetBatchProvider(
+        device=device,
+        training_buffer=train_buffer,
+        validation_buffer=validation_buffer,
+    )
 
     train_result = train_model(
         model=model,
         device=device,
         run=run,
-        renderer=collect_renderer,
+        batch_provider=batch_provider,
         learning_rate_scheduler=learning_rate_scheduler,
-        uniform_sampling_strategy=train_sampler,
         early_stopping_criteria=no_early_stopping,
         loss_name=loss_name,
         config=training_config,
@@ -388,19 +695,25 @@ def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
     run.summary["train/config/collect_shader_path"] = str(collect_shader_path.resolve())
     run.summary["train/config/model_input_dim"] = model.fan_in
     run.summary["train/config/model_output_dim"] = model.fan_out
-    run.summary["train/config/model_hidden_layers"] = model_hidden_layers
-    run.summary["train/config/model_hidden_width"] = model_hidden_width
-    run.summary["train/config/encoding_input_width"] = model_input_width
+    run.summary["train/config/model_hidden_layers"] = _MODEL_HIDDEN_LAYERS
+    run.summary["train/config/model_hidden_width"] = _MODEL_HIDDEN_WIDTH
+    run.summary["train/config/encoding_input_width"] = _MODEL_INPUT_WIDTH
     run.summary["train/config/encoding_num_frequencies"] = (
-        model_encoding_num_frequencies
+        _MODEL_ENCODING_NUM_FREQUENCIES
     )
-    run.summary["train/config/learning_rate"] = learning_rate
-    run.summary["train/config/samples_per_epoch"] = training_config.samples_per_epoch
-    run.summary["train/config/validation_samples"] = training_config.validation_samples
-    run.summary["train/config/total_train_samples_target"] = target_total_train_samples
+    run.summary["train/config/learning_rate"] = _LEARNING_RATE
+    run.summary["train/config/train_buffer_samples"] = train_samples_in_buffer
+    run.summary["train/config/validation_samples"] = validation_samples
+    run.summary["train/config/num_epochs"] = num_epochs
+    run.summary["train/config/random_seed"] = run_seed
+    run.summary["dataset/cache_key"] = cache_key
+    run.summary["dataset/cache_npz_path"] = str(cache_npz_path.resolve())
+    run.summary["train/config/total_train_samples_target"] = (
+        target_total_train_samples_seen
+    )
     run.summary["train/config/target_iterations"] = target_iterations
     run.summary["train/config/early_stopping"] = "disabled"
-    run.summary["train/target_total_samples"] = target_total_train_samples
+    run.summary["train/target_total_samples"] = target_total_train_samples_seen
     run.summary["train/target_iterations"] = target_iterations
     run.summary["train/actual_total_samples"] = (
         train_result.iterations_completed * batch_size
@@ -503,8 +816,11 @@ def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
 
     print(f"Run {run.id} finished")
     print(f"Batch size: {batch_size}")
+    print(f"Training seed: {run_seed}")
+    print(f"Epochs: {num_epochs}")
+    print(f"Samples in training buffer: {train_samples_in_buffer}")
     print(f"Target iterations: {target_iterations}")
-    print(f"Target samples: {target_total_train_samples}")
+    print(f"Target samples seen: {target_total_train_samples_seen}")
     print(f"Actual samples: {train_result.iterations_completed * batch_size}")
     print(f"Training finish reason: {train_result.finish_reason}")
     print(f"Final training loss: {train_result.final_train_loss:.8f}")
@@ -528,6 +844,11 @@ def main() -> None:
     _validate_wandb_import()
     args = _parse_args()
     _validate_args(args)
+
+    _collect_dataset_once(args)
+    if args.prepare_dataset_only:
+        print("Dataset preparation completed. Skipping sweep (--prepare-dataset-only).")
+        return
 
     sweep_id = _create_or_use_sweep(args)
     wandb.agent(

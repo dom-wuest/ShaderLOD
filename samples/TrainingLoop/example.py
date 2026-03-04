@@ -18,6 +18,8 @@ from rtxns.NeuralModules import (
 from training_loop.evaluation import evaluate_renderer_pair
 from training_loop.metrics import MSETextureMetricGPU
 from training_loop.sampling import TimeUniformSampler
+from training_loop.batch_provider import InMemoryDatasetBatchProvider
+from training_loop.dataset import DatasetCollectionConfig, collect_dataset
 from training_loop.training import (
     ConstantLearningRateScheduler,
     PatienceEarlyStopping,
@@ -59,15 +61,19 @@ def main() -> None:
     model = ModuleChain(encoding, mlp)
 
     loop_config = TrainingLoopConfig(
-        batch_size=2048,
-        samples_per_epoch=32768,
-        max_iterations=3000,
-        validation_samples=2048,
-        training_buffer_name_prefix="tb",
+        batch_size=4096,
+        max_iterations=30_000,
         grad_scale=128.0,
         random_seed=7,
-        log_initial_dataset_artifact=True,
-        training_buffer_acceptance_probability=0.05,
+    )
+    dataset_config = DatasetCollectionConfig(
+        sample_shape=(model.fan_in + model.fan_out,),
+        train_samples=256 * 256,  # full image
+        validation_samples=2048,
+        buffer_name_prefix="tb",
+        random_seed=7,
+        max_collection_renders=1024,
+        log_dataset_artifact=True,
     )
 
     learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=0.003)
@@ -96,13 +102,24 @@ def main() -> None:
         mode="offline",
         tags=["sample", "training-loop"],
     ) as run:
+        collected_dataset = collect_dataset(
+            device=device,
+            run=run,
+            renderer=renderer,
+            uniform_sampling_strategy=uniform_sampler,
+            config=dataset_config,
+        )
+        batch_provider = InMemoryDatasetBatchProvider(
+            device=device,
+            training_buffer=collected_dataset.train_buffer,
+            validation_buffer=collected_dataset.validation_buffer,
+        )
         result = train_model(
             model=model,
             device=device,
             run=run,
-            renderer=renderer,
+            batch_provider=batch_provider,
             learning_rate_scheduler=learning_rate_scheduler,
-            uniform_sampling_strategy=uniform_sampler,
             early_stopping_criteria=early_stopping,
             loss_name=loss_name,
             config=loop_config,

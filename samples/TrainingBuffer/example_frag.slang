@@ -1,10 +1,8 @@
 import AtomicTrainingSampleBuffer;
-import rng;
 
 RWStructuredBuffer<float> tb_data;
 RWByteAddressBuffer tb_counter;
 uniform uint tb_maxEntries;
-uniform float tb_acceptanceProbability;
 
 struct PC {
     float2 iResolution;
@@ -31,8 +29,6 @@ VertexOutput vertex_main(float2 position: POSITION) {
 float4 fragment_main(VertexOutput input) : SV_TARGET {
     float2 fragCoord = input.uv * pc.iResolution;
 
-    var rng = RNG(uint2(fragCoord), uint(pc.iFrame));
-
     // Create animated gradient pattern
     float r = fragCoord.x / pc.iResolution.x;
     float g = fragCoord.y / pc.iResolution.y;
@@ -50,7 +46,6 @@ float4 fragment_main(VertexOutput input) : SV_TARGET {
 
     // Append UV and color data to the training buffer
     var tb = AtomicTrainingSampleBuffer<float, 5>(tb_data, tb_counter, tb_maxEntries);
-    if (rng.next_1d() < tb_acceptanceProbability) 
-        tb.append({ input.uv.x, input.uv.y, color.r, color.g, color.b });
+    tb.append({ input.uv.x, input.uv.y, color.r, color.g, color.b });
     return float4(color, 1.0);
 }

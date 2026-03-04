@@ -38,6 +38,14 @@ def create_spy_device(
         if TRAINING_BUFFER_SHADER_PATH not in auto_include_paths:
             auto_include_paths.append(TRAINING_BUFFER_SHADER_PATH)
 
+    if "training_buffer.TrainingSampleBuffer" in sys.modules:
+        from training_buffer.TrainingSampleBuffer import (
+            TRAINING_SAMPLE_BUFFER_SHADER_PATH,
+        )
+
+        if TRAINING_SAMPLE_BUFFER_SHADER_PATH not in auto_include_paths:
+            auto_include_paths.append(TRAINING_SAMPLE_BUFFER_SHADER_PATH)
+
     device = spy.Device(
         type=spy.DeviceType.vulkan,
         compiler_options=spy.SlangCompilerOptions(
