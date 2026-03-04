@@ -20,6 +20,7 @@ Current implementation assumptions:
 | `train/epoch_duration_s` | float | End-to-end epoch time in seconds (collection + optimization + validation). |
 | `train/sample_collection_duration_s` | float | Time spent rendering training samples into the training buffer. |
 | `train/training_duration_s` | float | Time spent running optimization batches only. |
+| `train/loss_eval_duration_s` | float | Time spent evaluating training loss on the collected training dataset. |
 | `train/sample_collection_renders` | int | Number of `renderer.render(...)` calls used to fill the training buffer for the epoch. |
 | `train/sample_collection_uniforms` | list[dict] | Uniform dictionaries used for each render call while collecting training samples in that epoch. |
 | `validation/loss` | float | Mean validation loss on the fixed validation buffer. |
@@ -28,6 +29,8 @@ Current implementation assumptions:
 | `validation/sample_collection_duration_s` | float | Logged at `train/epoch = 0`; time spent collecting the fixed validation dataset. |
 | `validation/sample_collection_renders` | int | Logged at `train/epoch = 0`; number of render calls used for validation dataset collection. |
 | `validation/sample_collection_uniforms` | list[dict] | Logged at `train/epoch = 0`; uniforms used for each validation collection render call. |
+| `train/config/training_buffer_acceptance_probability` | float | Logged at `train/epoch = 0`; acceptance probability used for training-buffer sample collection. |
+| `train/config/validation_buffer_acceptance_probability` | float | Logged at `train/epoch = 0`; acceptance probability used for validation-buffer sample collection. |
 
 ## Run summary (`run.summary`)
 
@@ -39,6 +42,8 @@ Current implementation assumptions:
 | `train/iterations_completed` | int | Number of completed optimizer steps (batches). |
 | `train/total_duration_s` | float | Total training-loop wall time in seconds. |
 | `finish/reason` | string | Finish code: `max_iter`, `early_stop`, or `NaN`. |
+| `train/config/training_buffer_acceptance_probability` | float | Effective acceptance probability used for the training buffer. |
+| `train/config/validation_buffer_acceptance_probability` | float | Effective acceptance probability used for the validation buffer (`TrainingLoopConfig.validation_buffer_acceptance_probability` or training probability fallback). |
 | `validation/sample_collection_duration_s` | float | Time spent collecting the initial validation dataset. |
 | `validation/sample_collection_renders` | int | Number of renders used to collect validation samples. |
 | `finish/early_stop_detail` | string | Additional detail from the early-stopping criterion (only set when early stopping triggers). |

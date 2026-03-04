@@ -123,6 +123,7 @@ class TrainingLoopConfig:
     max_sample_collection_renders: int = 10_000
     log_initial_dataset_artifact: bool = True
     dataset_artifact_name: str = "training-dataset"
+    validation_buffer_acceptance_probability: float | None = None
 
 
 @dataclass
@@ -363,6 +364,29 @@ def train_model(
     if config.grad_scale <= 0.0:
         raise ValueError("grad_scale must be > 0")
 
+    training_buffer_acceptance_probability = float(
+        config.training_buffer_acceptance_probability
+    )
+    validation_buffer_acceptance_probability = (
+        training_buffer_acceptance_probability
+        if config.validation_buffer_acceptance_probability is None
+        else float(config.validation_buffer_acceptance_probability)
+    )
+    for key, probability in (
+        (
+            "training_buffer_acceptance_probability",
+            training_buffer_acceptance_probability,
+        ),
+        (
+            "validation_buffer_acceptance_probability",
+            validation_buffer_acceptance_probability,
+        ),
+    ):
+        if not math.isfinite(probability):
+            raise ValueError(f"{key} must be finite")
+        if probability < 0.0 or probability > 1.0:
+            raise ValueError(f"{key} must be within [0, 1]")
+
     loss_name = loss_name.strip()
     if not loss_name:
         raise ValueError("loss_name must be a non-empty Slang loss type name")
@@ -443,14 +467,14 @@ def train_model(
         dtype=config.training_buffer_dtype,
         elem_size=num_features,
         num_elems=train_capacity,
-        acceptance_probability=config.training_buffer_acceptance_probability,
+        acceptance_probability=training_buffer_acceptance_probability,
     )
     validation_buffer = TrainingBuffer(
         device=device,
         dtype=config.training_buffer_dtype,
         elem_size=num_features,
         num_elems=validation_samples,
-        acceptance_probability=config.training_buffer_acceptance_probability,
+        acceptance_probability=validation_buffer_acceptance_probability,
     )
 
     train_attachment = TrainingBufferAttachment(
@@ -513,6 +537,12 @@ def train_model(
     run.log(
         {
             "train/epoch": 0,
+            "train/config/training_buffer_acceptance_probability": (
+                training_buffer_acceptance_probability
+            ),
+            "train/config/validation_buffer_acceptance_probability": (
+                validation_buffer_acceptance_probability
+            ),
             "validation/sample_collection_duration_s": validation_collect_duration_s,
             "validation/sample_collection_renders": validation_renders,
             "validation/sample_collection_uniforms": _to_json_safe(
@@ -621,6 +651,7 @@ def train_model(
 
             train_duration_s = time.time() - train_start
 
+            train_eval_start = time.time()
             train_loss = _evaluate_dataset_loss(
                 device=device,
                 eval_dataset_loss_fn=eval_dataset_loss_fn,
@@ -629,6 +660,7 @@ def train_model(
                 sample_count=config.samples_per_epoch,
                 sample_loss_buffer=sample_loss_buffer,
             )
+            train_eval_duration_s = time.time() - train_eval_start
 
             validation_start = time.time()
             validation_loss = _evaluate_dataset_loss(
@@ -655,6 +687,7 @@ def train_model(
                 "train/epoch_duration_s": epoch_duration_s,
                 "train/sample_collection_duration_s": train_collect_duration_s,
                 "train/training_duration_s": train_duration_s,
+                "train/loss_eval_duration_s": train_eval_duration_s,
                 "train/sample_collection_renders": train_renders,
                 "train/sample_collection_uniforms": _to_json_safe(train_uniforms_used),
                 "validation/loss": validation_loss,
@@ -696,6 +729,12 @@ def train_model(
     run.summary["train/iterations_completed"] = iterations_completed
     run.summary["train/total_duration_s"] = total_duration_s
     run.summary["finish/reason"] = finish_reason
+    run.summary["train/config/training_buffer_acceptance_probability"] = (
+        training_buffer_acceptance_probability
+    )
+    run.summary["train/config/validation_buffer_acceptance_probability"] = (
+        validation_buffer_acceptance_probability
+    )
     run.summary["validation/sample_collection_duration_s"] = (
         validation_collect_duration_s
     )
