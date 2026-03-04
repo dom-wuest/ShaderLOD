@@ -1,0 +1,543 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Sequence
+
+import slangpy as spy
+import wandb
+
+from adapter.NeuralAttachment import NeuralAttachment
+from common import create_spy_device, save_framebuffer_to_image
+from rtxns.NeuralModules import InferenceModule
+from rtxns.NeuralModules import (
+    FrequencyEncoding,
+    LeakyReLUAct,
+    ModuleChain,
+    SigmoidAct,
+    TrainableMLP,
+)
+from shader_cfg.ShaderConfig import load_shader_config
+from shader_cfg.ShaderConfigUtils import create_renderer_from_config
+from training_loop.evaluation import evaluate_renderer_pair
+from training_loop.metrics import MSETextureMetricGPU
+from training_loop.sampling import TimeUniformSampler
+from training_loop.training import (
+    ConstantLearningRateScheduler,
+    NoEarlyStopping,
+    TrainingLoopConfig,
+    train_model,
+)
+
+_DEFAULT_BATCH_SIZES = [4096, 8192, 16384, 32768, 65536]
+_SWEEP_METHOD = "bayes"
+
+
+def _validate_wandb_import() -> None:
+    required_attrs = ("init", "sweep", "agent", "Artifact")
+    missing = [name for name in required_attrs if not hasattr(wandb, name)]
+    if missing:
+        raise RuntimeError(
+            "Imported module 'wandb' does not expose required W&B APIs "
+            f"(missing: {missing}). This often means Python imported the local "
+            "'./wandb' directory instead of the package. Run with 'uv run python ...'."
+        )
+
+
+def _require_file(path: Path, purpose: str) -> Path:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing {purpose}: {path}")
+    return path
+
+
+def _write_inference_header(
+    *, output_path: Path, inference_model: InferenceModule
+) -> None:
+    defines = [
+        ("MODEL_TYPE", f"{inference_model.inference_type_name}"),
+        ("MODEL_INITIALIZER", f"{inference_model.get_initializer()}"),
+        ("VECTOR_FORMAT", inference_model.elem_name),
+    ]
+    with output_path.open("w", encoding="utf-8") as file:
+        for key, value in defines:
+            file.write(f"#define {key} {value}\n")
+
+
+def _log_render_artifact(
+    *, run: wandb.Run, artifact_base_name: str, image_paths: list[Path]
+) -> None:
+    artifact = wandb.Artifact(name=f"{artifact_base_name}-{run.id}", type="renderings")
+    for image_path in image_paths:
+        artifact.add_file(str(image_path), name=image_path.name)
+    run.log_artifact(artifact)
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run a W&B Bayesian sweep over batch size for train_slangtoy-style "
+            "training + evaluation in one run per trial."
+        )
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("slangtoys/Xds3zN/shader.json"),
+        help="Path to Shadertoy shader.json",
+    )
+    parser.add_argument("--width", type=int, default=256, help="Render width")
+    parser.add_argument("--height", type=int, default=256, help="Render height")
+    parser.add_argument(
+        "--train-time-interval",
+        nargs=2,
+        type=float,
+        metavar=("MIN", "MAX"),
+        default=(0.0, 0.0),
+        help="Uniform iTime sampling range for training data collection",
+    )
+    parser.add_argument(
+        "--eval-time",
+        type=float,
+        default=0.0,
+        help="Fixed iTime value used for final still renders and evaluation sampling",
+    )
+    parser.add_argument(
+        "--total-train-samples",
+        type=int,
+        default=128 * 128 * 2_000,
+        help=(
+            "Target total number of training samples per run; must be divisible "
+            "by all batch sizes for exact comparability"
+        ),
+    )
+    parser.add_argument(
+        "--eval-frames", type=int, default=100, help="Number of evaluation frames"
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("output") / "sweep_batch_size_slangtoy",
+        help="Directory for model and rendered outputs",
+    )
+
+    parser.add_argument(
+        "--project", type=str, default="ma-lsfss", help="W&B project name"
+    )
+    parser.add_argument("--entity", type=str, default=None, help="W&B entity")
+    parser.add_argument(
+        "--sweep-id",
+        type=str,
+        default=None,
+        help="Existing W&B sweep ID; creates one if omitted",
+    )
+    parser.add_argument(
+        "--sweep-count", type=int, default=20, help="Number of agent trials to run"
+    )
+    parser.add_argument(
+        "--batch-sizes",
+        nargs="+",
+        type=int,
+        default=_DEFAULT_BATCH_SIZES,
+        help="Discrete batch sizes for the sweep search space",
+    )
+    parser.add_argument(
+        "--wandb-mode",
+        choices=["online", "offline"],
+        default="online",
+        help="W&B mode for sweep trials (Bayes requires online)",
+    )
+
+    parser.add_argument(
+        "--mse-ref",
+        type=float,
+        default=1e-3,
+        help="Reference MSE for normalized composite score",
+    )
+    parser.add_argument(
+        "--gpu-ms-ref",
+        type=float,
+        default=5e-2,
+        help="Reference inference GPU time (ms) for normalized composite score",
+    )
+    parser.add_argument(
+        "--objective-w-mse",
+        type=float,
+        default=0.7,
+        help="Weight of normalized MSE in composite score",
+    )
+    parser.add_argument(
+        "--objective-w-gpu",
+        type=float,
+        default=0.3,
+        help="Weight of normalized inference GPU time in composite score",
+    )
+
+    parser.add_argument(
+        "--batches-per-epoch",
+        type=int,
+        default=50,
+        help="Epoch sample budget in multiples of batch size",
+    )
+
+    return parser.parse_args()
+
+
+def _validate_args(args: argparse.Namespace) -> None:
+    if not args.batch_sizes:
+        raise ValueError("--batch-sizes must include at least one value")
+    if any(batch_size <= 0 for batch_size in args.batch_sizes):
+        raise ValueError("all --batch-sizes values must be > 0")
+    if args.sweep_count <= 0:
+        raise ValueError("--sweep-count must be > 0")
+    if args.total_train_samples <= 0:
+        raise ValueError("--total-train-samples must be > 0")
+    if args.batches_per_epoch <= 0:
+        raise ValueError("--batches-per-epoch must be > 0")
+    for batch_size in args.batch_sizes:
+        if args.total_train_samples % batch_size != 0:
+            raise ValueError(
+                "--total-train-samples must be divisible by each batch size to keep "
+                "the exact same sample budget across runs. "
+                f"Got total_train_samples={args.total_train_samples}, "
+                f"batch_size={batch_size}."
+            )
+    if args.mse_ref <= 0.0:
+        raise ValueError("--mse-ref must be > 0")
+    if args.gpu_ms_ref <= 0.0:
+        raise ValueError("--gpu-ms-ref must be > 0")
+    if args.objective_w_mse < 0.0 or args.objective_w_gpu < 0.0:
+        raise ValueError("objective weights must be >= 0")
+    if args.objective_w_mse + args.objective_w_gpu <= 0.0:
+        raise ValueError("sum of objective weights must be > 0")
+    if args.wandb_mode == "offline":
+        raise ValueError(
+            "Bayesian sweeps require online mode with W&B sweep controller; "
+            "offline mode is not supported for this Bayes sweep setup."
+        )
+
+
+def _build_sweep_configuration(batch_sizes: Sequence[int]) -> dict[str, object]:
+    unique_batch_sizes = sorted(set(int(value) for value in batch_sizes))
+    return {
+        "method": _SWEEP_METHOD,
+        "metric": {"goal": "minimize", "name": "objective/composite_score"},
+        "parameters": {
+            "batch_size": {"values": unique_batch_sizes},
+        },
+    }
+
+
+def _create_or_use_sweep(args: argparse.Namespace) -> str:
+    if args.sweep_id:
+        print(f"Using existing sweep id: {args.sweep_id}")
+        return args.sweep_id
+
+    sweep_configuration = _build_sweep_configuration(args.batch_sizes)
+    sweep_id = wandb.sweep(
+        sweep=sweep_configuration,
+        project=args.project,
+        entity=args.entity,
+    )
+    print(f"Created sweep id: {sweep_id}")
+    return sweep_id
+
+
+def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
+    config_path = _require_file(args.config, "shader config")
+    config = load_shader_config(config_path)
+    shader_dir = config_path.parent
+
+    reference_shader_path = _require_file(
+        config.get_slang_path(config.get_image_pass_index()),
+        "reference Slang shader",
+    )
+    collect_shader_path = _require_file(
+        shader_dir / "renderpass_0_collect.slang",
+        "training collection shader (renderpass_0_collect.slang)",
+    )
+    infer_shader_path = _require_file(
+        shader_dir / "renderpass_0_infer.slang",
+        "inference shader (renderpass_0_infer.slang)",
+    )
+
+    batch_size = int(run.config.get("batch_size", args.batch_sizes[0]))
+    target_total_train_samples = int(args.total_train_samples)
+    target_iterations = target_total_train_samples // batch_size
+    # Cap epoch dataset size to avoid oversized buffers for very large batches.
+    samples_per_epoch = min(
+        target_total_train_samples, batch_size * int(args.batches_per_epoch)
+    )
+
+    output_dir = args.output_dir / config.shader_id / f"batch_{batch_size}" / run.id
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    device = create_spy_device(
+        include_paths=[shader_dir, Path(__file__).parent],
+        enable_debug_layers=False,
+        enable_compilation_reports=False,
+    )
+
+    collect_renderer = create_renderer_from_config(
+        device=device,
+        config=config,
+        width=args.width,
+        height=args.height,
+        pass_index=config.get_image_pass_index(),
+        slang_path_override=collect_shader_path,
+    )
+    reference_renderer = create_renderer_from_config(
+        device=device,
+        config=config,
+        width=args.width,
+        height=args.height,
+        pass_index=config.get_image_pass_index(),
+        slang_path_override=reference_shader_path,
+    )
+    inference_renderer = create_renderer_from_config(
+        device=device,
+        config=config,
+        width=args.width,
+        height=args.height,
+        pass_index=config.get_image_pass_index(),
+        slang_path_override=infer_shader_path,
+    )
+
+    model_input_width = 2
+    model_encoding_num_frequencies = 3
+    model_hidden_layers = 4
+    model_hidden_width = 32
+    model_output_width = 3
+    learning_rate = 0.005
+
+    encoding = FrequencyEncoding(
+        spy.DataType.float16,
+        model_input_width,
+        model_encoding_num_frequencies,
+    )
+    mlp = TrainableMLP(
+        device=device,
+        dtype=spy.DataType.float16,
+        num_hidden_layers=model_hidden_layers,
+        input_width=encoding.fan_out,
+        hidden_width=model_hidden_width,
+        output_width=model_output_width,
+        hidden_act=LeakyReLUAct(),
+        output_act=SigmoidAct(),
+    )
+    model = ModuleChain(encoding, mlp)
+
+    # Adjust acceptance probability to meet samples_per_epoch budget given the total number of pixels
+    num_frames_per_epoch = 4
+    train_sample_acceptance_probability = min(
+        samples_per_epoch / (num_frames_per_epoch * args.width * args.height), 1.0
+    )
+
+    # one fixed validation set of 4096 samples for all runs; acceptance probability adjusted based on total pixels to avoid oversized buffers
+    validation_samples = 4096
+    validation_sample_acceptance_probability = min(
+        validation_samples / (num_frames_per_epoch * args.width * args.height), 1.0
+    )
+
+    training_config = TrainingLoopConfig(
+        batch_size=batch_size,
+        samples_per_epoch=samples_per_epoch,
+        max_iterations=target_iterations,
+        validation_samples=validation_samples,
+        training_buffer_name_prefix="tb",
+        grad_scale=128.0,
+        random_seed=7,
+        log_initial_dataset_artifact=True,
+        training_buffer_acceptance_probability=train_sample_acceptance_probability,
+        validation_buffer_acceptance_probability=validation_sample_acceptance_probability,
+    )
+    learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=learning_rate)
+    no_early_stopping = NoEarlyStopping()
+
+    train_sampler = TimeUniformSampler(
+        resolution=(
+            float(collect_renderer.width),
+            float(collect_renderer.height),
+            1.0,
+        ),
+        time_interval=(
+            float(args.train_time_interval[0]),
+            float(args.train_time_interval[1]),
+        ),
+    )
+
+    loss_name = f"rtxns::mlp::L2<float, {model.fan_out}>"
+
+    train_result = train_model(
+        model=model,
+        device=device,
+        run=run,
+        renderer=collect_renderer,
+        learning_rate_scheduler=learning_rate_scheduler,
+        uniform_sampling_strategy=train_sampler,
+        early_stopping_criteria=no_early_stopping,
+        loss_name=loss_name,
+        config=training_config,
+    )
+
+    run.summary["train/config/shader_id"] = config.shader_id
+    run.summary["train/config/shader_name"] = config.shader_name
+    run.summary["train/config/reference_shader_path"] = str(
+        reference_shader_path.resolve()
+    )
+    run.summary["train/config/collect_shader_path"] = str(collect_shader_path.resolve())
+    run.summary["train/config/model_input_dim"] = model.fan_in
+    run.summary["train/config/model_output_dim"] = model.fan_out
+    run.summary["train/config/model_hidden_layers"] = model_hidden_layers
+    run.summary["train/config/model_hidden_width"] = model_hidden_width
+    run.summary["train/config/encoding_input_width"] = model_input_width
+    run.summary["train/config/encoding_num_frequencies"] = (
+        model_encoding_num_frequencies
+    )
+    run.summary["train/config/learning_rate"] = learning_rate
+    run.summary["train/config/samples_per_epoch"] = training_config.samples_per_epoch
+    run.summary["train/config/validation_samples"] = training_config.validation_samples
+    run.summary["train/config/total_train_samples_target"] = target_total_train_samples
+    run.summary["train/config/target_iterations"] = target_iterations
+    run.summary["train/config/early_stopping"] = "disabled"
+    run.summary["train/target_total_samples"] = target_total_train_samples
+    run.summary["train/target_iterations"] = target_iterations
+    run.summary["train/actual_total_samples"] = (
+        train_result.iterations_completed * batch_size
+    )
+
+    model_dict = model.serialize()
+    model_json_path = output_dir / f"{config.shader_id}-weights.json"
+    with model_json_path.open("w", encoding="utf-8") as file:
+        json.dump(model_dict, file, indent=4)
+
+    inference_model = InferenceModule(device, model_dict)
+    initializer_header = shader_dir / "model_initializer_autogen.h"
+    _write_inference_header(
+        output_path=initializer_header, inference_model=inference_model
+    )
+
+    inference_renderer.attach(NeuralAttachment(inference_model, buffer_name="weights"))
+
+    render_sampler = TimeUniformSampler(
+        resolution=(
+            float(reference_renderer.width),
+            float(reference_renderer.height),
+            1.0,
+        ),
+        time_interval=(float(args.eval_time), float(args.eval_time)),
+        random_seed=17,
+    )
+    still_uniforms = render_sampler.sample_uniforms(
+        phase="inference", epoch=0, render_index=0
+    )
+    reference_image_path = output_dir / f"{config.shader_id}-reference.png"
+    inference_image_path = output_dir / f"{config.shader_id}-inference.png"
+    save_framebuffer_to_image(
+        reference_renderer.render(still_uniforms), reference_image_path
+    )
+    save_framebuffer_to_image(
+        inference_renderer.render(still_uniforms), inference_image_path
+    )
+
+    _log_render_artifact(
+        run=run,
+        artifact_base_name=f"{config.shader_id}-final-renders",
+        image_paths=[reference_image_path, inference_image_path],
+    )
+    run.summary["eval/reference_image_path"] = str(reference_image_path.resolve())
+    run.summary["eval/inference_image_path"] = str(inference_image_path.resolve())
+    run.summary["eval/reference_shader_path"] = str(reference_shader_path.resolve())
+    run.summary["eval/inference_shader_path"] = str(infer_shader_path.resolve())
+
+    eval_sampler = TimeUniformSampler(
+        resolution=(
+            float(reference_renderer.width),
+            float(reference_renderer.height),
+            1.0,
+        ),
+        time_interval=(float(args.eval_time), float(args.eval_time)),
+        random_seed=23,
+    )
+    eval_metric = MSETextureMetricGPU(device=device)
+
+    eval_result = evaluate_renderer_pair(
+        reference_renderer=reference_renderer,
+        inference_renderer=inference_renderer,
+        metric=eval_metric,
+        uniform_sampling_strategy=eval_sampler,
+        num_frames=args.eval_frames,
+        run=run,
+        device=device,
+    )
+
+    inference_gpu_time_ms = eval_result.inference_gpu_time_ms_mean
+    if inference_gpu_time_ms is None:
+        selected_gpu_time_ms = eval_result.inference_render_time_ms_mean
+        gpu_time_source = "selected_render_time"
+    else:
+        selected_gpu_time_ms = inference_gpu_time_ms
+        gpu_time_source = "gpu"
+
+    mse_norm = eval_result.error_mean / float(args.mse_ref)
+    gpu_time_norm = selected_gpu_time_ms / float(args.gpu_ms_ref)
+    composite_score = (
+        float(args.objective_w_mse) * mse_norm
+        + float(args.objective_w_gpu) * gpu_time_norm
+    )
+
+    run.log(
+        {
+            "objective/composite_score": composite_score,
+            "objective/mse_norm": mse_norm,
+            "objective/gpu_time_norm": gpu_time_norm,
+        }
+    )
+
+    run.summary["sweep/batch_size"] = batch_size
+    run.summary["sweep/method"] = _SWEEP_METHOD
+    run.summary["objective/composite_score"] = composite_score
+    run.summary["objective/mse_norm"] = mse_norm
+    run.summary["objective/gpu_time_norm"] = gpu_time_norm
+    run.summary["objective/gpu_time_source"] = gpu_time_source
+
+    print(f"Run {run.id} finished")
+    print(f"Batch size: {batch_size}")
+    print(f"Target iterations: {target_iterations}")
+    print(f"Target samples: {target_total_train_samples}")
+    print(f"Actual samples: {train_result.iterations_completed * batch_size}")
+    print(f"Training finish reason: {train_result.finish_reason}")
+    print(f"Final training loss: {train_result.final_train_loss:.8f}")
+    print(f"Final validation loss: {train_result.final_validation_loss:.8f}")
+    print(f"Mean evaluation MSE: {eval_result.error_mean:.8f}")
+    print(f"Inference time source: {gpu_time_source}")
+    print(f"Composite score: {composite_score:.8f}")
+
+
+def _run_agent_once(args: argparse.Namespace) -> None:
+    with wandb.init(
+        project=args.project,
+        entity=args.entity,
+        mode=args.wandb_mode,
+        tags=["sample", "training-loop", "train-slangtoy", "batch-size-sweep"],
+    ) as run:
+        _run_trial(run, args)
+
+
+def main() -> None:
+    _validate_wandb_import()
+    args = _parse_args()
+    _validate_args(args)
+
+    sweep_id = _create_or_use_sweep(args)
+    wandb.agent(
+        sweep_id,
+        function=lambda: _run_agent_once(args),
+        count=args.sweep_count,
+        project=args.project,
+        entity=args.entity,
+    )
+
+
+if __name__ == "__main__":
+    main()
