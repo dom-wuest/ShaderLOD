@@ -6,7 +6,10 @@ import matplotlib.pyplot as plt
 
 from renderer.Renderer import FragmentRenderer
 from renderer.Headless import HeadlessApp
-from training_buffer.TrainingBuffer import TrainingBuffer, TrainingBufferAttachment
+from training_buffer.AtomicTrainingSampleBuffer import (
+    AtomicTrainingSampleBuffer,
+    AtomicTrainingSampleBufferAttachment,
+)
 
 from common.DeviceUtils import create_spy_device
 
@@ -37,7 +40,7 @@ def main():
         height=512,
     )
 
-    trainBuf = TrainingBuffer(
+    trainBuf = AtomicTrainingSampleBuffer(
         device,
         dtype=spy.DataType.float32,
         num_elems=128 * 128,
@@ -45,7 +48,7 @@ def main():
         acceptance_probability=0.1,
     )
     print(f"Created training buffer with capacity for {trainBuf.num_elems} entries.")
-    renderer.attach(TrainingBufferAttachment(trainBuf, "tb"))
+    renderer.attach(AtomicTrainingSampleBufferAttachment(trainBuf, "tb"))
 
     print("Rendering...")
     # Create headless renderer

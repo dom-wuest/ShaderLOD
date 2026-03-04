@@ -14,7 +14,10 @@ from slangpy.experimental.gridarg import grid
 
 from renderer.Renderer import FragmentRenderer
 from rtxns.NeuralModules import CoopVecModule
-from training_buffer.TrainingBuffer import TrainingBuffer, TrainingBufferAttachment
+from training_buffer.AtomicTrainingSampleBuffer import (
+    AtomicTrainingSampleBuffer,
+    AtomicTrainingSampleBufferAttachment,
+)
 from training_loop.sampling import (
     UniformSamplingCallable,
     UniformSamplingStrategy,
@@ -147,7 +150,7 @@ class _OptimizerState:
     num_params: int
 
 
-def _safe_count(buffer: TrainingBuffer) -> int:
+def _safe_count(buffer: AtomicTrainingSampleBuffer) -> int:
     return min(int(buffer.get_count()), int(buffer.num_elems))
 
 
@@ -220,7 +223,7 @@ def _to_json_safe(value: Any) -> Any:
 def _collect_samples(
     *,
     renderer: FragmentRenderer,
-    target_buffer: TrainingBuffer,
+    target_buffer: AtomicTrainingSampleBuffer,
     target_count: int,
     uniform_sampling_strategy: UniformSamplingStrategy | UniformSamplingCallable,
     phase: str,
@@ -290,7 +293,7 @@ def _evaluate_dataset_loss(
     device: spy.Device,
     eval_dataset_loss_fn: Any,
     model: CoopVecModule,
-    dataset: TrainingBuffer,
+    dataset: AtomicTrainingSampleBuffer,
     sample_count: int,
     sample_loss_buffer: spy.NDBuffer,
 ) -> float:
@@ -353,7 +356,8 @@ def train_model(
     Train a CoopVecModule from renderer-generated input/output samples.
 
     The renderer shader must append each sample as [inputs..., outputs...] into a
-    TrainingBuffer with prefix fields matching config.training_buffer_name_prefix.
+    AtomicTrainingSampleBuffer with prefix fields matching
+    config.training_buffer_name_prefix.
     """
     if config.batch_size <= 0:
         raise ValueError("batch_size must be > 0")
@@ -462,14 +466,14 @@ def train_model(
             )
         )
 
-    train_buffer = TrainingBuffer(
+    train_buffer = AtomicTrainingSampleBuffer(
         device=device,
         dtype=config.training_buffer_dtype,
         elem_size=num_features,
         num_elems=train_capacity,
         acceptance_probability=training_buffer_acceptance_probability,
     )
-    validation_buffer = TrainingBuffer(
+    validation_buffer = AtomicTrainingSampleBuffer(
         device=device,
         dtype=config.training_buffer_dtype,
         elem_size=num_features,
@@ -477,10 +481,10 @@ def train_model(
         acceptance_probability=validation_buffer_acceptance_probability,
     )
 
-    train_attachment = TrainingBufferAttachment(
+    train_attachment = AtomicTrainingSampleBufferAttachment(
         train_buffer, name_prefix=config.training_buffer_name_prefix
     )
-    validation_attachment = TrainingBufferAttachment(
+    validation_attachment = AtomicTrainingSampleBufferAttachment(
         validation_buffer, name_prefix=config.training_buffer_name_prefix
     )
 

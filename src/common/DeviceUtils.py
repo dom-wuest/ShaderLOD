@@ -30,8 +30,10 @@ def create_spy_device(
         if RTXNS_SHADER_DIR not in auto_include_paths:
             auto_include_paths.append(RTXNS_SHADER_DIR)
 
-    if "training_buffer.TrainingBuffer" in sys.modules:
-        from training_buffer.TrainingBuffer import TRAINING_BUFFER_SHADER_PATH
+    if "training_buffer.AtomicTrainingSampleBuffer" in sys.modules:
+        from training_buffer.AtomicTrainingSampleBuffer import (
+            TRAINING_BUFFER_SHADER_PATH,
+        )
 
         if TRAINING_BUFFER_SHADER_PATH not in auto_include_paths:
             auto_include_paths.append(TRAINING_BUFFER_SHADER_PATH)

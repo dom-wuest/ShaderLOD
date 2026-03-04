@@ -5,7 +5,7 @@ import slangpy;
 __exported import NeuralModules;
 __exported import Loss;
 __exported import Optimizers;
-__exported import TrainingBuffer;
+__exported import AtomicTrainingSampleBuffer;
 
 struct RWNDBufferAccessor : optimizers::IBufferAccessor
 {
@@ -91,7 +91,7 @@ void TrainBatch<
     Model : rtxns::IModule<half, NumInputs, NumOutputs>,
     Loss : rtxns::mlp::ILoss<float, NumOutputs>>(
     Model model,
-    TrainingBuffer<float, NumInputs + NumOutputs> dataset,
+    AtomicTrainingSampleBuffer<float, NumInputs + NumOutputs> dataset,
     RWNDBuffer<uint, 1> sampleIndices,
     uint sampleSlot,
     float lossScale)
@@ -127,7 +127,7 @@ void EvalDatasetLoss<
     Model : rtxns::IModule<half, NumInputs, NumOutputs>,
     Loss : rtxns::mlp::ILoss<float, NumOutputs>>(
     Model model,
-    TrainingBuffer<float, NumInputs + NumOutputs> dataset,
+    AtomicTrainingSampleBuffer<float, NumInputs + NumOutputs> dataset,
     RWNDBuffer<float, 1> sampleLoss,
     uint sampleIndex)
 {

@@ -5,7 +5,7 @@ The `train_model(...)` loop logs the following values to the provided `wandb.run
 Current implementation assumptions:
 
 - Model element type must be `half` (`model.elem_name == "half"`).
-- Training/validation `TrainingBuffer` dtype must be `float32` (sample rows are consumed as `float` in shader code).
+- Training/validation `AtomicTrainingSampleBuffer` dtype must be `float32` (sample rows are consumed as `float` in shader code).
 
 ## Per-epoch metrics (`run.log`)
 

@@ -1,4 +1,4 @@
-import TrainingBuffer;
+import AtomicTrainingSampleBuffer;
 import rng;
 
 RWStructuredBuffer<float> tb_data;
@@ -43,7 +43,7 @@ float4 fragment_main(VertexOutput input) : SV_TARGET {
     var rng = RNG(pixelCoord, uint(pc.iFrame));
 
     if (rng.next_1d() < tb_acceptanceProbability) {
-        var tb = TrainingBuffer<float, 5>(tb_data, tb_counter, tb_maxEntries);
+        var tb = AtomicTrainingSampleBuffer<float, 5>(tb_data, tb_counter, tb_maxEntries);
         tb.append({input.uv.x, input.uv.y, color.r, color.g, color.b});
     }
 

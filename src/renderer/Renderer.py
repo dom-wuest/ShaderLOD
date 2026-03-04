@@ -12,6 +12,7 @@ import slangpy as spy
 
 from adapter.RenderAttachment import RenderAttachment
 
+
 class FragmentRenderer:
     """
     Core renderer that manages the graphics pipeline for fragment shaders.
@@ -44,22 +45,26 @@ class FragmentRenderer:
         self.height = height
         self.vertex_entry_point = vertex_entry_point
         self.fragment_entry_point = fragment_entry_point
-        
+
         if not self.slang_path.exists():
             raise FileNotFoundError(f"Shader file not found: {self.slang_path}")
 
         self.attachments: list[RenderAttachment] = []
-        
+
         # GPU timing support
         self._setup_timing_queries()
 
         # Create fullscreen quad vertices (two triangles covering NDC space)
         self.vertices = np.array(
             [
-                -1.0, -1.0,  # Bottom-left
-                 1.0, -1.0,  # Bottom-right
-                -1.0,  1.0,  # Top-left
-                 1.0,  1.0,  # Top-right
+                -1.0,
+                -1.0,  # Bottom-left
+                1.0,
+                -1.0,  # Bottom-right
+                -1.0,
+                1.0,  # Top-left
+                1.0,
+                1.0,  # Top-right
             ],
             dtype=np.float32,
         )
@@ -84,7 +89,7 @@ class FragmentRenderer:
             label="fullscreen_quad_indices",
             data=self.indices,
         )
-    
+
     def _setup_timing_queries(self) -> None:
         """Create query pool and readback buffer for GPU timestamps."""
         # Create query pool for timestamp queries (2 queries: start and end)
@@ -92,7 +97,7 @@ class FragmentRenderer:
             type=spy.QueryType.timestamp,
             count=2,
         )
-        
+
         # Create buffer to read back query results
         # Each timestamp is 8 bytes (uint64)
         self.timestamp_buffer = self.device.create_buffer(
@@ -100,7 +105,7 @@ class FragmentRenderer:
             label="timestamp_readback",
             size=16,  # 2 timestamps * 8 bytes
         )
-        
+
         # Store last render duration in nanoseconds
         self.last_render_duration_ns: Optional[int] = None
         self.last_render_duration_float: Optional[float] = None
@@ -156,13 +161,12 @@ class FragmentRenderer:
 
         Args:
             uniforms: Optional dictionary of uniform values to pass to the shader
-            training_buffer: Optional TrainingBuffer instance for shader output
 
         Returns:
             The rendered texture
         """
         command_encoder = self.device.create_command_encoder()
-        
+
         # Write start timestamp
         command_encoder.write_timestamp(self.query_pool, 0)
 
@@ -190,8 +194,10 @@ class FragmentRenderer:
 
             cursor = spy.ShaderCursor(shader_object)
             if not cursor.has_field("pc"):
-                raise ValueError("Shader does not have expected 'pc' field for shader constants")
-            
+                raise ValueError(
+                    "Shader does not have expected 'pc' field for shader constants"
+                )
+
             pc_struct = cursor["pc"]
 
             def _assign_vector_uniform(name: str, values: tuple[float, ...]) -> None:
@@ -199,7 +205,11 @@ class FragmentRenderer:
                 constructors = {2: spy.float2, 3: spy.float3, 4: spy.float4}
                 attempted: set[int] = set()
                 for size in (len(values), 4, 3, 2):
-                    if size not in constructors or size in attempted or len(values) < size:
+                    if (
+                        size not in constructors
+                        or size in attempted
+                        or len(values) < size
+                    ):
                         continue
                     attempted.add(size)
                     try:
@@ -219,10 +229,13 @@ class FragmentRenderer:
 
                     if isinstance(value, (tuple, list)):
                         if len(value) == 2:
-                            _assign_vector_uniform(name, (float(value[0]), float(value[1])))
+                            _assign_vector_uniform(
+                                name, (float(value[0]), float(value[1]))
+                            )
                         elif len(value) == 3:
                             _assign_vector_uniform(
-                                name, (float(value[0]), float(value[1]), float(value[2]))
+                                name,
+                                (float(value[0]), float(value[1]), float(value[2])),
                             )
                         elif len(value) == 4:
                             _assign_vector_uniform(
@@ -260,7 +273,9 @@ class FragmentRenderer:
                                 ),
                             )
                         else:
-                            _assign_vector_uniform(name, (float(value.x), float(value.y)))
+                            _assign_vector_uniform(
+                                name, (float(value.x), float(value.y))
+                            )
                     elif isinstance(value, bool):
                         pc_struct[name] = int(value)
                     elif isinstance(value, int):
@@ -279,10 +294,10 @@ class FragmentRenderer:
                 attachment.attach(cursor)
 
             pass_encoder.draw_indexed({"vertex_count": 6})  # 6 vertices for 2 triangles
-        
+
         # Write end timestamp after render pass
         command_encoder.write_timestamp(self.query_pool, 1)
-        
+
         # Resolve query results to buffer
         command_encoder.resolve_query(
             query_pool=self.query_pool,
@@ -294,10 +309,10 @@ class FragmentRenderer:
         self.device.submit_command_buffer(command_encoder.finish())
 
         return self.render_texture
-    
+
     def get_last_render_duration_ms(self) -> Optional[float]:
         """Get the duration of the last render in milliseconds.
-        
+
         Returns:
             Render duration in milliseconds, or None if not available
         """
@@ -305,11 +320,11 @@ class FragmentRenderer:
         # Only wait and read back if actually needed, otherwise ignore to save time
         # Wait for GPU to finish
         self.device.wait_for_idle()
-        
+
         # Read timestamp data (2 x uint64)
         timestamp_data = self.timestamp_buffer.to_numpy()
         timestamps = timestamp_data.view(np.uint64)
-        
+
         if len(timestamps) >= 2:
             start_ns = timestamps[0]
             end_ns = timestamps[1]
