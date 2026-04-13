@@ -390,9 +390,11 @@ def adapt_hlsl_to_slang(
     if not cbuffer_match:
         raise ConversionError("Could not locate generated cbuffer block")
 
-    # Keep resource declarations after cbuffer (iChannel textures/samplers),
-    # but remove generated pipeline wrappers and replace generated uniform symbols.
-    code = hlsl_text[cbuffer_match.end() :]
+    # Remove the cbuffer block but keep everything else: user-defined structs and
+    # static const arrays can appear before the cbuffer in the SPIRV-Cross output
+    # and must be preserved.  Resource declarations (iChannel textures/samplers)
+    # appear after the cbuffer and are kept as well.
+    code = hlsl_text[: cbuffer_match.start()] + hlsl_text[cbuffer_match.end() :]
     code = _strip_hlsl_register_bindings(code)
 
     uniform_map = _extract_generated_uniform_symbols(hlsl_text)
