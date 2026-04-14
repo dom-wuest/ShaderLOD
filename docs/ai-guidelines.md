@@ -1,0 +1,45 @@
+# Learned Surrogates for Shader Subroutines
+
+## Scope
+This repo contains the code for my master's thesis in computer science. The goal is to automatically optimize graphic shaders by replacing a subroutine with a cheap-to-compute surrogate. I will evaluate the following surrogates:
+- Lookup tables (baseline)
+- Symbolic Regression (using PySR)
+- MLPs (using RTXNS)
+
+Shaders will be collected from Shadertoy and converted to slang for compatibility with my renderer.
+
+For research purposes, experiments need to be reproducable.
+
+## Structure
+| Location       | Description |
+|----------------|------------------|
+| `samples/`     |  small example scripts for specific parts of the project |
+| `src/`         | implemented modules |
+| `tests/`       |  |
+| `benchmarks/`  |  |
+| `tools/`       | tools for converting shadertoys, etc |
+| `docs/`        | documentation |
+| `shadertoys/`  | original shader dataset in GLSL |
+| `slangtoys/`   | converted shader dataset in slang |
+| `media/a/`     | textures, envmaps, etc for the shaders |
+
+## Package Manager
+Use `uv` for all Python dependency management. Never use pip directly.
+- Run: `uv run ...` / `uv add <pkg>` / `uv sync`
+
+## Running the project
+uv run samples/...
+
+## Testing
+uv run pytest
+
+## Linting
+ruff check .
+
+## Commit Messages
+Use Conventional Commits format: `feat:`, `fix:`, `chore:`, `refactor:`, etc.
+
+## Cross-platform paths
+- Always use forward slashes `/` in config files and JSON
+- Use `pathlib.Path` for path handling in code, never string concatenation
+- Never hardcode absolute paths
