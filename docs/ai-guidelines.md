@@ -34,7 +34,7 @@ uv run samples/...
 uv run pytest
 
 ## Linting
-ruff check .
+uv tool run ruff check
 
 ## Commit Messages
 Use Conventional Commits format: `feat:`, `fix:`, `chore:`, `refactor:`, etc.

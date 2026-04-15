@@ -1,9 +1,11 @@
 {
+    "$schema": "https://json.schemastore.org/claude-code-settings.json",
     "permissions": {
         "allow": [
             "Bash(uv run:*)",
             "Bash(uv add:*)",
             "Bash(uv sync:*)",
+            "Bash(uv tool run:*)",
             "WebSearch"
         ],
         "deny": [
@@ -19,7 +21,8 @@
             "Bash(del /f:*)",
             "Bash(format:*)",
             "Bash(mkfs:*)",
-            "Bash(dd if=:*)"
+            "Bash(dd if=:*)",
+            "Read(./.env)"
         ]
     }
 }
