@@ -100,7 +100,7 @@ def main() -> None:
     print("\nPart 2: Computing gradients via Slang fwd_diff …")
 
     module = spy.Module.load_from_file(
-        device, str(sample_dir / "sphere_gradient.slang")
+        device, (sample_dir / "sphere_gradient.slang").as_posix()
     )
 
     sphere_radius = 1.0

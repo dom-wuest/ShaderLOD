@@ -203,7 +203,7 @@ def main() -> None:
     device = create_spy_device(include_paths=[sample_dir], enable_debug_layers=False)
 
     module = spy.Module.load_from_file(
-        device, str(sample_dir / "sphere_optimize.slang")
+        device, (sample_dir / "sphere_optimize.slang").as_posix()
     )
 
     aspect = float(WIDTH) / float(HEIGHT)

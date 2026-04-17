@@ -43,3 +43,4 @@ Use Conventional Commits format: `feat:`, `fix:`, `chore:`, `refactor:`, etc.
 - Always use forward slashes `/` in config files and JSON
 - Use `pathlib.Path` for path handling in code, never string concatenation
 - Never hardcode absolute paths
+- Some slangpy functions only work with posix-style paths: `spy.Module.load_from_file(device, (sample_dir / "shader.slang").as_posix())`
