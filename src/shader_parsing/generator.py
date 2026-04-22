@@ -126,7 +126,7 @@ def _pack_inputs(func_info: FunctionInfo) -> tuple[str, str]:
     """Return *(declaration_line, input_var_name)* for MLP input packing.
 
     * Single ``in``/``inout`` parameter with no PC extras → pass directly.
-    * Otherwise → pack into ``vector<float, N_in>``.
+    * Otherwise → pack into ``float[N_in]``.
 
     Returns ``("", "")`` if there are no inputs.
     """
@@ -141,7 +141,7 @@ def _pack_inputs(func_info: FunctionInfo) -> tuple[str, str]:
     # General case: assemble a flat float vector from all components.
     components = func_info.expand_inputs()
     comp_str = ", ".join(components)
-    decl = f"    vector<float, {n}> _inputs = {{ {comp_str} }};"
+    decl = f"    float _inputs[{n}] = {{ {comp_str} }};"
     return (decl, "_inputs")
 
 
@@ -335,8 +335,8 @@ class ShaderVariantGenerator:
         2. Replace the target function's definition with:
 
            a. Pack all ``in``/``inout`` parameters into a
-              ``vector<float, N_in>``.
-           b. Convert to CoopVec with ``CoopVecFromVector``.
+              ``float[N_in]``.
+           b. Convert to CoopVec with ``CoopVecFromArray``.
            c. Run ``model.forward``.
            d. Unpack the result back:
               - Non-void return → assign to local ``_result`` and ``return``.
@@ -357,9 +357,14 @@ class ShaderVariantGenerator:
         ]
         if input_decl:
             lines.append(input_decl)
-        lines.append(
-            f"    let _coop_in = rtxns::CoopVecFromVector<VECTOR_FORMAT>({input_var});"
-        )
+            lines.append(
+                f"    let _coop_in = rtxns::CoopVecFromArray<VECTOR_FORMAT>({input_var});"
+            )
+        else:
+            lines.append(
+                f"    let _coop_in = rtxns::CoopVecFromVector<VECTOR_FORMAT>({input_var});"
+            )
+
         lines.append("    let _coop_out = model.forward(_coop_in);")
         lines.extend(output_lines)
         if func_info.return_type != "void":

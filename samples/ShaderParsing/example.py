@@ -23,8 +23,8 @@ from shader_parsing import ShaderParser, ShaderVariantGenerator
 # Configuration
 # ---------------------------------------------------------------------------
 
-SLANGTOY_ID = "ldlcRf"
-TARGET_FUNCTION = "sdTerrain"
+SLANGTOY_ID = "Xds3zN"
+TARGET_FUNCTION = "sdSphere"
 OUTPUT_DIR = Path("samples/ShaderParsing/tmp")
 
 # ---------------------------------------------------------------------------
