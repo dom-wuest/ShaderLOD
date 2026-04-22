@@ -45,6 +45,10 @@ EPS_MSE = 1e-5
 CENTER_TRUE = np.array([0.0, 0.0, 0.0], dtype=np.float32)
 RADIUS_TRUE = np.float32(1.0)
 
+# Offset range for random initialisation around the true params
+INIT_CENTER_OFFSET = 0.5
+INIT_RADIUS_OFFSET = 0.5
+
 # Random seed for reproducibility
 RNG_SEED = 42
 
@@ -218,8 +222,10 @@ def main() -> None:
 
     # ── Random initialisation ─────────────────────────────────────────────────
     rng = np.random.default_rng(RNG_SEED)
-    center = CENTER_TRUE + rng.uniform(-0.4, 0.4, size=3).astype(np.float32)
-    radius = float(RADIUS_TRUE + rng.uniform(-0.35, 0.35))
+    center = CENTER_TRUE + rng.uniform(
+        -INIT_CENTER_OFFSET, INIT_CENTER_OFFSET, size=3
+    ).astype(np.float32)
+    radius = float(RADIUS_TRUE + rng.uniform(-INIT_RADIUS_OFFSET, INIT_RADIUS_OFFSET))
 
     print(f"\nInitial params:")
     print(f"  center = {center}  (true: {CENTER_TRUE})")
