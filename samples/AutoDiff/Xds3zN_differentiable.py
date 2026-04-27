@@ -19,7 +19,7 @@ from common.DeviceUtils import create_spy_device
 # ── Hyperparameters ───────────────────────────────────────────────────────────
 
 WIDTH, HEIGHT = 256, 256
-MAX_STEPS = 200
+MAX_STEPS = 300
 LR = 0.15
 EPS_MSE = 1e-5
 
@@ -203,7 +203,7 @@ def main() -> None:
     )
 
     uniforms = ShadertoyParams(
-        iTime=39.0,
+        iTime=38.0,
         iResolution=np.array([WIDTH, HEIGHT, 0], dtype=np.float32),
         iFrame=32,
         iMouse=np.array([0, 0, 0, 0], dtype=np.float32),
@@ -261,6 +261,9 @@ def main() -> None:
     for step in range(1, MAX_STEPS + 1):
         print(f"Step {step:02d} / {MAX_STEPS}")
 
+        ref_rgb_u8 = render_image(module, uv_buf, uniforms, INITIAL_PARAMS)
+        ref_rgb_f32 = ref_rgb_u8.astype(np.float32) / 255.0
+
         # Render current image
         cur_rgb_u8 = render_image(module, uv_buf, uniforms, curr_params)
 
@@ -300,6 +303,8 @@ def main() -> None:
             f"grad_radius: {grad_radius_mean:+.3f}"
         )
 
+        uniforms.iTime = uniforms.iTime + 0.01
+
         if loss < EPS_MSE:
             print("Loss below threshold, stopping optimization.")
             break
@@ -310,9 +315,9 @@ def main() -> None:
 
     video_path = output_dir / "optimize.mp4"
     iio.imwrite(
-        str(video_path), np.stack(video_frames), fps=10, codec="libx264", quality=8
+        str(video_path), np.stack(video_frames), fps=15, codec="libx264", quality=8
     )
-    print(f"\n  → {video_path.name}  ({len(video_frames)} frames @ 10 fps)")
+    print(f"\n  → {video_path.name}  ({len(video_frames)} frames @ 15 fps)")
     print(f"\nAll outputs in: {output_dir}")
 
     # Plot the loss over time
