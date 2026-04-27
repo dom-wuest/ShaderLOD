@@ -177,8 +177,8 @@ def save_side_by_side(
     )
 
     path = output_dir / f"optimize_step_{step:02d}.png"
-    canvas.save(str(path))
-    print(f"  → {path.name}")
+    # canvas.save(str(path))
+    # print(f"  → {path.name}")
     return np.array(canvas)
 
 
@@ -328,6 +328,7 @@ def main() -> None:
     plt.ylabel("MSE")
     plt.savefig(output_dir / "loss.png")
     plt.close()
+    print(f"  → loss.png")
 
 
 if __name__ == "__main__":
