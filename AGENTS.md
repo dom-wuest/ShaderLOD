@@ -28,13 +28,13 @@ Use `uv` for all Python dependency management. Never use pip directly.
 - Run: `uv run ...` / `uv add <pkg>` / `uv sync`
 
 ## Running the project
-uv run samples/...
+`uv run samples/...`
 
 ## Testing
-uv run pytest
+`uv run pytest`
 
 ## Linting
-uv tool run ruff check
+`uv tool run ruff check`
 
 ## Commit Messages
 Use Conventional Commits format: `feat:`, `fix:`, `chore:`, `refactor:`, etc.
