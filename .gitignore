@@ -78,6 +78,8 @@ media/
 # Generated files
 *_autogen.h
 
+shadertoy_browser.cfg.json
+
 # Allow specific files 
 !samples/SlangpyTraining/nvidia-logo.png
 !experiments/ContextReuseBenchmark/context_reuse_target.jpg
