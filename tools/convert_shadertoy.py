@@ -198,9 +198,33 @@ def _convert_glsl_expr_to_slang(expr: str) -> str:
     return expr.strip()
 
 
+def _split_top_level_commas(s: str) -> list[str]:
+    """Split `s` on commas that are not inside parentheses."""
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in s:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
 def _extract_global_initializers(glsl_text: str) -> dict[str, str]:
     """Extract top-level GLSL global variable initializers."""
     cleaned = _strip_glsl_comments(glsl_text)
+    # Preprocessor directives have no semicolon terminator and contaminate the
+    # next real statement if left in place — strip them before scanning.
+    cleaned = re.sub(r"^\s*#[^\n]*", "", cleaned, flags=re.M)
+
     statements: list[str] = []
     buf: list[str] = []
     depth = 0
@@ -209,6 +233,11 @@ def _extract_global_initializers(glsl_text: str) -> dict[str, str]:
             depth += 1
         elif ch == "}":
             depth = max(0, depth - 1)
+            if depth == 0:
+                # The closing brace ends a block; discard any partial buffer so
+                # the first declaration after the block isn't contaminated.
+                buf = []
+            continue  # never add } itself to buf
         if depth == 0:
             buf.append(ch)
             if ch == ";":
@@ -217,30 +246,34 @@ def _extract_global_initializers(glsl_text: str) -> dict[str, str]:
                     statements.append(stmt)
                 buf = []
         elif buf:
-            # We only keep top-level declarations.
             buf = []
 
     initializers: dict[str, str] = {}
+    # Match `[const] type vars... ;` where vars may be a comma-separated list.
     decl_re = re.compile(
         r"^(?:const\s+)?"
         r"(?P<type>[A-Za-z_]\w*)\s+"
-        r"(?P<name>[A-Za-z_]\w*)\s*=\s*"
-        r"(?P<expr>.+)\s*;$",
+        r"(?P<vars>.+)\s*;$",
         flags=re.S,
     )
-    skip_types = {"uniform", "in", "out", "void"}
+    skip_types = {"uniform", "in", "out", "void", "struct"}
     for stmt in statements:
-        if "(" in stmt and ")" in stmt and " = " not in stmt:
-            continue
         match = decl_re.match(stmt)
         if not match:
             continue
         decl_type = match.group("type")
         if decl_type in skip_types:
             continue
-        name = match.group("name")
-        expr = _convert_glsl_expr_to_slang(match.group("expr"))
-        initializers[name] = expr
+        for part in _split_top_level_commas(match.group("vars")):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            name, _, expr = part.partition("=")
+            name = name.strip()
+            expr = expr.strip()
+            if not re.match(r"^[A-Za-z_]\w*$", name):
+                continue
+            initializers[name] = _convert_glsl_expr_to_slang(expr)
     return initializers
 
 
@@ -335,7 +368,7 @@ def build_glsl_shim(renderpass: dict[str, Any], warnings: list[str]) -> str:
 
     prelude = [
         "#version 450",
-        "#define HW_PERFORMANCE 1",
+        "#define HW_PERFORMANCE 0",
         "layout(std140, binding=0) uniform _ShadertoyPC {",
         "    vec3 iResolution;",
         "    vec4 iMouse;",
