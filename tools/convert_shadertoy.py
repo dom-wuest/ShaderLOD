@@ -277,6 +277,62 @@ def _extract_global_initializers(glsl_text: str) -> dict[str, str]:
     return initializers
 
 
+def _inline_constant_statics(code: str) -> str:
+    """Remove static globals that are never mutated and inline their values at each use site.
+
+    Only non-array, single-line-initializer statics are considered.  Array statics
+    (name followed by [...] before the =) and multi-line initializers are left alone.
+    """
+    static_re = re.compile(
+        r"^[ \t]*static\s+(?:const\s+)?[A-Za-z_]\w*\s+(?P<name>[A-Za-z_]\w*)\s*=\s*(?P<expr>[^;\n]+);\s*$",
+        flags=re.M,
+    )
+
+    # Regex that matches any mutation of an identifier: assignment, compound
+    # assignment, or pre/post increment/decrement.
+    def _mutation_re(name: str) -> re.Pattern[str]:
+        n = re.escape(name)
+        return re.compile(
+            rf"\b{n}\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)"
+            rf"|\b{n}\s*(?:\+\+|--)"
+            rf"|(?:\+\+|--)\s*\b{n}\b"
+        )
+
+    # Collect candidates in declaration order (we need their spans).
+    candidates: list[tuple[str, str, int, int]] = []  # name, expr, start, end
+    for m in static_re.finditer(code):
+        candidates.append(
+            (m.group("name"), m.group("expr").strip(), m.start(), m.end())
+        )
+
+    if not candidates:
+        return code
+
+    readonly: dict[str, str] = {}
+    for name, expr, start, end in candidates:
+        rest = code[:start] + code[end:]
+        if not _mutation_re(name).search(rest):
+            readonly[name] = expr
+
+    if not readonly:
+        return code
+
+    # Remove declarations in reverse order so earlier spans stay valid.
+    spans_to_remove = sorted(
+        ((start, end) for name, _expr, start, end in candidates if name in readonly),
+        reverse=True,
+    )
+    for start, end in spans_to_remove:
+        code = code[:start] + code[end:]
+
+    # Inline values.  Wrap every expression in parens so operator precedence is
+    # preserved regardless of context.
+    for name, expr in readonly.items():
+        code = re.sub(rf"\b{re.escape(name)}\b", lambda _m, e=expr: f"({e})", code)
+
+    return code
+
+
 def _inject_missing_static_initializers(
     code: str, initializers: dict[str, str], warnings: list[str]
 ) -> str:
@@ -451,6 +507,7 @@ def adapt_hlsl_to_slang(
         flags=re.S,
     )
 
+    code = _inline_constant_statics(code)
     code = code.strip()
     header = (
         f"// Generated from Shadertoy render pass {pass_index}: "
