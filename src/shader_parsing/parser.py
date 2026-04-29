@@ -29,6 +29,7 @@ from .types import (
     IO_INOUT,
     IO_OUT,
     FLOAT_TYPES,
+    CallGraph,
     FunctionInfo,
     GlobalInfo,
     GlobalUsage,
@@ -337,6 +338,23 @@ def _analyze_global_usage(
 
 
 # ---------------------------------------------------------------------------
+# Function-call extraction
+# ---------------------------------------------------------------------------
+
+_CALL_PATTERN = re.compile(r"\b(\w+)\s*\(")
+
+
+def _extract_function_calls(body: str, known_names: set[str]) -> set[str]:
+    """Return the subset of *known_names* that are called inside *body*."""
+    stripped = _strip_comments(body)
+    return {
+        m.group(1)
+        for m in _CALL_PATTERN.finditer(stripped)
+        if m.group(1) in known_names
+    }
+
+
+# ---------------------------------------------------------------------------
 # ShaderParser
 # ---------------------------------------------------------------------------
 
@@ -359,6 +377,8 @@ class ShaderParser:
         self._module = device.load_module(str(self._path))
         self._layout = self._module.layout
         self._globals: Optional[list[GlobalInfo]] = None
+        self._top_level_names: Optional[set[str]] = None
+        self._func_info_cache: dict[str, Optional[FunctionInfo]] = {}
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -373,6 +393,13 @@ class ShaderParser:
         if self._globals is None:
             self._globals = _parse_globals(self._source)
         return self._globals
+
+    def _get_top_level_names(self) -> set[str]:
+        """Cached set of all top-level function names (text-scan, no reflection)."""
+        if self._top_level_names is None:
+            stripped = _strip_comments(self._source)
+            self._top_level_names = set(_find_top_level_function_names(stripped))
+        return self._top_level_names
 
     def list_functions(self) -> list[FunctionInfo]:
         """Return :class:`FunctionInfo` for every top-level function found."""
@@ -391,8 +418,12 @@ class ShaderParser:
 
     def get_function_info(self, func_name: str) -> Optional[FunctionInfo]:
         """Reflect *func_name* and return its :class:`FunctionInfo`, or *None*."""
+        if func_name in self._func_info_cache:
+            return self._func_info_cache[func_name]
+
         slang_func = self._layout.find_function_by_name(func_name)
         if slang_func is None:
+            self._func_info_cache[func_name] = None
             return None
 
         func_info = self._build_func_info(slang_func, func_name)
@@ -402,8 +433,83 @@ class ShaderParser:
             func_info.globals_used = _analyze_global_usage(
                 body, self.get_globals(), self._source
             )
+            known = self._get_top_level_names() - {func_name}
+            func_info.direct_callees = sorted(_extract_function_calls(body, known))
 
+        self._func_info_cache[func_name] = func_info
         return func_info
+
+    def analyze_transitive_dependencies(self, func_name: str) -> Optional[CallGraph]:
+        """BFS from *func_name* and return a full :class:`CallGraph`.
+
+        Collects every reachable function, all call edges, and merges
+        :class:`GlobalUsage` from every node so the caller can see which
+        globals the function depends on *transitively*.
+
+        Returns *None* if *func_name* is not found in the shader.
+        """
+        root = self.get_function_info(func_name)
+        if root is None:
+            return None
+
+        visited: dict[str, FunctionInfo] = {}
+        queue: list[str] = [func_name]
+
+        while queue:
+            name = queue.pop(0)
+            if name in visited:
+                continue
+            info = self.get_function_info(name)
+            if info is None:
+                continue  # not a real shader function (e.g. built-in type constructor)
+            visited[name] = info
+            for callee in info.direct_callees:
+                if callee not in visited:
+                    queue.append(callee)
+
+        # Only keep edges where both endpoints resolved to real functions
+        edges: list[tuple[str, str]] = [
+            (caller, callee)
+            for caller, info in visited.items()
+            for callee in info.direct_callees
+            if callee in visited
+        ]
+
+        # Merge GlobalUsage across all nodes (OR flags; union CB fields/params)
+        merged: dict[str, GlobalUsage] = {}
+        for node_info in visited.values():
+            for gu in node_info.globals_used:
+                key = gu.info.name
+                if key not in merged:
+                    merged[key] = GlobalUsage(
+                        info=gu.info,
+                        is_read=gu.is_read,
+                        is_mutated=gu.is_mutated,
+                        cb_fields=list(gu.cb_fields),
+                        cb_float_params=list(gu.cb_float_params),
+                    )
+                else:
+                    m = merged[key]
+                    m.is_read = m.is_read or gu.is_read
+                    m.is_mutated = m.is_mutated or gu.is_mutated
+                    seen_fields = set(m.cb_fields)
+                    for f in gu.cb_fields:
+                        if f not in seen_fields:
+                            m.cb_fields.append(f)
+                            seen_fields.add(f)
+                    seen_params = {p.name for p in m.cb_float_params}
+                    for p in gu.cb_float_params:
+                        if p.name not in seen_params:
+                            m.cb_float_params.append(p)
+                            seen_params.add(p.name)
+
+        return CallGraph(
+            target_name=func_name,
+            nodes=list(visited.keys()),
+            edges=edges,
+            functions=visited,
+            all_globals=list(merged.values()),
+        )
 
     # ------------------------------------------------------------------ #
     # Internal helpers

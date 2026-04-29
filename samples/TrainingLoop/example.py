@@ -16,7 +16,7 @@ from rtxns.NeuralModules import (
     TrainableMLP,
 )
 from shader_cfg.ShaderConfig import ShaderConfig
-from shader_parsing import ShaderParser, ShaderVariantGenerator
+from shader_parsing import ShaderParser, ShaderVariantGenerator, CallGraph
 from training_loop.evaluation import evaluate_renderer_pair
 from training_loop.metrics import MSETextureMetricGPU
 from training_loop.sampling import TimeUniformSampler
@@ -47,6 +47,12 @@ def parse_args() -> argparse.Namespace:
         "--target-function",
         default="sdSphere",
         help="Function in the shader to replace with surrogate inference.",
+    )
+    parser.add_argument(
+        "--transitive-globals",
+        action="store_true",
+        default=False,
+        help="Include globals read by transitive callees as extra MLP inputs.",
     )
     return parser.parse_args()
 
@@ -144,6 +150,23 @@ def main() -> None:
             f"Function '{target_function}' is not float-only and cannot be used for surrogate generation."
         )
 
+    call_graph: CallGraph | None = None
+    if args.transitive_globals:
+        call_graph = parser.analyze_transitive_dependencies(target_function)
+        if call_graph is not None:
+            target = call_graph.enrich_target()
+            extra = (
+                target.total_input_floats
+                - parser.get_function_info(target_function).total_input_floats
+            )
+            print(
+                f"Transitive globals enabled: +{extra} extra input float(s) from callees."
+            )
+        else:
+            print(
+                "Warning: could not build call graph; falling back to direct globals only."
+            )
+
     generator = ShaderVariantGenerator()
     data_collection_shader_path = run_output_dir / f"{shader_id}_data_collection.slang"
     inference_shader_path = run_output_dir / f"{shader_id}_inference.slang"
@@ -212,14 +235,14 @@ def main() -> None:
         log_dataset_artifact=True,
     )
 
-    TIME_INTERVAL = (40.0, 40.0)  # seconds
+    TIME_INTERVAL = (38.0, 38.0)  # seconds
     TIME_INTERVAL = (0.0, 0.0)
-    learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=0.001)
+    learning_rate_scheduler = ConstantLearningRateScheduler(learning_rate=0.0005)
     uniform_sampler = TimeUniformSampler(
         resolution=(float(renderer.width), float(renderer.height), 1.0),
         time_interval=TIME_INTERVAL,
     )
-    early_stopping = PatienceEarlyStopping(patience=8, min_delta=1e-5)
+    early_stopping = PatienceEarlyStopping(patience=18, min_delta=1e-7)
 
     loss_name = f"rtxns::mlp::L2Relative<float, {model.fan_out}>"
 

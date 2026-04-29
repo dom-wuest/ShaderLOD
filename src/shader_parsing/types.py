@@ -184,6 +184,7 @@ class FunctionInfo:
     return_type: str = "void"
     overloads: list[FunctionInfo] = field(default_factory=list)
     globals_used: list[GlobalUsage] = field(default_factory=list)
+    direct_callees: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ #
     # Parameter convenience views
@@ -205,14 +206,22 @@ class FunctionInfo:
 
     @property
     def pc_extra_inputs(self) -> list[ParamInfo]:
-        """ParamInfo entries for float-compatible ConstantBuffer fields used.
+        """Float-compatible global inputs appended to the MLP input vector.
 
-        These are appended to the MLP input vector after the explicit params.
+        Includes ConstantBuffer float fields and readable shader_state floats
+        (static globals).  The latter are included because they represent
+        per-frame shader state that influences the function's output.
         """
         result: list[ParamInfo] = []
         for gu in self.globals_used:
-            if gu.info.category == "constant_buffer":
+            if gu.info.category == "constant_buffer" and gu.is_read:
                 result.extend(gu.cb_float_params)
+            elif (
+                gu.info.category == "shader_state"
+                and gu.is_read
+                and gu.info.type_name in FLOAT_TYPES
+            ):
+                result.append(ParamInfo(name=gu.info.name, type_name=gu.info.type_name))
         return result
 
     # ------------------------------------------------------------------ #
@@ -316,3 +325,72 @@ class FunctionInfo:
 
     def __str__(self) -> str:
         return self.signature()
+
+
+# ---------------------------------------------------------------------------
+# CallGraph
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CallGraph:
+    """Transitive call-graph analysis rooted at one shader function.
+
+    Produced by :meth:`ShaderParser.analyze_transitive_dependencies`.
+    """
+
+    target_name: str
+    nodes: list[str] = field(default_factory=list)
+    edges: list[tuple[str, str]] = field(default_factory=list)
+    functions: dict[str, FunctionInfo] = field(default_factory=dict)
+    all_globals: list[GlobalUsage] = field(default_factory=list)
+
+    # ------------------------------------------------------------------ #
+    # Convenience accessors
+    # ------------------------------------------------------------------ #
+
+    @property
+    def target(self) -> FunctionInfo:
+        return self.functions[self.target_name]
+
+    @property
+    def has_transitive_mutations(self) -> bool:
+        """True if any callee (not the target itself) mutates a global."""
+        own_mutated = {gu.info.name for gu in self.target.globals_used if gu.is_mutated}
+        return any(
+            gu.is_mutated and gu.info.name not in own_mutated for gu in self.all_globals
+        )
+
+    @property
+    def transitive_mutated_globals(self) -> list[GlobalUsage]:
+        """Globals mutated by callees but not by the target directly."""
+        own_mutated = {gu.info.name for gu in self.target.globals_used if gu.is_mutated}
+        return [
+            gu
+            for gu in self.all_globals
+            if gu.is_mutated and gu.info.name not in own_mutated
+        ]
+
+    # ------------------------------------------------------------------ #
+    # Target enrichment
+    # ------------------------------------------------------------------ #
+
+    def enrich_target(self) -> FunctionInfo:
+        """Return target :class:`FunctionInfo` with transitive globals merged in.
+
+        The returned object has the same params/return type as the target but
+        ``globals_used`` is extended with every global reached through callees.
+        Passing the enriched object to the generator ensures transitive reads
+        are included in the MLP input vector.
+        """
+        target = self.target
+        existing = {gu.info.name for gu in target.globals_used}
+        extra = [gu for gu in self.all_globals if gu.info.name not in existing]
+        return FunctionInfo(
+            name=target.name,
+            params=target.params,
+            return_type=target.return_type,
+            overloads=target.overloads,
+            globals_used=list(target.globals_used) + extra,
+            direct_callees=target.direct_callees,
+        )
