@@ -18,6 +18,7 @@ To adapt this to a different shadertoy, change:
   uniforms     – shadertoy uniforms (iTime, iResolution, iFrame, iMouse)
 """
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,10 +48,11 @@ TRUE_PARAMS = np.array([-2.0, 0.25, 0.0, 0.25], dtype=np.float32)
 # ── Training hyperparameters ──────────────────────────────────────────────────
 
 WIDTH, HEIGHT = 256, 256
-MAX_STEPS = 20_000
-LR = 0.001
-GRAD_SCALE = 128.0  # loss scaling for fp16 numerical stability
+MAX_STEPS = 15_000
+LR = 0.0005
+GRAD_SCALE = 64.0  # loss scaling for fp16 numerical stability
 EPS_MSE = 1e-5  # early-stop threshold
+
 
 # MLP architecture
 MLP_HIDDEN_LAYERS = 1
@@ -215,6 +217,10 @@ def main() -> None:
     video_frames = []
     loss_history = []
 
+    current_best_mse = float("inf")
+    current_best_model_dict: dict | None = None
+    current_best_step = -1
+
     for step in range(1, MAX_STEPS + 1):
         # 1) Zero gradient buffer before accumulating a new frame.
         grad_buf.clear()
@@ -251,7 +257,11 @@ def main() -> None:
             cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, mlp)
             mse = float(np.mean((cur_rgb_f32 - ref_rgb_f32) ** 2))
             loss_history.append((step, mse))
-
+            if mse < current_best_mse:
+                current_best_mse = mse
+                current_best_model_dict = mlp.serialize()
+                current_best_step = step
+                print(f"  → New best model at step {step} with MSE {mse:.6f}")
             frame = save_side_by_side(
                 ref_rgb_f32,
                 cur_rgb_f32,
@@ -268,6 +278,23 @@ def main() -> None:
                 break
 
     print("\nTraining complete.")
+
+    # ── Serialize best model ───────────────────────────────────────────────
+    if current_best_model_dict is not None:
+        best_model_json_path = output_dir / "e2e-weights.json"
+        with open(best_model_json_path, "w", encoding="utf-8") as f:
+            json.dump(current_best_model_dict, f, indent=4)
+        print(f"  → e2e-weights.json")
+        print(
+            f"    (best model from step {current_best_step} with MSE {current_best_mse:.6f})"
+        )
+
+    # ── Serialize trained model ───────────────────────────────────────────────
+    model_dict = mlp.serialize()
+    model_json_path = output_dir / "e2e-weights-end.json"
+    with open(model_json_path, "w", encoding="utf-8") as f:
+        json.dump(model_dict, f, indent=4)
+    print(f"  → e2e-weights-end.json")
 
     # ── Save final MLP render ─────────────────────────────────────────────────
     cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, mlp)

@@ -18,6 +18,7 @@ To adapt this to a different shadertoy, change:
   uniforms     – shadertoy uniforms (iTime, iResolution, iFrame, iMouse)
 """
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,7 +50,7 @@ TRUE_PARAMS = np.array(
 # ── Training hyperparameters ──────────────────────────────────────────────────
 
 WIDTH, HEIGHT = 256, 256
-MAX_STEPS = 5_000
+MAX_STEPS = 20_000
 LR = 0.001
 GRAD_SCALE = 128.0  # loss scaling for fp16 numerical stability
 EPS_MSE = 1e-5  # early-stop threshold
@@ -270,6 +271,13 @@ def main() -> None:
                 break
 
     print("\nTraining complete.")
+
+    # ── Serialize trained model ───────────────────────────────────────────────
+    model_dict = mlp.serialize()
+    model_json_path = output_dir / "e2e-weights.json"
+    with open(model_json_path, "w", encoding="utf-8") as f:
+        json.dump(model_dict, f, indent=4)
+    print(f"  → e2e-weights.json")
 
     # ── Save final MLP render ─────────────────────────────────────────────────
     cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, mlp)
