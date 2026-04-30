@@ -1,0 +1,259 @@
+"""Pipeline configuration dataclasses.
+
+The pipeline is driven by a single JSON file deserialised into
+:class:`PipelineConfig`. All sections except ``shader_id``,
+``target_function`` and ``optimization`` are optional.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from .errors import PipelineError
+
+
+# ---------------------------------------------------------------------------
+# Section dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RenderConfig:
+    width: int = 256
+    height: int = 256
+
+
+@dataclass
+class DatasetConfig:
+    train_samples: int
+    validation_samples: int
+    max_collection_renders: int = 10_000
+    buffer_dtype: str = "float32"  # "float32" | "float16"
+    random_seed: int = 12345
+    time_interval: tuple[float, float] = (0.0, 0.0)
+
+
+@dataclass
+class WandBConfig:
+    project: str = "ma-lsfss"
+    entity: Optional[str] = None
+    tags: list[str] = field(default_factory=list)
+    mode: str = "online"  # "online" | "offline" | "disabled"
+
+
+@dataclass
+class EarlyStoppingConfig:
+    patience: int = 18
+    min_delta: float = 1e-7
+
+
+@dataclass
+class ModelDefaults:
+    """Defaults for fields that may also be sampled by the sweep."""
+
+    dtype: str = "float16"
+    hidden_layers: int = 1
+    hidden_width: int = 32
+    hidden_act: str = "leaky_relu"
+    output_act: str = "none"
+    frequency_encoding_freqs: int = 0
+    learning_rate: float = 5e-4
+    grad_scale: float = 128.0
+    batch_size: int = 4096
+    max_iterations: int = 3_000_000
+    early_stopping: EarlyStoppingConfig = field(default_factory=EarlyStoppingConfig)
+    loss: str = "L2Relative"  # mapped to rtxns::mlp::<loss><float, fan_out>
+
+
+@dataclass
+class SweepConfig:
+    """W&B sweep configuration (forwarded to ``wandb.sweep``).
+
+    ``parameters`` follows the W&B sweep schema verbatim, e.g.
+    ``{"hidden_width": {"values": [16, 32, 64]}}``.
+    """
+
+    method: str = "bayes"
+    metric: dict[str, Any] = field(
+        default_factory=lambda: {"goal": "minimize", "name": "eval/error_mean"}
+    )
+    parameters: dict[str, Any] = field(default_factory=dict)
+    count: int = 1
+    sweep_id: Optional[str] = None  # attach to existing sweep when set
+    early_terminate: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class OptimizationConfig:
+    backend: str = "mlp"  # "mlp" | "pysr" | "lut"
+    wandb: WandBConfig = field(default_factory=WandBConfig)
+    sweep: SweepConfig = field(default_factory=SweepConfig)
+    model_defaults: ModelDefaults = field(default_factory=ModelDefaults)
+
+
+@dataclass
+class EvaluationConfig:
+    num_frames: int = 100
+    time_interval: tuple[float, float] = (0.0, 0.0)
+    metric: str = "mse_gpu"  # "mse_gpu" | "mse_cpu"
+    save_reference_image: bool = True
+    save_inference_image: bool = True
+    random_seed: int = 23
+
+
+@dataclass
+class PipelineConfig:
+    shader_id: str
+    target_function: str
+    transitive_globals: bool = False
+    render: RenderConfig = field(default_factory=RenderConfig)
+    dataset: Optional[DatasetConfig] = None
+    dataset_path: Optional[str] = None  # absolute or relative .npz to reuse
+    optimization: OptimizationConfig = field(default_factory=OptimizationConfig)
+    evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
+
+
+# ---------------------------------------------------------------------------
+# (de)serialisation
+# ---------------------------------------------------------------------------
+
+
+def _coerce_interval(value: Any, field_name: str) -> tuple[float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise PipelineError(f"{field_name} must be a 2-element list [min, max]")
+    return (float(value[0]), float(value[1]))
+
+
+def _build_render(d: dict[str, Any]) -> RenderConfig:
+    return RenderConfig(
+        width=int(d.get("width", 256)),
+        height=int(d.get("height", 256)),
+    )
+
+
+def _build_dataset(d: dict[str, Any]) -> DatasetConfig:
+    if "train_samples" not in d or "validation_samples" not in d:
+        raise PipelineError(
+            "dataset section must include 'train_samples' and 'validation_samples'"
+        )
+    return DatasetConfig(
+        train_samples=int(d["train_samples"]),
+        validation_samples=int(d["validation_samples"]),
+        max_collection_renders=int(d.get("max_collection_renders", 10_000)),
+        buffer_dtype=str(d.get("buffer_dtype", "float32")),
+        random_seed=int(d.get("random_seed", 12345)),
+        time_interval=_coerce_interval(
+            d.get("time_interval", [0.0, 0.0]), "dataset.time_interval"
+        ),
+    )
+
+
+def _build_wandb(d: dict[str, Any]) -> WandBConfig:
+    return WandBConfig(
+        project=str(d.get("project", "ma-lsfss")),
+        entity=d.get("entity"),
+        tags=list(d.get("tags", [])),
+        mode=str(d.get("mode", "online")),
+    )
+
+
+def _build_early_stop(d: dict[str, Any]) -> EarlyStoppingConfig:
+    return EarlyStoppingConfig(
+        patience=int(d.get("patience", 18)),
+        min_delta=float(d.get("min_delta", 1e-7)),
+    )
+
+
+def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
+    return ModelDefaults(
+        dtype=str(d.get("dtype", "float16")),
+        hidden_layers=int(d.get("hidden_layers", 1)),
+        hidden_width=int(d.get("hidden_width", 32)),
+        hidden_act=str(d.get("hidden_act", "leaky_relu")),
+        output_act=str(d.get("output_act", "none")),
+        frequency_encoding_freqs=int(d.get("frequency_encoding_freqs", 0)),
+        learning_rate=float(d.get("learning_rate", 5e-4)),
+        grad_scale=float(d.get("grad_scale", 128.0)),
+        batch_size=int(d.get("batch_size", 4096)),
+        max_iterations=int(d.get("max_iterations", 3_000_000)),
+        early_stopping=_build_early_stop(d.get("early_stopping", {})),
+        loss=str(d.get("loss", "L2Relative")),
+    )
+
+
+def _build_sweep(d: dict[str, Any]) -> SweepConfig:
+    return SweepConfig(
+        method=str(d.get("method", "bayes")),
+        metric=dict(d.get("metric", {"goal": "minimize", "name": "eval/error_mean"})),
+        parameters=dict(d.get("parameters", {})),
+        count=int(d.get("count", 1)),
+        sweep_id=d.get("sweep_id"),
+        early_terminate=d.get("early_terminate"),
+    )
+
+
+def _build_optimization(d: dict[str, Any]) -> OptimizationConfig:
+    return OptimizationConfig(
+        backend=str(d.get("backend", "mlp")),
+        wandb=_build_wandb(d.get("wandb", {})),
+        sweep=_build_sweep(d.get("sweep", {})),
+        model_defaults=_build_defaults(d.get("model_defaults", {})),
+    )
+
+
+def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
+    return EvaluationConfig(
+        num_frames=int(d.get("num_frames", 100)),
+        time_interval=_coerce_interval(
+            d.get("time_interval", [0.0, 0.0]), "evaluation.time_interval"
+        ),
+        metric=str(d.get("metric", "mse_gpu")),
+        save_reference_image=bool(d.get("save_reference_image", True)),
+        save_inference_image=bool(d.get("save_inference_image", True)),
+        random_seed=int(d.get("random_seed", 23)),
+    )
+
+
+def load_config(path: Path | str) -> PipelineConfig:
+    """Load and validate the top-level pipeline JSON config."""
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise PipelineError(f"Config file not found: {config_path}")
+
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise PipelineError(f"Invalid JSON in {config_path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise PipelineError(f"Config root must be an object, got {type(raw).__name__}")
+
+    if "shader_id" not in raw or "target_function" not in raw:
+        raise PipelineError(
+            "Config must include 'shader_id' and 'target_function' at the root."
+        )
+
+    optimization_raw = raw.get("optimization")
+    if not isinstance(optimization_raw, dict):
+        raise PipelineError("Config must include an 'optimization' section.")
+
+    return PipelineConfig(
+        shader_id=str(raw["shader_id"]),
+        target_function=str(raw["target_function"]),
+        transitive_globals=bool(raw.get("transitive_globals", False)),
+        render=_build_render(raw.get("render", {})),
+        dataset=_build_dataset(raw["dataset"]) if raw.get("dataset") else None,
+        dataset_path=raw.get("dataset_path"),
+        optimization=_build_optimization(optimization_raw),
+        evaluation=_build_evaluation(raw.get("evaluation", {})),
+    )
+
+
+def dump_config(config: PipelineConfig, path: Path | str) -> None:
+    """Write the resolved (defaults-filled) config to disk for reproducibility."""
+    Path(path).write_text(
+        json.dumps(asdict(config), indent=2, default=str), encoding="utf-8"
+    )

@@ -1,0 +1,217 @@
+# Surrogate Training Pipeline
+
+The pipeline (entry point `main.py`) automates the workflow that was
+previously orchestrated by hand in `samples/TrainingLoop/example.py`:
+
+1. Load a pipeline config from JSON.
+2. Validate that the requested slangtoy and its media files exist.
+3. Create a fresh `output/<shader-id>_<YYYY-MM-DD_HHMMSS>/` run folder.
+4. Generate the data-collection and inference shader variants.
+5. Collect (or load) a training dataset and persist it locally.
+6. Run a surrogate-specific optimisation loop (MLP today; PySR + LUT
+   stubbed via the `SurrogateStage` registry).
+7. Evaluate every trial against the canonical shader and write a JSON
+   report.
+
+Everything that is local (datasets, weights, generated shaders, eval
+reports) lives inside the run folder. Only metrics, hyperparameters and
+small text artefacts are logged to W&B, so the project's online storage
+stays small.
+
+## Usage
+
+```bash
+uv run python main.py --config configs/example_mlp.json
+```
+
+Optional flags:
+
+| Flag             | Purpose                                                      |
+|------------------|--------------------------------------------------------------|
+| `--log-level`    | `silent` / `error` / `warn` / `info` / `debug` / `verbose` / `trace` |
+| `--no-wandb`     | Force `wandb.mode = "offline"` regardless of the config      |
+| `--dry-run`      | Validate config + shader + target function, then exit        |
+| `--output-root`  | Override the default `output/` directory                     |
+
+A starter config lives at [`configs/example_mlp.json`](../configs/example_mlp.json).
+
+## Config schema
+
+The config is a single JSON object. Required keys are marked **required**.
+
+### Top level
+
+| Key                  | Type    | Default | Notes                                                        |
+|----------------------|---------|---------|--------------------------------------------------------------|
+| `shader_id`          | string  | **required** | Resolves to `slangtoys/<shader_id>/shader.json`         |
+| `target_function`    | string  | **required** | Float-only Slang function to replace with a surrogate    |
+| `transitive_globals` | bool    | `false` | Add globals read by transitive callees as MLP inputs         |
+| `render`             | object  | `{256, 256}` | See [render](#render)                                    |
+| `dataset`            | object  | `null`  | Either `dataset` or `dataset_path` must be set               |
+| `dataset_path`       | string  | `null`  | Reuse a previously saved `dataset.npz`                       |
+| `optimization`       | object  | **required** | See [optimization](#optimization)                       |
+| `evaluation`         | object  | defaults | See [evaluation](#evaluation)                              |
+
+### render
+
+```json
+{ "width": 256, "height": 256 }
+```
+
+### dataset
+
+| Key                       | Type    | Default     | Notes                                          |
+|---------------------------|---------|-------------|------------------------------------------------|
+| `train_samples`           | int     | required    | Number of training rows                        |
+| `validation_samples`      | int     | required    | Number of validation rows                      |
+| `max_collection_renders`  | int     | `10000`     | Frame budget for collection                    |
+| `buffer_dtype`            | string  | `"float32"` | `float32` is required by `train_model`         |
+| `random_seed`             | int     | `12345`     | Used for sampler + train/val split             |
+| `time_interval`           | `[f,f]` | `[0,0]`     | iTime sampling range during collection         |
+
+If `dataset_path` is set, the named `.npz` file is loaded instead of
+running collection. The file must contain two arrays named `train` and
+`validation`, each shape `(N, fan_in + fan_out)`.
+
+### optimization
+
+| Key              | Type   | Default | Notes                                              |
+|------------------|--------|---------|----------------------------------------------------|
+| `backend`        | string | `"mlp"` | One of `mlp`, `pysr` (TODO), `lut` (TODO)          |
+| `wandb`          | object | `{...}` | `project`, `entity`, `tags`, `mode`                |
+| `sweep`          | object | `{...}` | Forwarded to `wandb.sweep` — see below             |
+| `model_defaults` | object | `{...}` | Defaults used where a sweep parameter is absent    |
+
+#### sweep
+
+`parameters` follows the verbatim W&B sweep schema. Any key listed in
+`parameters` overrides the matching value from `model_defaults` for that
+trial. Anything not listed in `parameters` is filled from
+`model_defaults`.
+
+```json
+{
+  "method": "bayes",
+  "metric": { "goal": "minimize", "name": "eval/error_mean" },
+  "parameters": {
+    "hidden_width": { "values": [16, 32, 64] },
+    "learning_rate": { "max": 0.01, "min": 0.0001 }
+  },
+  "count": 15
+}
+```
+
+Optional: set `"sweep_id": "<id>"` to attach to a sweep created
+elsewhere instead of creating a new one. `early_terminate` is forwarded
+verbatim if present.
+
+#### model_defaults
+
+| Key                         | Type    | Default          | Notes                                                  |
+|-----------------------------|---------|------------------|--------------------------------------------------------|
+| `dtype`                     | string  | `"float16"`      | `train_model` currently only supports `float16`        |
+| `hidden_layers`             | int     | `1`              |                                                        |
+| `hidden_width`              | int     | `32`             |                                                        |
+| `hidden_act` / `output_act` | string  | `leaky_relu` / `none` | `none`, `linear`, `relu`, `leaky_relu`, `sigmoid`, `tanh` |
+| `frequency_encoding_freqs`  | int     | `0`              | `0` disables the encoding                              |
+| `learning_rate`             | float   | `5e-4`           |                                                        |
+| `grad_scale`                | float   | `128.0`          |                                                        |
+| `batch_size`                | int     | `4096`           |                                                        |
+| `max_iterations`            | int     | `3_000_000`      |                                                        |
+| `early_stopping`            | object  | `{18, 1e-7}`     | `patience`, `min_delta`                                |
+| `loss`                      | string  | `"L2Relative"`   | Slang loss name — becomes `rtxns::mlp::<loss><float, fan_out>` |
+
+### evaluation
+
+| Key                     | Type    | Default     | Notes                              |
+|-------------------------|---------|-------------|------------------------------------|
+| `num_frames`            | int     | `100`       | Frames sampled during evaluation   |
+| `time_interval`         | `[f,f]` | `[0,0]`     | iTime range for evaluation         |
+| `metric`                | string  | `"mse_gpu"` | `mse_gpu` or `mse_cpu`             |
+| `save_reference_image`  | bool    | `true`      | Save `reference.png` per trial     |
+| `save_inference_image`  | bool    | `true`      | Save `inference.png` per trial     |
+| `random_seed`           | int     | `23`        |                                    |
+
+## Output layout
+
+```
+output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
+├── run.log                     # full Logger output (file mirror of console)
+├── config.json                 # verbatim copy of the input config
+├── resolved_config.json        # config after defaults are applied
+├── shaders/
+│   ├── <id>_collect.slang      # data-collection variant (used by stage 5)
+│   ├── <id>_infer.slang        # inference variant (used by every trial)
+│   └── model_initializer_autogen.h   # rewritten by the most recent trial
+├── dataset/
+│   ├── dataset.npz             # train + validation as float arrays
+│   └── stats.json              # per-column min/mean/max + collection stats
+├── sweep/
+│   ├── sweep_id.txt            # to re-attach with --sweep_id later
+│   └── trials/
+│       └── trial_<wandb_run_id>/
+│           ├── hparams.json
+│           ├── weights.json
+│           ├── model_initializer_autogen.h   # per-trial copy
+│           ├── reference.png   # if eval.save_reference_image
+│           ├── inference.png   # if eval.save_inference_image
+│           ├── eval_report.json
+│           └── error.txt       # only if the trial failed
+└── summary.json                # per-trial outcomes + best result
+```
+
+Each trial folder is named after its W&B run id, so `ls
+sweep/trials/` lines up 1:1 with the run list in the W&B UI.
+
+## Adding a new surrogate backend
+
+1. Create `src/pipeline/<name>_stage.py` exporting a class that
+   implements the `SurrogateStage` Protocol from
+   [`src/pipeline/surrogate.py`](../src/pipeline/surrogate.py):
+
+   ```python
+   class MyBackend:
+       name = "my-backend"
+
+       def optimize(self, ctx: SurrogateContext) -> SurrogateResult: ...
+   ```
+
+2. Register it inside `surrogate._bootstrap()`:
+
+   ```python
+   from .my_stage import MyBackend
+   register_backend("my-backend", MyBackend)
+   ```
+
+3. Use the shared `evaluation_stage.run_evaluation(...)` helper to
+   evaluate each candidate. It handles renderer construction, metric
+   resolution, image dumps and the eval report. Backends only supply
+   the `attach_inference(renderer)` callback.
+
+The `SurrogateContext` already exposes the dataset payload, the device,
+the run paths, the shader config and the inference shader path — most
+backends should not need anything else from the orchestrator.
+
+## Reproducibility
+
+- `config.json` and `resolved_config.json` are written before the
+  pipeline does any GPU work.
+- The dataset is dumped to `dataset.npz` regardless of whether it was
+  freshly collected or loaded; downstream re-runs can reuse it via
+  `dataset_path`.
+- Every trial captures its hyperparameters, weights, generated header
+  and eval report.
+- `summary.json` lists every trial with its status, error metric and
+  trial directory, so failed trials remain visible.
+
+## Error handling
+
+- Pre-flight failures (missing files, invalid config, target function
+  not found, target not float-only) abort with exit code 2 *before* any
+  output is written.
+- Trial-level failures (compile errors, OOM, training failures) are
+  caught at the trial boundary, logged with category
+  `LogCategory.COMPILATION`, marked in the W&B run summary and recorded
+  in `summary.json` — the sweep continues to the next sample.
+- `Ctrl-C` aborts cleanly with exit code 130 and still writes
+  `summary.json`.
