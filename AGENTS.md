@@ -24,11 +24,11 @@ For research purposes, experiments need to be reproducable.
 | `media/a/`     | textures, envmaps, etc for the shaders |
 
 ## Package Manager
-Use `uv` for all Python dependency management. Never use pip directly.
+Use `uv` for all Python dependency management. Never use pip or python3 directly.
 - Run: `uv run ...` / `uv add <pkg>` / `uv sync`
 
 ## Running the project
-`uv run samples/...`
+`uv run main.py`
 
 ## Testing
 `uv run pytest`

@@ -326,9 +326,11 @@ def _inline_constant_statics(code: str) -> str:
         code = code[:start] + code[end:]
 
     # Inline values.  Wrap every expression in parens so operator precedence is
-    # preserved regardless of context.
+    # preserved regardless of context.  Brace-initializer expressions (struct/array
+    # literals) must not be wrapped — ({...}) is invalid in Slang.
     for name, expr in readonly.items():
-        code = re.sub(rf"\b{re.escape(name)}\b", lambda _m, e=expr: f"({e})", code)
+        replacement = expr if expr.strip().startswith("{") else f"({expr})"
+        code = re.sub(rf"\b{re.escape(name)}\b", lambda _m, r=replacement: r, code)
 
     return code
 
@@ -589,6 +591,10 @@ def convert_shader(
         pass_type = str(renderpass.get("type", "unknown"))
         pass_name = str(renderpass.get("name", f"Pass {idx}"))
         pass_warnings: list[str] = []
+
+        if pass_type == "sound":
+            all_warnings.append(f"pass {idx}: skipped sound pass (not supported)")
+            continue
 
         try:
             glsl_text = build_glsl_shim(renderpass, pass_warnings)
