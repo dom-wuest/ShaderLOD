@@ -1,6 +1,6 @@
 #
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
-# 
+#
 # NVIDIA CORPORATION and its licensors retain all intellectual property
 # and proprietary rights in and to this software, related documentation
 # and any modifications thereto. Any use, reproduction, disclosure or
@@ -8,7 +8,6 @@
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
 
 import slangpy as spy
-from slangpy.reflection import SlangType
 from slangpy.types import NDBuffer
 from typing import Any
 import numpy as np
@@ -19,7 +18,8 @@ from pathlib import Path
 # to be able to use the modules defined in those files in your slangpy code!
 RTXNS_SHADER_DIR = Path(__file__).parent / "shaders"
 
-# Root interface representing a slang type that implements the 
+
+# Root interface representing a slang type that implements the
 # IModule interface for trainable CoopVec primitives
 class CoopVecModule:
     def __init__(self, element_type: spy.DataType, fan_in: int, fan_out: int):
@@ -29,29 +29,28 @@ class CoopVecModule:
         self.elem_name = dtype_name(element_type)
         self.fan_in = fan_in
         self.fan_out = fan_out
-    
+
     # Returns name of the slang type representing this module
     @property
     def type_name(self) -> str:
         raise NotImplementedError()
-    
+
     # Returns a dictionary containing the data for the slang struct
     def get_this(self):
         raise NotImplementedError()
-    
+
     # Returns a list of buffers containing the trainable parameters of this module
     def parameters(self) -> tuple[NDBuffer, ...]:
         raise NotImplementedError()
-    
+
     # Returns a list of buffers containing the gradients of the trainable parameters
     def gradients(self) -> tuple[NDBuffer, ...]:
         raise NotImplementedError()
 
-
     # The following methods are used for generating the RTXNS shader that will do
     # inferencing on the trained model
 
-    # Returns the name of the slang type used for inferencing (usually the same as training)    
+    # Returns the name of the slang type used for inferencing (usually the same as training)
     @property
     def inference_type_name(self) -> str:
         return self.type_name
@@ -59,52 +58,57 @@ class CoopVecModule:
     # Returns a braced initializer list that initializes the inferencing struct
     def get_initializer(self) -> str:
         raise NotImplementedError()
-    
+
     # Serializes the trained parameters into a dictionary that can be saved
     # to JSON and loaded by the C++ sample
     def serialize(self) -> dict[str, Any]:
         return {}
-    
+
 
 # Chains multiple modules together into a new module
 class ModuleChain(CoopVecModule):
     def __init__(self, *modules: CoopVecModule):
         if len(modules) < 2:
             raise ValueError("Module chain needs at least two modules")
-        
+
         self.modules = modules
 
         for a, b in zip(modules[:-1], modules[1:]):
             if a.fan_out != b.fan_in:
-                raise ValueError(f"Chained modules are incompatible ({a.fan_out} != {b.fan_in})")
+                raise ValueError(
+                    f"Chained modules are incompatible ({a.fan_out} != {b.fan_in})"
+                )
             if a.element_type != b.element_type:
-                raise ValueError(f"Chained modules are incompatible ({a.element_type} != {b.element_type})")
+                raise ValueError(
+                    f"Chained modules are incompatible ({a.element_type} != {b.element_type})"
+                )
 
-        super().__init__(modules[0].element_type, modules[0].fan_in, modules[-1].fan_out)
+        super().__init__(
+            modules[0].element_type, modules[0].fan_in, modules[-1].fan_out
+        )
 
     @property
     def type_name(self) -> str:
         name = self.modules[-1].type_name
         for m in reversed(self.modules[:-1]):
-            name = ("rtxns::ModuleChain<"
+            name = (
+                "rtxns::ModuleChain<"
                 f"{self.elem_name}, "
                 f"{m.fan_in}, {m.fan_out}, {self.fan_out}, "
                 f"{m.type_name}, "
-                f"{name}>")
+                f"{name}>"
+            )
         return name
-    
+
     def get_this(self):
         result = self.modules[-1].get_this()
         for m in reversed(self.modules[:-1]):
-            result = {
-                "first": m.get_this(),
-                "second": result
-            }
+            result = {"first": m.get_this(), "second": result}
         return result
-    
+
     def parameters(self) -> tuple[NDBuffer, ...]:
         return sum((m.parameters() for m in self.modules), ())
-    
+
     def gradients(self) -> tuple[NDBuffer, ...]:
         return sum((m.gradients() for m in self.modules), ())
 
@@ -112,27 +116,32 @@ class ModuleChain(CoopVecModule):
     def inference_type_name(self) -> str:
         name = self.modules[-1].inference_type_name
         for m in reversed(self.modules[:-1]):
-            name = ("rtxns::ModuleChain<"
+            name = (
+                "rtxns::ModuleChain<"
                 f"{self.elem_name}, "
                 f"{m.fan_in}, {m.fan_out}, {self.fan_out}, "
                 f"{m.inference_type_name}, "
-                f"{name}>")
+                f"{name}>"
+            )
         return name
-    
+
     def get_initializer(self):
         result = self.modules[-1].get_initializer()
         for m in reversed(self.modules[:-1]):
             result = "{" + m.get_initializer() + ", " + result + "}"
         return result
-    
+
     def serialize(self) -> dict[str, Any]:
         result = {}
         for m in self.modules:
             result.update(m.serialize())
-        result.update({
-            "inference_type_name": self.inference_type_name,
-            "initializer": self.get_initializer(),
-            "elem_name": self.elem_name,})
+        result.update(
+            {
+                "inference_type_name": self.inference_type_name,
+                "initializer": self.get_initializer(),
+                "elem_name": self.elem_name,
+            }
+        )
         return result
 
 
@@ -142,27 +151,29 @@ class FrequencyEncoding(CoopVecModule):
     def __init__(self, dtype: spy.DataType, input_width: int, num_octaves: int):
         self.num_octaves = num_octaves
         output_width = num_octaves * input_width * 2
-        
+
         super().__init__(dtype, input_width, output_width)
-        
-        self._type_name = f"rtxns::FrequencyEncoding<{self.elem_name}, {input_width}, {num_octaves}>"
+
+        self._type_name = (
+            f"rtxns::FrequencyEncoding<{self.elem_name}, {input_width}, {num_octaves}>"
+        )
 
     @property
     def type_name(self) -> str:
         return self._type_name
-    
+
     def get_this(self):
         return {}
-    
+
     def get_initializer(self):
         return "{}"
-    
+
     def parameters(self) -> tuple[NDBuffer, ...]:
         return ()
 
     def gradients(self) -> tuple[NDBuffer, ...]:
         return ()
-    
+
 
 # Root class for all activations (i.e. that implement IActivation)
 class Activation:
@@ -171,27 +182,27 @@ class Activation:
 
     def type_name(self, dtype: spy.DataType, width: int) -> str:
         return f"{self.act_name}<{dtype_name(dtype)}, {width}>"
-    
+
     def get_this(self):
         return {}
-    
+
     def get_initializer(self):
         return "{}"
 
-        
+
 class NoneAct(Activation):
     def __init__(self):
         super().__init__("rtxns::mlp::NoneAct")
 
 
 class LinearAct(Activation):
-    def __init__(self, scale = 1):
+    def __init__(self, scale=1):
         super().__init__("rtxns::mlp::LinearAct")
         self.scale = scale
 
     def get_this(self):
-        return { "a": self.scale }
-    
+        return {"a": self.scale}
+
     def get_initializer(self):
         return f"{{{self.scale}}}"
 
@@ -217,8 +228,8 @@ class LeakyReLUAct(Activation):
         self.negative_slope = negative_slope
 
     def get_this(self):
-        return { "a": self.negative_slope }
-    
+        return {"a": self.negative_slope}
+
     def get_initializer(self):
         return f"{{{self.negative_slope}}}"
 
@@ -241,7 +252,13 @@ class TanhAct(Activation):
 # Stores the buffer and offset info that backs of multiple CoopVec matrices
 # and biases packed into a single structuredbuffer
 class CoopVecParams:
-    def __init__(self, device: spy.Device, dtype: spy.DataType, layout: spy.CoopVecMatrixLayout, widths: tuple[int, ...]):
+    def __init__(
+        self,
+        device: spy.Device,
+        dtype: spy.DataType,
+        layout: spy.CoopVecMatrixLayout,
+        widths: tuple[int, ...],
+    ):
         super().__init__()
 
         self.dtype = dtype
@@ -254,7 +271,9 @@ class CoopVecParams:
         cur_offset = 0
         for fan_in, fan_out in zip(widths[:-1], widths[1:]):
             cur_offset = device.coopvec_align_matrix_offset(cur_offset)
-            desc = device.coopvec_create_matrix_desc(fan_out, fan_in, layout, dtype, cur_offset)
+            desc = device.coopvec_create_matrix_desc(
+                fan_out, fan_in, layout, dtype, cur_offset
+            )
             self.matrix_descs.append(desc)
             cur_offset += self.matrix_descs[-1].size
 
@@ -263,29 +282,32 @@ class CoopVecParams:
             cur_offset += desc.rows * self.elem_size
 
         # Create the buffer
-        usage = spy.BufferUsage.shader_resource | spy.BufferUsage.unordered_access | spy.BufferUsage.shared
+        usage = (
+            spy.BufferUsage.shader_resource
+            | spy.BufferUsage.unordered_access
+            | spy.BufferUsage.shared
+        )
         self.elem_count = cur_offset // self.elem_size
         self.buffer = NDBuffer(device, dtype_name(dtype), self.elem_count, usage=usage)
 
         # Create a CPU buffer and pre-slice it into weights and biases that can be
         # more easily handled later
-        np_type = dtype_to_numpy(dtype)
         self.np_buffer = self.buffer.to_numpy()
         self.weights: list[np.ndarray] = []
         self.biases: list[np.ndarray] = []
         for b_offset, desc in zip(self.bias_offsets, self.matrix_descs):
             b_index = b_offset // self.elem_size
             m_index = desc.offset // self.elem_size
-            np_bias = self.np_buffer[b_index:b_index + desc.rows]
-            np_weight = self.np_buffer[m_index:m_index + desc.size // self.elem_size]
+            np_bias = self.np_buffer[b_index : b_index + desc.rows]
+            np_weight = self.np_buffer[m_index : m_index + desc.size // self.elem_size]
 
             self.biases.append(np_bias)
             self.weights.append(np_weight)
-    
+
     # Copy weights from GPU to CPU
     def to_cpu(self):
         self.np_buffer[:] = self.buffer.to_numpy()
-    
+
     # Copy weights from CPU to GPU
     def to_gpu(self):
         self.buffer.copy_from_numpy(self.np_buffer)
@@ -302,34 +324,37 @@ class CoopVecParams:
 # and row major layout for easy manipulation. You can copy back and forth
 # with to_rowmajor and to_coopvec
 class TrainableMLP(CoopVecModule):
-    def __init__(self,
-                 device: spy.Device,
-                 dtype: spy.DataType,
-                 num_hidden_layers: int,
-                 input_width: int,
-                 hidden_width: int,
-                 output_width: int,
-                 hidden_act: Activation,
-                 output_act: Activation):
-        
+    def __init__(
+        self,
+        device: spy.Device,
+        dtype: spy.DataType,
+        num_hidden_layers: int,
+        input_width: int,
+        hidden_width: int,
+        output_width: int,
+        hidden_act: Activation,
+        output_act: Activation,
+    ):
+
         super().__init__(dtype, input_width, output_width)
 
         if num_hidden_layers <= 0:
-            raise ValueError(f"Must have at least one hidden layer")
+            raise ValueError("Must have at least one hidden layer")
 
         self.device = device
         self.hidden_width = hidden_width
         self.hidden_act = hidden_act
         self.output_act = output_act
 
-        self.widths = \
-            (input_width, ) \
-            + (hidden_width, ) * num_hidden_layers \
-            + (output_width, )
+        self.widths = (
+            (input_width,) + (hidden_width,) * num_hidden_layers + (output_width,)
+        )
         self.num_layers = len(self.widths) - 1
 
         # Create wo
-        self.params_rowmaj = CoopVecParams(device, dtype, spy.CoopVecMatrixLayout.row_major, self.widths)
+        self.params_rowmaj = CoopVecParams(
+            device, dtype, spy.CoopVecMatrixLayout.row_major, self.widths
+        )
 
         # Initialize weights to random values and copy to row-major params
         rng = np.random.default_rng(seed=12345)
@@ -337,7 +362,7 @@ class TrainableMLP(CoopVecModule):
             # Xavier uniform initialization
             std = math.sqrt(2.0 / (self.widths[i] + self.widths[i + 1]))
             a = math.sqrt(3.0) * std
-            weight_slice[:] = rng.uniform(-a, a, (len(weight_slice), ))
+            weight_slice[:] = rng.uniform(-a, a, (len(weight_slice),))
         self.params_rowmaj.to_gpu()
 
         # Create coopvec parameters and initialize
@@ -346,10 +371,11 @@ class TrainableMLP(CoopVecModule):
 
         param_buf = self.params_coopvec.buffer
         self.param_buffer = param_buf
-        self.grad_buffer = NDBuffer(self.device, param_buf.dtype, shape=param_buf.shape, usage=param_buf.usage)
+        self.grad_buffer = NDBuffer(
+            self.device, param_buf.dtype, shape=param_buf.shape, usage=param_buf.usage
+        )
         self.grad_buffer.clear()
         self.to_coopvec()
-
 
     def _copy(self, src: CoopVecParams, dst: CoopVecParams):
         src.to_cpu()
@@ -357,9 +383,10 @@ class TrainableMLP(CoopVecModule):
         for i in range(self.num_layers):
             dst.biases[i][:] = src.biases[i]
         dst.to_gpu()
-        
+
         self.device.coopvec_convert_matrix_device(
-            src.buffer.storage, src.matrix_descs, dst.buffer.storage, dst.matrix_descs)
+            src.buffer.storage, src.matrix_descs, dst.buffer.storage, dst.matrix_descs
+        )
 
     def to_coopvec(self):
         self._copy(self.params_rowmaj, self.params_coopvec)
@@ -369,20 +396,21 @@ class TrainableMLP(CoopVecModule):
 
     @property
     def type_name(self) -> str:
-        return (f"rtxns::TrainableMLPModule<"
+        return (
+            f"rtxns::TrainableMLPModule<"
             f"{self.elem_name}, "
             f"{self.num_layers - 1}, "
             f"{self.fan_in}, {self.hidden_width}, {self.fan_out}, "
             f"{dtype_to_component_type(self.element_type)}, "
             f"{self.hidden_act.type_name(self.element_type, self.hidden_width)}, "
-            f"{self.output_act.type_name(self.element_type, self.fan_out)}>")
+            f"{self.output_act.type_name(self.element_type, self.fan_out)}>"
+        )
 
     def parameters(self) -> tuple[NDBuffer, ...]:
-        return (self.param_buffer, )
-    
+        return (self.param_buffer,)
+
     def gradients(self) -> tuple[NDBuffer, ...]:
-        return (self.grad_buffer, )
-    
+        return (self.grad_buffer,)
 
     def get_this(self):
         return {
@@ -394,16 +422,18 @@ class TrainableMLP(CoopVecModule):
             "outputAct": self.output_act.get_this(),
         }
 
-    @property    
+    @property
     def inference_type_name(self) -> str:
-        return (f"rtxns::InferenceMLPModule<"
+        return (
+            f"rtxns::InferenceMLPModule<"
             f"{self.elem_name}, "
             f"{self.num_layers - 1}, "
             f"{self.fan_in}, {self.hidden_width}, {self.fan_out}, "
             f"{dtype_to_component_type(self.element_type)}, "
             f"{self.hidden_act.type_name(self.element_type, self.hidden_width)}, "
-            f"{self.output_act.type_name(self.element_type, self.fan_out)}>")
-    
+            f"{self.output_act.type_name(self.element_type, self.fan_out)}>"
+        )
+
     def get_initializer(self):
         # Assumes variables weights, wo and bo to be in the scope
         hidden = self.hidden_act.get_initializer()
@@ -414,30 +444,33 @@ class TrainableMLP(CoopVecModule):
 
     def serialize(self):
         result = {
-            'layers': [],
-            'elem_name': self.elem_name,
-            'initializer': self.get_initializer(),
-            'inference_type_name': self.inference_type_name
+            "layers": [],
+            "elem_name": self.elem_name,
+            "initializer": self.get_initializer(),
+            "inference_type_name": self.inference_type_name,
         }
 
         self.to_row_major()
         self.params_rowmaj.to_cpu()
 
-        for i, (w, b) in enumerate(zip(self.params_rowmaj.weights, self.params_rowmaj.biases)):
-            result["layers"].append({
-                "num_inputs": self.widths[i],
-                "num_outputs": self.widths[i + 1],
-                "weights": w.flatten().tolist(),
-                "biases": b.flatten().tolist()
-            })
+        for i, (w, b) in enumerate(
+            zip(self.params_rowmaj.weights, self.params_rowmaj.biases)
+        ):
+            result["layers"].append(
+                {
+                    "num_inputs": self.widths[i],
+                    "num_outputs": self.widths[i + 1],
+                    "weights": w.flatten().tolist(),
+                    "biases": b.flatten().tolist(),
+                }
+            )
 
         return result
 
+
 class InferenceModule:
-    def __init__(self,
-                 device: spy.Device,
-                 module_dict: dict[str, Any]):
-        
+    def __init__(self, device: spy.Device, module_dict: dict[str, Any]):
+
         self.device = device
 
         if not module_dict.get("inference_type_name"):
@@ -451,45 +484,65 @@ class InferenceModule:
         if not module_dict.get("elem_name"):
             raise ValueError("Module dict is missing 'elem_name' field")
         self.elem_name = str(module_dict["elem_name"])
-        self.dtype = spy.DataType.float16 if self.elem_name == "half" else spy.DataType.float32
+        self.dtype = (
+            spy.DataType.float16 if self.elem_name == "half" else spy.DataType.float32
+        )
 
         if not module_dict.get("layers"):
             raise ValueError("Module dict is missing 'layers' field")
         layers = module_dict["layers"]
         num_layers = len(layers)
-        widths = (layers[0]["num_inputs"], ) + tuple(layer["num_outputs"] for layer in layers)
+        widths = (layers[0]["num_inputs"],) + tuple(
+            layer["num_outputs"] for layer in layers
+        )
 
         # Create row-major parameters and copy weights + biases from module dict
-        params_rowmaj = CoopVecParams(device, self.dtype, spy.CoopVecMatrixLayout.row_major, widths)
+        params_rowmaj = CoopVecParams(
+            device, self.dtype, spy.CoopVecMatrixLayout.row_major, widths
+        )
         for i, (w, b) in enumerate(zip(params_rowmaj.weights, params_rowmaj.biases)):
-            w[:] = np.array(layers[i]["weights"], dtype=dtype_to_numpy(self.dtype)).reshape(w.shape)
-            b[:] = np.array(layers[i]["biases"], dtype=dtype_to_numpy(self.dtype)).reshape(b.shape)
+            w[:] = np.array(
+                layers[i]["weights"], dtype=dtype_to_numpy(self.dtype)
+            ).reshape(w.shape)
+            b[:] = np.array(
+                layers[i]["biases"], dtype=dtype_to_numpy(self.dtype)
+            ).reshape(b.shape)
         params_rowmaj.to_gpu()
 
         # Create coopvec parameters and copy weights + biases from row-major params
-        self.coopvec_params = CoopVecParams(device, self.dtype, spy.CoopVecMatrixLayout.inferencing_optimal, widths)
+        self.coopvec_params = CoopVecParams(
+            device, self.dtype, spy.CoopVecMatrixLayout.inferencing_optimal, widths
+        )
         for i in range(num_layers):
             self.coopvec_params.biases[i][:] = params_rowmaj.biases[i]
         self.coopvec_params.to_gpu()
 
         self.device.coopvec_convert_matrix_device(
-            params_rowmaj.buffer.storage, params_rowmaj.matrix_descs, self.coopvec_params.buffer.storage, self.coopvec_params.matrix_descs)
-        
+            params_rowmaj.buffer.storage,
+            params_rowmaj.matrix_descs,
+            self.coopvec_params.buffer.storage,
+            self.coopvec_params.matrix_descs,
+        )
+
         self.param_buffer = self.coopvec_params.buffer
         # Replace wo[0]... and bo[...] in the initializer with the correct offsets
         for i in range(num_layers):
-            self.initializer = self.initializer.replace(f"wo[{i}]", f"uint({self.coopvec_params.weight_offsets[i]})")
-            self.initializer = self.initializer.replace(f"bo[{i}]", f"uint({self.coopvec_params.bias_offsets[i]})")
+            self.initializer = self.initializer.replace(
+                f"wo[{i}]", f"uint({self.coopvec_params.weight_offsets[i]})"
+            )
+            self.initializer = self.initializer.replace(
+                f"bo[{i}]", f"uint({self.coopvec_params.bias_offsets[i]})"
+            )
 
     def get_initializer(self) -> str:
         return self.initializer
-    
+
     @property
     def inference_type_name(self) -> str:
         return self.inf_type_name
-    
+
     def parameters(self) -> tuple[NDBuffer, ...]:
-        return (self.param_buffer, )
+        return (self.param_buffer,)
 
 
 def dtype_name(dtype: spy.DataType):
@@ -499,7 +552,7 @@ def dtype_name(dtype: spy.DataType):
         return "float"
     else:
         raise ValueError(f"Unsupported CoopVec datatype '{dtype}'")
-    
+
 
 def dtype_to_numpy(dtype: spy.DataType):
     if dtype == spy.DataType.float16:
@@ -508,7 +561,7 @@ def dtype_to_numpy(dtype: spy.DataType):
         return np.float32
     else:
         raise ValueError(f"Unsupported CoopVec datatype '{dtype}'")
-    
+
 
 def dtype_to_component_type(dtype: spy.DataType):
     if dtype == spy.DataType.float16:

@@ -110,8 +110,16 @@ class WindowedApp:
             "iMouse": spy.float4(
                 float(self.mouse_pos.x if self.mouse_down else self.mouse_click_pos.x),
                 float(self.mouse_pos.y if self.mouse_down else self.mouse_click_pos.y),
-                float(self.mouse_click_pos.x if self.mouse_down else -abs(self.mouse_click_pos.x)),
-                float(self.mouse_click_pos.y if self.mouse_down else -abs(self.mouse_click_pos.y)),
+                float(
+                    self.mouse_click_pos.x
+                    if self.mouse_down
+                    else -abs(self.mouse_click_pos.x)
+                ),
+                float(
+                    self.mouse_click_pos.y
+                    if self.mouse_down
+                    else -abs(self.mouse_click_pos.y)
+                ),
             ),
         }
 

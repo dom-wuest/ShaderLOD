@@ -38,8 +38,6 @@ import argparse
 import sys
 from pathlib import Path
 
-from rtxns.NeuralModules import TrainableMLP
-
 from common.DeviceUtils import create_spy_device
 from shader_parsing.parser import ShaderParser
 from shader_parsing.generator import ShaderVariantGenerator

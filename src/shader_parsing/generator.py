@@ -43,11 +43,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from .types import (
-    IO_IN,
     IO_INOUT,
-    IO_OUT,
     FunctionInfo,
-    ParamInfo,
     _FLOAT_WIDTHS,
     _SWIZZLE,
 )
