@@ -2,37 +2,46 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, cast  # Callable/cast retained for _compute_metric
+from typing import Any, Callable, cast
 
 import numpy as np
 import slangpy as spy
 import wandb
 
 from renderer.Renderer import FragmentRenderer
-from .metrics import (
-    TextureMetric,
-    TextureMetricCallable,
-)
+from .metrics import TextureMetric, TextureMetricCallable
 from .trajectory import EvaluationTrajectory
+
+
+@dataclass
+class _StepPerf:
+    mean_ms: float
+    min_ms: float
+    max_ms: float
+    std_ms: float
 
 
 @dataclass
 class EvaluationResult:
     metric_name: str
-    num_frames: int
-    total_duration_s: float
+    num_trajectory_steps: int
+    # Correctness — trajectory-level aggregates of per-step errors
     error_mean: float
     error_std: float
     error_min: float
     error_max: float
-    reference_render_time_ms_mean: float
-    inference_render_time_ms_mean: float
-    reference_wall_time_ms_mean: float
-    inference_wall_time_ms_mean: float
-    reference_gpu_time_ms_mean: float | None
-    inference_gpu_time_ms_mean: float | None
-    speedup_ratio_mean: float
-    history: list[dict[str, Any]]
+    # Performance — trajectory-level aggregates of per-step timing means
+    measurement_frames_per_step: int
+    reference_time_ms_mean: float
+    reference_time_ms_min: float
+    reference_time_ms_max: float
+    inference_time_ms_mean: float
+    inference_time_ms_min: float
+    inference_time_ms_max: float
+    speedup_ratio: float
+    total_duration_s: float
+    correctness_history: list[dict[str, Any]]
+    performance_history: list[dict[str, Any]]
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -50,16 +59,14 @@ def _to_json_safe(value: Any) -> Any:
 def _resolve_metric_name(metric: TextureMetric | TextureMetricCallable) -> str:
     metric_name = getattr(metric, "name", None)
     if metric_name is not None:
-        metric_name_str = str(metric_name).strip()
-        if metric_name_str:
-            return metric_name_str
-
+        s = str(metric_name).strip()
+        if s:
+            return s
     fn_name = getattr(metric, "__name__", None)
     if fn_name is not None:
-        fn_name_str = str(fn_name).strip()
-        if fn_name_str:
-            return fn_name_str
-
+        s = str(fn_name).strip()
+        if s:
+            return s
     return type(metric).__name__
 
 
@@ -82,44 +89,37 @@ def _compute_metric(
         metric_fn = cast(Callable[..., float], metric)
         try:
             value = metric_fn(
-                reference_texture=reference_texture, inference_texture=inference_texture
+                reference_texture=reference_texture,
+                inference_texture=inference_texture,
             )
         except TypeError:
             value = metric_fn(reference_texture, inference_texture)
-
     return float(value)
 
 
-def _render_with_timing(
+def _render_timed(
     *, renderer: FragmentRenderer, uniforms: dict[str, Any], device: spy.Device
-) -> tuple[spy.Texture, float, float, float | None]:
-    start = time.perf_counter()
-    texture = renderer.render(uniforms)
+) -> float:
+    """Render once and return GPU time in ms (falls back to wall time if unavailable)."""
+    t0 = time.perf_counter()
+    renderer.render(uniforms)
     device.wait()
-    wall_time_ms = (time.perf_counter() - start) * 1000.0
-
-    gpu_time_ms = renderer.get_last_render_duration_ms()
-    selected_time_ms = gpu_time_ms if gpu_time_ms is not None else wall_time_ms
-
-    return texture, selected_time_ms, wall_time_ms, gpu_time_ms
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    gpu_ms = renderer.get_last_render_duration_ms()
+    return gpu_ms if gpu_ms is not None else wall_ms
 
 
-def _mean(values: list[float]) -> float:
-    return float(np.mean(np.asarray(values, dtype=np.float64)))
+def _step_perf(times: list[float]) -> _StepPerf:
+    arr = np.asarray(times, dtype=np.float64)
+    return _StepPerf(
+        mean_ms=float(np.mean(arr)),
+        min_ms=float(np.min(arr)),
+        max_ms=float(np.max(arr)),
+        std_ms=float(np.std(arr)),
+    )
 
 
-def _std(values: list[float]) -> float:
-    return float(np.std(np.asarray(values, dtype=np.float64)))
-
-
-def _mean_optional(values: list[float | None]) -> float | None:
-    present = [float(v) for v in values if v is not None]
-    if not present:
-        return None
-    return _mean(present)
-
-
-def evaluate_renderer_pair(
+def _evaluate_correctness(
     *,
     reference_renderer: FragmentRenderer,
     inference_renderer: FragmentRenderer,
@@ -127,145 +127,192 @@ def evaluate_renderer_pair(
     trajectory: EvaluationTrajectory,
     run: wandb.Run,
     device: spy.Device,
-) -> EvaluationResult:
-    num_frames = len(trajectory)
-    if num_frames <= 0:
-        raise ValueError("trajectory must contain at least one frame")
+) -> tuple[str, list[float], list[dict[str, Any]]]:
+    """Render each trajectory step once (ref + inf), compute metric, log to W&B.
 
+    Returns ``(metric_name, per_step_errors, history)``.
+    """
     metric_name = _resolve_metric_name(metric)
 
-    run.define_metric("eval/frame")
-    run.define_metric("eval/*", step_metric="eval/frame")
-
-    start = time.perf_counter()
+    run.define_metric("correctness/step")
+    run.define_metric("correctness/*", step_metric="correctness/step")
 
     errors: list[float] = []
-    reference_times_ms: list[float] = []
-    inference_times_ms: list[float] = []
-    reference_wall_times_ms: list[float] = []
-    inference_wall_times_ms: list[float] = []
-    reference_gpu_times_ms: list[float | None] = []
-    inference_gpu_times_ms: list[float | None] = []
     history: list[dict[str, Any]] = []
 
-    for frame_idx, uniforms in enumerate(trajectory.uniforms):
-        (
-            reference_texture,
-            reference_time_ms,
-            reference_wall_time_ms,
-            reference_gpu_time_ms,
-        ) = _render_with_timing(
-            renderer=reference_renderer,
-            uniforms=uniforms,
-            device=device,
-        )
-
-        (
-            inference_texture,
-            inference_time_ms,
-            inference_wall_time_ms,
-            inference_gpu_time_ms,
-        ) = _render_with_timing(
-            renderer=inference_renderer,
-            uniforms=uniforms,
-            device=device,
-        )
+    for step_idx, uniforms in enumerate(trajectory.uniforms):
+        ref_texture = reference_renderer.render(uniforms)
+        device.wait()
+        inf_texture = inference_renderer.render(uniforms)
+        device.wait()
 
         error = _compute_metric(
             metric,
-            reference_texture=reference_texture,
-            inference_texture=inference_texture,
+            reference_texture=ref_texture,
+            inference_texture=inf_texture,
         )
 
-        speedup_ratio = (
-            reference_time_ms / inference_time_ms
-            if inference_time_ms > 0.0
-            else float("inf")
-        )
-
-        frame_log = {
-            "eval/frame": frame_idx + 1,
-            "eval/metric_name": metric_name,
-            "eval/error": error,
-            "eval/reference/render_time_ms": reference_time_ms,
-            "eval/inference/render_time_ms": inference_time_ms,
-            "eval/reference/render_wall_time_ms": reference_wall_time_ms,
-            "eval/inference/render_wall_time_ms": inference_wall_time_ms,
-            "eval/speedup_ratio": speedup_ratio,
-            "eval/uniforms": _to_json_safe(uniforms),
+        entry: dict[str, Any] = {
+            "correctness/step": step_idx + 1,
+            "correctness/error": error,
         }
-        if reference_gpu_time_ms is not None:
-            frame_log["eval/reference/render_gpu_time_ms"] = reference_gpu_time_ms
-        if inference_gpu_time_ms is not None:
-            frame_log["eval/inference/render_gpu_time_ms"] = inference_gpu_time_ms
-
-        run.log(frame_log)
-
+        run.log(entry)
         errors.append(error)
-        reference_times_ms.append(reference_time_ms)
-        inference_times_ms.append(inference_time_ms)
-        reference_wall_times_ms.append(reference_wall_time_ms)
-        inference_wall_times_ms.append(inference_wall_time_ms)
-        reference_gpu_times_ms.append(reference_gpu_time_ms)
-        inference_gpu_times_ms.append(inference_gpu_time_ms)
-        history.append(frame_log)
+        history.append(entry)
+
+    return metric_name, errors, history
+
+
+def _evaluate_performance(
+    *,
+    reference_renderer: FragmentRenderer,
+    inference_renderer: FragmentRenderer,
+    trajectory: EvaluationTrajectory,
+    warmup_per_step: int,
+    measurement_frames: int,
+    run: wandb.Run,
+    device: spy.Device,
+) -> tuple[list[_StepPerf], list[_StepPerf], list[dict[str, Any]]]:
+    """Per-step: M discarded warmup renders, then N timed renders for each renderer.
+
+    Returns ``(ref_step_perfs, inf_step_perfs, history)``.
+    """
+    run.define_metric("perf/step")
+    run.define_metric("perf/*", step_metric="perf/step")
+
+    ref_step_perfs: list[_StepPerf] = []
+    inf_step_perfs: list[_StepPerf] = []
+    history: list[dict[str, Any]] = []
+
+    for step_idx, uniforms in enumerate(trajectory.uniforms):
+        # Reference: warmup then measure
+        for _ in range(warmup_per_step):
+            reference_renderer.render(uniforms)
+            device.wait()
+        ref_times = [
+            _render_timed(renderer=reference_renderer, uniforms=uniforms, device=device)
+            for _ in range(measurement_frames)
+        ]
+
+        # Inference: warmup then measure
+        for _ in range(warmup_per_step):
+            inference_renderer.render(uniforms)
+            device.wait()
+        inf_times = [
+            _render_timed(renderer=inference_renderer, uniforms=uniforms, device=device)
+            for _ in range(measurement_frames)
+        ]
+
+        ref_perf = _step_perf(ref_times)
+        inf_perf = _step_perf(inf_times)
+
+        entry: dict[str, Any] = {
+            "perf/step": step_idx + 1,
+            "perf/reference/mean_ms": ref_perf.mean_ms,
+            "perf/reference/min_ms": ref_perf.min_ms,
+            "perf/reference/max_ms": ref_perf.max_ms,
+            "perf/reference/std_ms": ref_perf.std_ms,
+            "perf/inference/mean_ms": inf_perf.mean_ms,
+            "perf/inference/min_ms": inf_perf.min_ms,
+            "perf/inference/max_ms": inf_perf.max_ms,
+            "perf/inference/std_ms": inf_perf.std_ms,
+        }
+        run.log(entry)
+        ref_step_perfs.append(ref_perf)
+        inf_step_perfs.append(inf_perf)
+        history.append(entry)
+
+    return ref_step_perfs, inf_step_perfs, history
+
+
+def evaluate_renderer_pair(
+    *,
+    correctness_reference_renderer: FragmentRenderer,
+    correctness_inference_renderer: FragmentRenderer,
+    performance_reference_renderer: FragmentRenderer,
+    performance_inference_renderer: FragmentRenderer,
+    metric: TextureMetric | TextureMetricCallable,
+    trajectory: EvaluationTrajectory,
+    warmup_per_step: int,
+    measurement_frames: int,
+    run: wandb.Run,
+    device: spy.Device,
+) -> EvaluationResult:
+    if len(trajectory) == 0:
+        raise ValueError("trajectory must contain at least one frame")
+
+    start = time.perf_counter()
+
+    metric_name, errors, correctness_history = _evaluate_correctness(
+        reference_renderer=correctness_reference_renderer,
+        inference_renderer=correctness_inference_renderer,
+        metric=metric,
+        trajectory=trajectory,
+        run=run,
+        device=device,
+    )
+
+    ref_step_perfs, inf_step_perfs, performance_history = _evaluate_performance(
+        reference_renderer=performance_reference_renderer,
+        inference_renderer=performance_inference_renderer,
+        trajectory=trajectory,
+        warmup_per_step=warmup_per_step,
+        measurement_frames=measurement_frames,
+        run=run,
+        device=device,
+    )
 
     total_duration_s = time.perf_counter() - start
 
-    error_mean = _mean(errors)
-    error_std = _std(errors)
-    error_min = float(np.min(np.asarray(errors, dtype=np.float64)))
-    error_max = float(np.max(np.asarray(errors, dtype=np.float64)))
+    errors_arr = np.asarray(errors, dtype=np.float64)
+    error_mean = float(np.mean(errors_arr))
+    error_std = float(np.std(errors_arr))
+    error_min = float(np.min(errors_arr))
+    error_max = float(np.max(errors_arr))
 
-    reference_render_time_ms_mean = _mean(reference_times_ms)
-    inference_render_time_ms_mean = _mean(inference_times_ms)
-    speedup_ratio_mean = (
-        reference_render_time_ms_mean / inference_render_time_ms_mean
-        if inference_render_time_ms_mean > 0.0
-        else float("inf")
+    ref_means = np.asarray([p.mean_ms for p in ref_step_perfs], dtype=np.float64)
+    inf_means = np.asarray([p.mean_ms for p in inf_step_perfs], dtype=np.float64)
+    ref_time_mean = float(np.mean(ref_means))
+    ref_time_min = float(np.min(ref_means))
+    ref_time_max = float(np.max(ref_means))
+    inf_time_mean = float(np.mean(inf_means))
+    inf_time_min = float(np.min(inf_means))
+    inf_time_max = float(np.max(inf_means))
+    speedup_ratio = (
+        ref_time_mean / inf_time_mean if inf_time_mean > 0.0 else float("inf")
     )
 
-    reference_wall_time_ms_mean = _mean(reference_wall_times_ms)
-    inference_wall_time_ms_mean = _mean(inference_wall_times_ms)
-
-    reference_gpu_time_ms_mean = _mean_optional(reference_gpu_times_ms)
-    inference_gpu_time_ms_mean = _mean_optional(inference_gpu_times_ms)
-
     run.summary["eval/metric_name"] = metric_name
-    run.summary["eval/num_frames"] = num_frames
+    run.summary["eval/num_steps"] = len(trajectory)
     run.summary["eval/error_mean"] = error_mean
     run.summary["eval/error_std"] = error_std
     run.summary["eval/error_min"] = error_min
     run.summary["eval/error_max"] = error_max
-    run.summary["eval/reference/render_time_ms_mean"] = reference_render_time_ms_mean
-    run.summary["eval/inference/render_time_ms_mean"] = inference_render_time_ms_mean
-    run.summary["eval/reference/render_wall_time_ms_mean"] = reference_wall_time_ms_mean
-    run.summary["eval/inference/render_wall_time_ms_mean"] = inference_wall_time_ms_mean
-    run.summary["eval/speedup_ratio_mean"] = speedup_ratio_mean
+    run.summary["perf/reference/time_ms_mean"] = ref_time_mean
+    run.summary["perf/reference/time_ms_min"] = ref_time_min
+    run.summary["perf/reference/time_ms_max"] = ref_time_max
+    run.summary["perf/inference/time_ms_mean"] = inf_time_mean
+    run.summary["perf/inference/time_ms_min"] = inf_time_min
+    run.summary["perf/inference/time_ms_max"] = inf_time_max
+    run.summary["eval/speedup_ratio"] = speedup_ratio
     run.summary["eval/total_duration_s"] = total_duration_s
-    if reference_gpu_time_ms_mean is not None:
-        run.summary["eval/reference/render_gpu_time_ms_mean"] = (
-            reference_gpu_time_ms_mean
-        )
-    if inference_gpu_time_ms_mean is not None:
-        run.summary["eval/inference/render_gpu_time_ms_mean"] = (
-            inference_gpu_time_ms_mean
-        )
 
     return EvaluationResult(
         metric_name=metric_name,
-        num_frames=num_frames,
-        total_duration_s=total_duration_s,
+        num_trajectory_steps=len(trajectory),
         error_mean=error_mean,
         error_std=error_std,
         error_min=error_min,
         error_max=error_max,
-        reference_render_time_ms_mean=reference_render_time_ms_mean,
-        inference_render_time_ms_mean=inference_render_time_ms_mean,
-        reference_wall_time_ms_mean=reference_wall_time_ms_mean,
-        inference_wall_time_ms_mean=inference_wall_time_ms_mean,
-        reference_gpu_time_ms_mean=reference_gpu_time_ms_mean,
-        inference_gpu_time_ms_mean=inference_gpu_time_ms_mean,
-        speedup_ratio_mean=speedup_ratio_mean,
-        history=history,
+        measurement_frames_per_step=measurement_frames,
+        reference_time_ms_mean=ref_time_mean,
+        reference_time_ms_min=ref_time_min,
+        reference_time_ms_max=ref_time_max,
+        inference_time_ms_mean=inf_time_mean,
+        inference_time_ms_min=inf_time_min,
+        inference_time_ms_max=inf_time_max,
+        speedup_ratio=speedup_ratio,
+        total_duration_s=total_duration_s,
+        correctness_history=correctness_history,
+        performance_history=performance_history,
     )

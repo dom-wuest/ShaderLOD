@@ -382,12 +382,12 @@ def _run_trial(ctx: SurrogateContext, *, wandb_cfg) -> TrialOutcome:
 
         run.summary["eval/error_mean"] = float(eval_result.error_mean)
         run.summary["eval/error_std"] = float(eval_result.error_std)
-        run.summary["eval/speedup_ratio_mean"] = float(eval_result.speedup_ratio_mean)
-        run.summary["eval/reference_render_time_ms_mean"] = float(
-            eval_result.reference_render_time_ms_mean
+        run.summary["eval/speedup_ratio"] = float(eval_result.speedup_ratio)
+        run.summary["perf/reference/time_ms_mean"] = float(
+            eval_result.reference_time_ms_mean
         )
-        run.summary["eval/inference_render_time_ms_mean"] = float(
-            eval_result.inference_render_time_ms_mean
+        run.summary["perf/inference/time_ms_mean"] = float(
+            eval_result.inference_time_ms_mean
         )
         run.summary["status"] = "succeeded"
         outcome = TrialOutcome(
@@ -395,7 +395,7 @@ def _run_trial(ctx: SurrogateContext, *, wandb_cfg) -> TrialOutcome:
             trial_dir=trial_dir,
             status="succeeded",
             error_mean=float(eval_result.error_mean),
-            speedup_ratio_mean=float(eval_result.speedup_ratio_mean),
+            speedup_ratio_mean=float(eval_result.speedup_ratio),
             extra={"finish_reason": train_result.finish_reason},
         )
         logger.info(

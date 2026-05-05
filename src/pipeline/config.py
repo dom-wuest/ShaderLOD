@@ -107,9 +107,14 @@ class TrajectoryConfig:
 class EvaluationConfig:
     trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
     metric: str = "mse_gpu"  # "mse_gpu" | "mse_cpu"
+    correctness_resolution: tuple[int, int] | None = (
+        None  # defaults to render resolution
+    )
+    image_trajectory_point: float = 0.0  # [0, 1] → selects still-image frame
     save_reference_image: bool = True
     save_inference_image: bool = True
-    warmup_frames: int = 50
+    warmup_per_step: int = 10  # discarded renders before measuring each step
+    measurement_frames: int = 50  # timed renders per step (performance phase)
 
 
 @dataclass
@@ -233,12 +238,29 @@ def _build_trajectory(d: dict[str, Any]) -> TrajectoryConfig:
 
 
 def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
+    cr = d.get("correctness_resolution")
+    if cr is not None:
+        if not isinstance(cr, (list, tuple)) or len(cr) != 2:
+            raise PipelineError(
+                "evaluation.correctness_resolution must be a 2-element list [width, height]"
+            )
+        correctness_resolution: tuple[int, int] | None = (int(cr[0]), int(cr[1]))
+    else:
+        correctness_resolution = None
+
+    image_trajectory_point = float(d.get("image_trajectory_point", 0.0))
+    if not 0.0 <= image_trajectory_point <= 1.0:
+        raise PipelineError("evaluation.image_trajectory_point must be in [0, 1]")
+
     return EvaluationConfig(
         trajectory=_build_trajectory(d.get("trajectory", {})),
         metric=str(d.get("metric", "mse_gpu")),
+        correctness_resolution=correctness_resolution,
+        image_trajectory_point=image_trajectory_point,
         save_reference_image=bool(d.get("save_reference_image", True)),
         save_inference_image=bool(d.get("save_inference_image", True)),
-        warmup_frames=int(d.get("warmup_frames", 50)),
+        warmup_per_step=int(d.get("warmup_per_step", 10)),
+        measurement_frames=int(d.get("measurement_frames", 50)),
     )
 
 

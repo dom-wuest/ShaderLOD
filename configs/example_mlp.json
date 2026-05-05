@@ -45,12 +45,19 @@
     }
   },
   "evaluation": {
-    "num_frames": 1000,
-    "time_interval": [35.0, 42.0],
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 100,
+      "time_interval": [ 35.0, 42.0 ],
+      "iFrame": 32,
+      "iMouse": [ 0.0, 0.0, 0.0, 0.0 ]
+    },
     "metric": "mse_gpu",
+    "correctness_resolution": [ 512, 512 ],
+    "image_trajectory_point": 0.5,
     "save_reference_image": true,
     "save_inference_image": true,
-    "random_seed": 23,
-    "warmup_frames": 500
+    "warmup_per_step": 10,
+    "measurement_frames": 50
   }
 }

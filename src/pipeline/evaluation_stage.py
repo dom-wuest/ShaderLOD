@@ -61,57 +61,72 @@ def run_evaluation(
     wandb_run: wandb.Run | None,
     eval_run_name: str,
 ) -> EvaluationResult:
-    """Render reference vs. inference and compute frame-wise metric.
+    """Render reference vs. inference, measure correctness then performance.
 
-    The backend supplies ``attach_inference`` to wire its model/resources
-    onto the inference renderer right before evaluation begins.
+    Two renderer pairs may be created when ``correctness_resolution`` differs
+    from ``render`` resolution.  The backend supplies ``attach_inference`` to
+    wire its model/resources onto every inference renderer.
     """
     logger = log()
 
-    reference_renderer = create_renderer_from_config(
+    # Performance renderers — always at the configured render resolution.
+    perf_ref = create_renderer_from_config(
         device=device,
         config=shader_config,
         width=render.width,
         height=render.height,
         slang_path_override=canonical_shader_path,
     )
-    inference_renderer = create_renderer_from_config(
+    perf_inf = create_renderer_from_config(
         device=device,
         config=shader_config,
         width=render.width,
         height=render.height,
         slang_path_override=inference_shader_path,
     )
-    attach_inference(inference_renderer)
+    attach_inference(perf_inf)
+
+    # Correctness renderers — separate pair only when resolution differs.
+    cr = eval_config.correctness_resolution
+    if cr is not None and cr != (render.width, render.height):
+        corr_ref = create_renderer_from_config(
+            device=device,
+            config=shader_config,
+            width=cr[0],
+            height=cr[1],
+            slang_path_override=canonical_shader_path,
+        )
+        corr_inf = create_renderer_from_config(
+            device=device,
+            config=shader_config,
+            width=cr[0],
+            height=cr[1],
+            slang_path_override=inference_shader_path,
+        )
+        attach_inference(corr_inf)
+    else:
+        corr_ref = perf_ref
+        corr_inf = perf_inf
 
     metric = _build_metric(eval_config.metric, device)
 
+    # Still images — rendered at correctness resolution from the configured point.
     if eval_config.save_reference_image or eval_config.save_inference_image:
-        still_uniforms = trajectory[0]
+        still_idx = round(eval_config.image_trajectory_point * (len(trajectory) - 1))
+        still_uniforms = trajectory[still_idx]
         if eval_config.save_reference_image:
             save_framebuffer_to_image(
-                reference_renderer.render(still_uniforms),
+                corr_ref.render(still_uniforms),
                 str(output_dir / "reference.png"),
             )
         if eval_config.save_inference_image:
             save_framebuffer_to_image(
-                inference_renderer.render(still_uniforms),
+                corr_inf.render(still_uniforms),
                 str(output_dir / "inference.png"),
             )
 
-    if eval_config.warmup_frames > 0:
-        logger.info(
-            f"Running {eval_config.warmup_frames} warmup frame(s) to stabilise GPU clock.",
-            category=LogCategory.EVALUATION,
-        )
-        warmup_uniforms = trajectory[0]
-        for _ in range(eval_config.warmup_frames):
-            reference_renderer.render(warmup_uniforms)
-            inference_renderer.render(warmup_uniforms)
-        device.wait()
-
     logger.info(
-        f"Evaluating '{eval_run_name}' over {len(trajectory)} frame(s).",
+        f"Evaluating '{eval_run_name}' over {len(trajectory)} trajectory step(s).",
         category=LogCategory.EVALUATION,
     )
 
@@ -122,17 +137,20 @@ def run_evaluation(
         )
 
     result = evaluate_renderer_pair(
-        reference_renderer=reference_renderer,
-        inference_renderer=inference_renderer,
+        correctness_reference_renderer=corr_ref,
+        correctness_inference_renderer=corr_inf,
+        performance_reference_renderer=perf_ref,
+        performance_inference_renderer=perf_inf,
         metric=metric,
         trajectory=trajectory,
+        warmup_per_step=eval_config.warmup_per_step,
+        measurement_frames=eval_config.measurement_frames,
         run=wandb_run,
         device=device,
     )
     _save_eval_report(result, output_dir / "eval_report.json")
     logger.info(
-        f"  error_mean={result.error_mean:.6g}  "
-        f"speedup={result.speedup_ratio_mean:.3f}x",
+        f"  error_mean={result.error_mean:.6g}  speedup={result.speedup_ratio:.3f}x",
         category=LogCategory.EVALUATION,
     )
     return result
