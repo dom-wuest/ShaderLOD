@@ -39,6 +39,7 @@ from .paths import RunPaths, build_run_paths
 from .runtime import build_device, log, parse_log_level, setup_logging
 from .shader_check import validate_shader_assets
 from .surrogate import SurrogateContext, SurrogateResult, _bootstrap, get_backend
+from .trajectory import build_trajectory
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -242,7 +243,19 @@ def run_pipeline(argv: list[str] | None = None) -> int:
             shader_id=config.shader_id,
         )
 
-        # Phase 6: dataset.
+        # Phase 6: evaluation trajectory (shared across all surrogate trials).
+        evaluation_trajectory = build_trajectory(
+            config.evaluation.trajectory,
+            resolution=(float(config.render.width), float(config.render.height), 1.0),
+        )
+        logger.info(
+            f"Evaluation trajectory: {len(evaluation_trajectory)} samples "
+            f"(type='{config.evaluation.trajectory.type}', "
+            f"t={config.evaluation.trajectory.time_interval})",
+            category=LogCategory.EVALUATION,
+        )
+
+        # Phase 7: dataset.
         dataset_payload = prepare_dataset(
             device=device,
             pipeline_config=config,
@@ -252,7 +265,7 @@ def run_pipeline(argv: list[str] | None = None) -> int:
             target=target,
         )
 
-        # Phase 7: surrogate optimisation.
+        # Phase 8: surrogate optimisation.
         _bootstrap()
         backend = get_backend(config.optimization.backend)
         ctx = SurrogateContext(
@@ -265,6 +278,7 @@ def run_pipeline(argv: list[str] | None = None) -> int:
             inference_shader_path=infer_path,
             target_info=target,
             dataset_payload=dataset_payload,
+            evaluation_trajectory=evaluation_trajectory,
         )
         surrogate_result = backend.optimize(ctx)
 

@@ -15,6 +15,7 @@ import slangpy as spy
 
 from shader_cfg.ShaderConfig import ShaderConfig
 from shader_parsing.types import FunctionInfo
+from training_loop.trajectory import EvaluationTrajectory
 
 from .config import PipelineConfig
 from .errors import PipelineError
@@ -37,8 +38,8 @@ class SurrogateContext:
     canonical_shader_path: Path
     inference_shader_path: Path
     target_info: FunctionInfo
-    # The dataset stage hands these in already populated.
     dataset_payload: "DatasetPayload"
+    evaluation_trajectory: EvaluationTrajectory
 
 
 @dataclass

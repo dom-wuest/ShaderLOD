@@ -373,6 +373,7 @@ def _run_trial(ctx: SurrogateContext, *, wandb_cfg) -> TrialOutcome:
             inference_shader_path=ctx.inference_shader_path,
             render=pipeline_cfg.render,
             eval_config=pipeline_cfg.evaluation,
+            trajectory=ctx.evaluation_trajectory,
             attach_inference=_attach,
             output_dir=trial_dir,
             wandb_run=run,

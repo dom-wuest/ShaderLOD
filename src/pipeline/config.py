@@ -95,13 +95,20 @@ class OptimizationConfig:
 
 
 @dataclass
+class TrajectoryConfig:
+    type: str = "linear_time"
+    num_samples: int = 100
+    time_interval: tuple[float, float] = (0.0, 10.0)
+    iFrame: int = 32
+    iMouse: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+
+@dataclass
 class EvaluationConfig:
-    num_frames: int = 100
-    time_interval: tuple[float, float] = (0.0, 0.0)
+    trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
     metric: str = "mse_gpu"  # "mse_gpu" | "mse_cpu"
     save_reference_image: bool = True
     save_inference_image: bool = True
-    random_seed: int = 23
     warmup_frames: int = 50
 
 
@@ -205,16 +212,32 @@ def _build_optimization(d: dict[str, Any]) -> OptimizationConfig:
     )
 
 
+def _build_trajectory(d: dict[str, Any]) -> TrajectoryConfig:
+    raw_mouse = d.get("iMouse", [0.0, 0.0, 0.0, 0.0])
+    if not isinstance(raw_mouse, (list, tuple)) or len(raw_mouse) != 4:
+        raise PipelineError("evaluation.trajectory.iMouse must be a 4-element list")
+    return TrajectoryConfig(
+        type=str(d.get("type", "linear_time")),
+        num_samples=int(d.get("num_samples", 100)),
+        time_interval=_coerce_interval(
+            d.get("time_interval", [0.0, 10.0]), "evaluation.trajectory.time_interval"
+        ),
+        iFrame=int(d.get("iFrame", 32)),
+        iMouse=(
+            float(raw_mouse[0]),
+            float(raw_mouse[1]),
+            float(raw_mouse[2]),
+            float(raw_mouse[3]),
+        ),
+    )
+
+
 def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
     return EvaluationConfig(
-        num_frames=int(d.get("num_frames", 100)),
-        time_interval=_coerce_interval(
-            d.get("time_interval", [0.0, 0.0]), "evaluation.time_interval"
-        ),
+        trajectory=_build_trajectory(d.get("trajectory", {})),
         metric=str(d.get("metric", "mse_gpu")),
         save_reference_image=bool(d.get("save_reference_image", True)),
         save_inference_image=bool(d.get("save_inference_image", True)),
-        random_seed=int(d.get("random_seed", 23)),
         warmup_frames=int(d.get("warmup_frames", 50)),
     )
 

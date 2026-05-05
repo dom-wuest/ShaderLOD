@@ -23,7 +23,7 @@ from shader_cfg.ShaderConfig import ShaderConfig
 from shader_cfg.ShaderConfigUtils import create_renderer_from_config
 from training_loop.evaluation import EvaluationResult, evaluate_renderer_pair
 from training_loop.metrics import MSETextureMetric, MSETextureMetricGPU, TextureMetric
-from training_loop.sampling import TimeUniformSampler
+from training_loop.trajectory import EvaluationTrajectory
 
 from .config import EvaluationConfig, RenderConfig
 from .errors import PipelineError
@@ -55,6 +55,7 @@ def run_evaluation(
     inference_shader_path: Path,
     render: RenderConfig,
     eval_config: EvaluationConfig,
+    trajectory: EvaluationTrajectory,
     attach_inference: InferenceRendererBuilder,
     output_dir: Path,
     wandb_run: wandb.Run | None,
@@ -83,21 +84,10 @@ def run_evaluation(
     )
     attach_inference(inference_renderer)
 
-    sampler = TimeUniformSampler(
-        resolution=(
-            float(reference_renderer.width),
-            float(reference_renderer.height),
-            1.0,
-        ),
-        time_interval=eval_config.time_interval,
-        random_seed=eval_config.random_seed,
-    )
     metric = _build_metric(eval_config.metric, device)
 
     if eval_config.save_reference_image or eval_config.save_inference_image:
-        still_uniforms = sampler.sample_uniforms(
-            phase="inference", epoch=0, render_index=0
-        )
+        still_uniforms = trajectory[0]
         if eval_config.save_reference_image:
             save_framebuffer_to_image(
                 reference_renderer.render(still_uniforms),
@@ -114,21 +104,18 @@ def run_evaluation(
             f"Running {eval_config.warmup_frames} warmup frame(s) to stabilise GPU clock.",
             category=LogCategory.EVALUATION,
         )
-        warmup_uniforms = sampler.sample_uniforms(
-            phase="warmup", epoch=0, render_index=0
-        )
+        warmup_uniforms = trajectory[0]
         for _ in range(eval_config.warmup_frames):
             reference_renderer.render(warmup_uniforms)
             inference_renderer.render(warmup_uniforms)
         device.wait()
 
     logger.info(
-        f"Evaluating '{eval_run_name}' over {eval_config.num_frames} frame(s).",
+        f"Evaluating '{eval_run_name}' over {len(trajectory)} frame(s).",
         category=LogCategory.EVALUATION,
     )
 
     if wandb_run is None:
-        # evaluate_renderer_pair requires a run; create a transient one.
         raise PipelineError(
             "run_evaluation needs an active wandb run "
             "(pass wandb_run=run from the trial)."
@@ -138,8 +125,7 @@ def run_evaluation(
         reference_renderer=reference_renderer,
         inference_renderer=inference_renderer,
         metric=metric,
-        uniform_sampling_strategy=sampler,
-        num_frames=eval_config.num_frames,
+        trajectory=trajectory,
         run=wandb_run,
         device=device,
     )

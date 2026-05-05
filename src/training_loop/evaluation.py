@@ -2,23 +2,18 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, cast
+from typing import Any, Callable, cast  # Callable/cast retained for _compute_metric
 
 import numpy as np
 import slangpy as spy
 import wandb
 
 from renderer.Renderer import FragmentRenderer
-from .sampling import (
-    UniformSamplingCallable,
-    UniformSamplingStrategy,
-    sample_uniforms,
-)
-
 from .metrics import (
     TextureMetric,
     TextureMetricCallable,
 )
+from .trajectory import EvaluationTrajectory
 
 
 @dataclass
@@ -129,13 +124,13 @@ def evaluate_renderer_pair(
     reference_renderer: FragmentRenderer,
     inference_renderer: FragmentRenderer,
     metric: TextureMetric | TextureMetricCallable,
-    uniform_sampling_strategy: UniformSamplingStrategy | UniformSamplingCallable,
-    num_frames: int,
+    trajectory: EvaluationTrajectory,
     run: wandb.Run,
     device: spy.Device,
 ) -> EvaluationResult:
+    num_frames = len(trajectory)
     if num_frames <= 0:
-        raise ValueError("num_frames must be > 0")
+        raise ValueError("trajectory must contain at least one frame")
 
     metric_name = _resolve_metric_name(metric)
 
@@ -153,14 +148,7 @@ def evaluate_renderer_pair(
     inference_gpu_times_ms: list[float | None] = []
     history: list[dict[str, Any]] = []
 
-    for frame_idx in range(num_frames):
-        uniforms = sample_uniforms(
-            uniform_sampling_strategy,
-            phase="evaluation",
-            epoch=0,
-            render_index=frame_idx,
-        )
-
+    for frame_idx, uniforms in enumerate(trajectory.uniforms):
         (
             reference_texture,
             reference_time_ms,
