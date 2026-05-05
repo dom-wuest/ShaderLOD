@@ -1,7 +1,7 @@
-"""Generate data-collection and inference shader variants.
+"""Generate data-collection, inference, SlangPy compute, and differentiable shader variants.
 
 Given a :class:`FunctionInfo` describing a target function and the path to the
-original shader, two new ``.slang`` files are written:
+original shader, new ``.slang`` files are written:
 
 Data-collection variant
     The original function is renamed to ``_<name>_orig``.  A wrapper with the
@@ -14,6 +14,19 @@ Inference variant
     packed from ``in``/``inout`` parameters; outputs are written back to the
     return value and to any ``out``/``inout`` parameters.
 
+SlangPy compute variant
+    The graphics-pipeline boilerplate (``ConstantBuffer<PC>``, ``VertexOutput``
+    struct, vertex and fragment entry points) is removed and replaced with a
+    ``renderImage(float2 uv, …)`` entry point callable via ``spy.Module``.
+
+Differentiable variant
+    A compute shader where every function on the call path from the rendering
+    entry point to the target function is made ``[Differentiable]`` and generic
+    over a ``Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>`` type
+    parameter.  The target function body is replaced by ``model.forward(…)``.
+    E2E training entry points (``renderImage``, ``perPixelLoss``,
+    ``E2ETrainStep``) are appended automatically.
+
 Supported signatures
 --------------------
 * Plain return value (float / floatN) with any mix of in / inout / out params.
@@ -24,8 +37,10 @@ Supported signatures
 from __future__ import annotations
 
 import re
+import tempfile
+import os
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from .types import (
     IO_IN,
@@ -37,10 +52,36 @@ from .types import (
     _SWIZZLE,
 )
 
+if TYPE_CHECKING:
+    from .types import CallGraph
+
 
 # ---------------------------------------------------------------------------
 # Locating a function definition in source
 # ---------------------------------------------------------------------------
+
+
+def _remove_struct(source: str, struct_name: str) -> str:
+    """Remove ``struct <struct_name> { … };`` from *source*."""
+    pattern = re.compile(r"\bstruct\s+" + re.escape(struct_name) + r"\s*\{")
+    match = pattern.search(source)
+    if not match:
+        return source
+    start = match.start()
+    depth = 0
+    i = source.index("{", match.end() - 1)
+    while i < len(source):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                if end < len(source) and source[end] == ";":
+                    end += 1
+                break
+        i += 1
+    return source[:start] + source[end:]
 
 
 def _find_function_extent(source: str, func_name: str) -> Optional[tuple[int, int]]:
@@ -195,6 +236,318 @@ def _unpack_outputs(func_info: FunctionInfo, coop_var: str = "_coop_out") -> lis
 
 
 # ---------------------------------------------------------------------------
+# Differentiable-variant helpers
+# ---------------------------------------------------------------------------
+
+_GENERIC_CONSTRAINT = "<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>"
+
+
+def _unpack_outputs_diff(
+    func_info: FunctionInfo, coop_var: str = "_coop_out"
+) -> list[str]:
+    """Return a list of lines that distribute the CoopVec result to outputs.
+
+    * The return value (if non-void) is assigned to a new local ``_result``
+      (declared here; the caller emits ``return _result;``).
+    * ``out``/``inout`` parameters already exist in scope, so they receive a
+      plain assignment, not a declaration.
+    """
+    lines: list[str] = []
+    offset = 0
+
+    array_var = "_array_out"
+    lines.append(
+        f"    let {array_var} = rtxns::ArrayFromCoopVec<half, MLP_FAN_OUT>({coop_var});"
+    )
+
+    def _read_chunk(size: int, dest: str, type_name: str, declare: bool) -> str:
+        """Emit code to extract ``size`` floats from ``coop_var[offset]``."""
+        nonlocal offset
+        if size == 1:
+            val = f"{array_var}[{offset}]"
+            if declare:
+                line = f"    {type_name} {dest} = {val};"
+            else:
+                line = (
+                    f"    {dest} = {type_name}({val});"
+                    if type_name != "float"
+                    else f"    {dest} = {val};"
+                )
+        else:
+            comps = ", ".join(f"{array_var}[{offset + i}]" for i in range(size))
+            if declare:
+                line = f"    {type_name} {dest} = {type_name}({comps});"
+            else:
+                line = f"    {dest} = {type_name}({comps});"
+        offset += size
+        return line
+
+    # Return value (if any) – declare a new local '_result'
+    ret_count = _FLOAT_WIDTHS.get(func_info.return_type, 0)
+    if ret_count > 0:
+        lines.append(
+            _read_chunk(ret_count, "_result", func_info.return_type, declare=True)
+        )
+
+    # out / inout parameters – assign to the existing function parameter
+    for p in func_info.output_params:
+        lines.append(_read_chunk(p.float_count, p.name, p.type_name, declare=False))
+
+    return lines
+
+
+def _split_params(params_text: str) -> list[str]:
+    """Split a parameter list on commas, respecting nested ``<>`` and ``()``."""
+    params: list[str] = []
+    depth = 0
+    current = ""
+    for c in params_text:
+        if c in "<(":
+            depth += 1
+            current += c
+        elif c in ">)":
+            depth -= 1
+            current += c
+        elif c == "," and depth == 0:
+            params.append(current)
+            current = ""
+        else:
+            current += c
+    if current.strip():
+        params.append(current)
+    return params
+
+
+def _nodiff_in_param(param: str) -> str:
+    """Prepend ``no_diff`` to a pure-in param; leave ``inout``/``out``/``no_diff`` alone."""
+    s = param.strip()
+    if s.startswith(("inout ", "out ", "no_diff ")):
+        return s
+    return "no_diff " + s
+
+
+def _find_param_list_bounds(text: str, func_name: str) -> tuple[int, int]:
+    """Return *(open_paren, close_paren)* indices for the function's parameter list."""
+    m = re.search(r"\b" + re.escape(func_name) + r"\b", text)
+    if not m:
+        raise ValueError(f"Cannot find '{func_name}' in text")
+    # Skip any existing generic parameters <…>
+    i = m.end()
+    while i < len(text) and text[i] in " \t\n\r":
+        i += 1
+    if i < len(text) and text[i] == "<":
+        depth = 0
+        while i < len(text):
+            if text[i] == "<":
+                depth += 1
+            elif text[i] == ">":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+    # Now i should be at '('
+    while i < len(text) and text[i] != "(":
+        i += 1
+    open_p = i
+    depth = 0
+    while i < len(text):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return open_p, i
+        i += 1
+    raise ValueError(f"Unmatched '(' for '{func_name}'")
+
+
+def _insert_last_arg(source: str, func_name: str, new_arg: str) -> str:
+    """Add *new_arg* as last argument to every call-site of *func_name* in *source*."""
+    pattern = re.compile(r"\b" + re.escape(func_name) + r"\s*\(")
+    parts: list[str] = []
+    last = 0
+    for m in pattern.finditer(source):
+        # Skip occurrences inside line comments
+        line_start = source.rfind("\n", 0, m.start()) + 1
+        if "//" in source[line_start : m.start()]:
+            continue
+        # Find matching close paren
+        depth = 0
+        i = m.end() - 1  # at the opening '('
+        while i < len(source):
+            if source[i] == "(":
+                depth += 1
+            elif source[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    close = i
+                    break
+            i += 1
+        inner = source[m.end() : close].strip()
+        sep = ", " if inner else ""
+        parts.append(source[last : m.start()])
+        parts.append(source[m.start() : close] + sep + new_arg + ")")
+        last = close + 1
+    parts.append(source[last:])
+    return "".join(parts)
+
+
+def _prepend_no_diff_to_calls(source: str, func_names: set[str]) -> str:
+    """Prepend ``no_diff `` to call-sites of each name in *func_names*."""
+    for name in sorted(func_names, key=len, reverse=True):
+        pattern = re.compile(r"\b" + re.escape(name) + r"\s*\(")
+        parts: list[str] = []
+        last = 0
+        for m in pattern.finditer(source):
+            line_start = source.rfind("\n", 0, m.start()) + 1
+            if "//" in source[line_start : m.start()]:
+                parts.append(source[last : m.end()])
+                last = m.end()
+                continue
+            pre = source[: m.start()].rstrip()
+            if pre.endswith("no_diff"):
+                parts.append(source[last : m.end()])
+            else:
+                parts.append(source[last : m.start()] + "no_diff " + m.group())
+            last = m.end()
+        parts.append(source[last:])
+        source = "".join(parts)
+    return source
+
+
+def _find_call_path_functions(
+    call_graph: "CallGraph", entry_func: str, target_func: str
+) -> set[str]:
+    """Return names of all functions on any path from *entry_func* to *target_func*."""
+    fwd: dict[str, set[str]] = {}
+    for caller, callee in call_graph.edges:
+        fwd.setdefault(caller, set()).add(callee)
+
+    def _reachable_fwd(start: str) -> set[str]:
+        visited: set[str] = set()
+        stack = [start]
+        while stack:
+            n = stack.pop()
+            for nb in fwd.get(n, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+        return visited
+
+    rev: dict[str, set[str]] = {}
+    for caller, callee in call_graph.edges:
+        rev.setdefault(callee, set()).add(caller)
+
+    def _reachable_rev(start: str) -> set[str]:
+        visited: set[str] = set()
+        stack = [start]
+        while stack:
+            n = stack.pop()
+            for nb in rev.get(n, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+        return visited
+
+    fwd_set = _reachable_fwd(entry_func) | {entry_func}
+    rev_set = _reachable_rev(target_func) | {target_func}
+    return fwd_set & rev_set
+
+
+def _build_mlp_body(func_info: FunctionInfo) -> str:
+    """Return the ``{ … }`` block that replaces the target function with model.forward."""
+    input_components: list[str] = []
+    for p in func_info.input_params:
+        input_components.extend(p.expand_components())
+
+    lines = ["{"]
+    n_in = len(input_components)
+    if n_in == 0:
+        lines.append("    var _coop_in = rtxns::CoopVec<half, MLP_FAN_IN>();")
+    elif n_in == 1:
+        lines.append(
+            f"    var _coop_in = rtxns::CoopVecFromVector<half, MLP_FAN_IN>"
+            f"((half)({input_components[0]}));"
+        )
+    else:
+        comp_str = ", ".join(f"{c}" for c in input_components)
+        lines.append(f"    float _inputs[MLP_FAN_IN] = {{ {comp_str} }};")
+        lines.append(
+            "    var _coop_in = rtxns::CoopVecFromArray<half, MLP_FAN_IN>(_inputs);"
+        )
+    lines.append("    let _coop_out = model.forward(_coop_in);")
+    lines.extend(_unpack_outputs_diff(func_info, "_coop_out"))
+    if func_info.return_type != "void":
+        lines.append("    return _result;")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _transform_function_text(
+    func_text: str,
+    func_name: str,
+    func_info: FunctionInfo,
+    is_target: bool,
+    path_funcs: set[str],
+    non_path_callees: set[str],
+) -> str:
+    """Return *func_text* with signature and body rewritten for differentiability."""
+    # Locate the function name, then its parameter list
+    name_m = re.search(r"\b" + re.escape(func_name) + r"\b", func_text)
+    if not name_m:
+        raise ValueError(f"Cannot find '{func_name}' in extracted text")
+
+    open_p, close_p = _find_param_list_bounds(func_text, func_name)
+
+    # Locate opening brace of body
+    i = close_p + 1
+    while i < len(func_text) and func_text[i] != "{":
+        i += 1
+    brace_p = i
+
+    # Pre-name section: everything before the function name
+    pre_name = func_text[: name_m.start()]
+    if "[Differentiable]" not in pre_name:
+        # Insert [Differentiable] just before the last non-blank line in pre_name
+        last_nl = pre_name.rfind("\n")
+        pre_name = (
+            pre_name[: last_nl + 1] + "[Differentiable]\n" + pre_name[last_nl + 1 :]
+        )
+
+    # Transform parameter list
+    raw_params = [
+        p for p in _split_params(func_text[open_p + 1 : close_p]) if p.strip()
+    ]
+    new_params = [_nodiff_in_param(p) for p in raw_params] + ["Model model"]
+    new_params_text = ", ".join(new_params)
+
+    # Text between ')' and '{' (whitespace / return-type annotation)
+    between = func_text[close_p + 1 : brace_p]
+
+    # Body
+    body_raw = func_text[brace_p:]  # includes braces
+    if is_target:
+        new_body = _build_mlp_body(func_info)
+    else:
+        new_body = body_raw
+        for pf in path_funcs - {func_name}:
+            new_body = _insert_last_arg(new_body, pf, "model")
+        new_body = _prepend_no_diff_to_calls(new_body, non_path_callees)
+
+    return (
+        pre_name
+        + func_name
+        + _GENERIC_CONSTRAINT
+        + "("
+        + new_params_text
+        + ")"
+        + between
+        + new_body
+    )
+
+
+# ---------------------------------------------------------------------------
 # ShaderVariantGenerator
 # ---------------------------------------------------------------------------
 
@@ -317,6 +670,80 @@ class ShaderVariantGenerator:
         return output_path
 
     # ------------------------------------------------------------------ #
+    # SlangPy compute variant
+    # ------------------------------------------------------------------ #
+
+    def generate_slangpy_compute(
+        self,
+        source_path: Path | str,
+        output_path: Path | str,
+        vertex_entry: str = "vertex_main",
+        fragment_entry: str = "fragment_main",
+    ) -> Path:
+        """Write a SlangPy compute-compatible shader variant.
+
+        Strategy
+        --------
+        1. Replace ``ConstantBuffer<PC> pc;`` with ``static PC pc;``.
+        2. Remove the ``VertexOutput`` struct.
+        3. Remove the vertex entry-point function (including its
+           ``[shader("vertex")]`` attribute).
+        4. Remove the fragment entry-point function (including its
+           ``[shader("fragment")]`` attribute).
+        5. Append a ``renderImage(float2 uv, …)`` entry point that mirrors
+           the convention used in ``lt2GRD_e2e.slang``:
+           ``fragCoord = uv * iResolution.xy`` before calling ``mainImage``.
+
+        The resulting shader is callable via ``spy.Module.load_from_file``
+        and dispatched per-pixel with a ``(H, W)`` UV buffer.
+        """
+        source_path = Path(source_path)
+        output_path = Path(output_path)
+        source = source_path.read_text(encoding="utf-8")
+
+        # 1. ConstantBuffer<PC> → static PC
+        source = re.sub(r"ConstantBuffer<PC>\s+pc\s*;", "static PC pc;", source)
+
+        # 2. Remove VertexOutput struct
+        source = _remove_struct(source, "VertexOutput")
+
+        # 3. Remove vertex entry point (attr + function body)
+        extent = _find_function_extent(source, vertex_entry)
+        if extent:
+            source = source[: extent[0]] + source[extent[1] :]
+
+        # 4. Remove fragment entry point (attr + function body)
+        extent = _find_function_extent(source, fragment_entry)
+        if extent:
+            source = source[: extent[0]] + source[extent[1] :]
+
+        # 5. Append renderImage wrapper
+        wrapper = (
+            "\n// --- slangpy compute entry point (auto-generated) ---\n"
+            "float4 renderImage(\n"
+            "    float2 uv,\n"
+            "    float3 iResolution,\n"
+            "    float  iTime,\n"
+            "    int    iFrame,\n"
+            "    float4 iMouse\n"
+            ") {\n"
+            "    pc.iResolution = iResolution;\n"
+            "    pc.iTime = iTime;\n"
+            "    pc.iFrame = iFrame;\n"
+            "    pc.iMouse = iMouse;\n"
+            "    float4 fragColor;\n"
+            "    mainImage(fragColor, uv * iResolution.xy);\n"
+            "    return fragColor;\n"
+            "}\n"
+        )
+
+        result = source + wrapper
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(result, encoding="utf-8")
+        return output_path
+
+    # ------------------------------------------------------------------ #
     # Inference variant
     # ------------------------------------------------------------------ #
 
@@ -396,6 +823,225 @@ class ShaderVariantGenerator:
             + "\n"
             + source[decl_end:]
         )
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(result, encoding="utf-8")
+        return output_path
+
+    # ------------------------------------------------------------------ #
+    # Differentiable E2E variant
+    # ------------------------------------------------------------------ #
+
+    def generate_differentiable(
+        self,
+        source_path: Path | str,
+        target_func_name: str,
+        call_graph: "CallGraph",
+        entry_func: str,
+        output_path: Path | str,
+    ) -> Path:
+        """Write a differentiable compute shader for end-to-end MLP training.
+
+        Strategy
+        --------
+        1. Convert the graphics shader to a compute variant (removes graphics
+           boilerplate, adds a ``renderImage`` entry point).
+        2. Validate that no function on the path uses textures or mutates
+           non-PC globals.
+        3. Find every function on any call-path from *entry_func* to
+           *target_func_name* in the call graph.
+        4. For each such function:
+
+           * Prepend ``[Differentiable]``.
+           * Add ``<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>``
+             generic constraint.
+           * Mark all pure-in parameters ``no_diff``; leave ``inout``/``out``
+             parameters unchanged so gradients can flow through them.
+           * Append a ``Model model`` parameter.
+           * Thread ``model`` through to all path-function call-sites.
+           * Prepend ``no_diff`` to call-sites of functions that are in the
+             call graph but *not* on the path.
+
+        5. Replace the target function body with a ``model.forward(…)`` call
+           that packs inputs into a CoopVec and unpacks outputs.
+        6. Replace the auto-generated ``renderImage`` with a generic
+           differentiable version that calls the now-generic *entry_func*.
+        7. Append ``perPixelLoss`` and ``E2ETrainStep`` entry points.
+        8. Prepend the necessary imports and ``#define`` constants.
+
+        Aborts with :class:`ValueError` if:
+        * The target is not reachable from the entry function.
+        * Any path function uses a texture / sampler.
+        * Any path function mutates a non-PC global.
+        """
+        source_path = Path(source_path)
+        output_path = Path(output_path)
+
+        # 1. Generate compute variant into a temp file and read it back.
+        tmp_fd, tmp_name = tempfile.mkstemp(suffix=".slang")
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_name)
+        try:
+            self.generate_slangpy_compute(source_path, tmp_path)
+            source = tmp_path.read_text(encoding="utf-8")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        # 2. Resolve target FunctionInfo from call graph.
+        if target_func_name not in call_graph.functions:
+            raise ValueError(
+                f"Target function '{target_func_name}' was not found in the "
+                f"call graph rooted at '{call_graph.target_name}'. "
+                "Make sure analyze_transitive_dependencies was called with the "
+                "correct entry function."
+            )
+        target_fi = call_graph.functions[target_func_name]
+
+        # 3. Compute MLP dimensions from explicit parameters only (not PC extras).
+        fan_in = sum(p.float_count for p in target_fi.input_params)
+        fan_out = sum(p.float_count for p in target_fi.output_params)
+        fan_out += _FLOAT_WIDTHS.get(target_fi.return_type, 0)
+
+        if fan_in == 0:
+            raise ValueError(
+                f"Target function '{target_func_name}' has no float-compatible "
+                "input parameters — cannot build an MLP input."
+            )
+        if fan_out == 0:
+            raise ValueError(
+                f"Target function '{target_func_name}' has no float-compatible "
+                "output — cannot build an MLP output."
+            )
+
+        # 4. Find call path.
+        path_funcs = _find_call_path_functions(call_graph, entry_func, target_func_name)
+        if not path_funcs:
+            raise ValueError(
+                f"No call path found from '{entry_func}' to '{target_func_name}'. "
+                "Verify the entry function name and that the shader was parsed correctly."
+            )
+
+        # 5. Validate path functions.
+        for func_name in path_funcs:
+            fi = call_graph.functions.get(func_name)
+            if fi is None:
+                continue
+            for gu in fi.globals_used:
+                cat = gu.info.category
+                if cat in ("texture", "sampler"):
+                    raise ValueError(
+                        f"Function '{func_name}' on the differentiable path uses "
+                        f"texture/sampler '{gu.info.name}'. Differentiating through "
+                        "texture lookups is not supported — aborting."
+                    )
+                if gu.is_mutated and cat not in ("constant_buffer",):
+                    raise ValueError(
+                        f"Function '{func_name}' on the differentiable path mutates "
+                        f"global '{gu.info.name}' (category: {cat}). "
+                        "Global mutations on the differentiable path are not "
+                        "supported — aborting."
+                    )
+
+        # 6. Non-path graph functions whose call-sites need no_diff wrapping.
+        non_path_callees = set(call_graph.functions.keys()) - path_funcs
+
+        # 7. Collect replacements (start, end, new_text) for each path function.
+        replacements: list[tuple[int, int, str]] = []
+        for func_name in path_funcs:
+            fi = call_graph.functions.get(func_name)
+            if fi is None:
+                continue
+            extent = _find_function_extent(source, func_name)
+            if extent is None:
+                # May be genuinely absent from the compute source (e.g. a
+                # built-in or forward declaration only).
+                continue
+            decl_start, decl_end = extent
+            func_text = source[decl_start:decl_end]
+            new_text = _transform_function_text(
+                func_text,
+                func_name,
+                fi,
+                is_target=(func_name == target_func_name),
+                path_funcs=path_funcs,
+                non_path_callees=non_path_callees,
+            )
+            replacements.append((decl_start, decl_end, new_text))
+
+        # Apply replacements end-to-start so earlier positions stay valid.
+        replacements.sort(key=lambda r: r[0], reverse=True)
+        for start, end, new_text in replacements:
+            source = source[:start] + new_text + source[end:]
+
+        # 8. Remove the auto-generated renderImage wrapper (it now calls the
+        #    generic entry_func which requires a Model argument).
+        extent = _find_function_extent(source, "renderImage")
+        if extent:
+            source = source[: extent[0]] + source[extent[1] :]
+
+        # 9. Build header (imports + defines).
+        header = (
+            "import slangpy;\n"
+            "__exported import e2e_boilerplate;\n"
+            "\n"
+            f"#define MLP_FAN_IN  {fan_in}\n"
+            f"#define MLP_FAN_OUT {fan_out}\n"
+            "\n"
+        )
+
+        # 10. Build new entry points.
+        render_wrapper = (
+            "\n// --- differentiable compute entry point (auto-generated) ---\n"
+            "[Differentiable]\n"
+            "float4 renderImage" + _GENERIC_CONSTRAINT + "(\n"
+            "    no_diff float2 uv,\n"
+            "    no_diff float3 iResolution,\n"
+            "    no_diff float  iTime,\n"
+            "    no_diff int    iFrame,\n"
+            "    no_diff float4 iMouse,\n"
+            "    Model model\n"
+            ") {\n"
+            "    pc.iResolution = iResolution;\n"
+            "    pc.iTime = iTime;\n"
+            "    pc.iFrame = iFrame;\n"
+            "    pc.iMouse = iMouse;\n"
+            "    float4 fragColor = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
+            f"    {entry_func}(fragColor, uv * iResolution.xy, model);\n"
+            "    return float4(fragColor.xyz, 1.0f);\n"
+            "}\n"
+        )
+
+        e2e_entrypoints = (
+            "\n// --- E2E training entry points (auto-generated) ---\n"
+            "\n"
+            "[Differentiable]\n"
+            "float perPixelLoss" + _GENERIC_CONSTRAINT + "(\n"
+            "    no_diff float2 uv,\n"
+            "    no_diff float3 resolution,\n"
+            "    no_diff float  time,\n"
+            "    no_diff int    frame,\n"
+            "    no_diff float4 mouse,\n"
+            "    Model model,\n"
+            "    no_diff float3 refColor\n"
+            ") {\n"
+            "    float4 rendered = renderImage(uv, resolution, time, frame, mouse, model);\n"
+            "    float3 diff = rendered.xyz - refColor;\n"
+            "    return dot(diff, diff);\n"
+            "}\n"
+            "\n"
+            "void E2ETrainStep" + _GENERIC_CONSTRAINT + "(\n"
+            "    float2 uv,\n"
+            "    float3 resolution, float time, int frame, float4 mouse,\n"
+            "    Model  model,\n"
+            "    float3 refColor,\n"
+            "    float  lossScale\n"
+            ") {\n"
+            "    bwd_diff(perPixelLoss)"
+            "(uv, resolution, time, frame, mouse, model, refColor, lossScale);\n"
+            "}\n"
+        )
+
+        result = header + source + render_wrapper + e2e_entrypoints
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(result, encoding="utf-8")

@@ -203,4 +203,31 @@ namespace rtxns
 
         parameters = diffPair(parameters.p, gradParams);
     }
+
+    // Convert a CoopVec to a float array
+    [BackwardDerivative(ArrayFromCoopVec_Backward)]
+    float[PARAMS_COUNT] ArrayFromCoopVec<T : __BuiltinFloatingPointType, let PARAMS_COUNT : int>(CoopVec<T, PARAMS_COUNT> parameters)
+    {
+        float result[PARAMS_COUNT];
+
+        [ForceUnroll]
+        for (int i = 0; i < PARAMS_COUNT; ++i)
+        {
+            result[i] = parameters[i].toFloat();
+        }
+        return result;
+    }
+    
+    void ArrayFromCoopVec_Backward<T : __BuiltinFloatingPointType, let PARAMS_COUNT : int>(inout DifferentialPair<CoopVec<T, PARAMS_COUNT>> parameters, float[PARAMS_COUNT] grad)
+    {
+        CoopVec<T, PARAMS_COUNT> gradParams;
+
+        [ForceUnroll]
+        for (int i = 0; i < PARAMS_COUNT; ++i)
+        {
+            gradParams[i] = T(grad[i]);
+        }
+
+        parameters = diffPair(parameters.p, gradParams);
+    }
 }
