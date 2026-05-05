@@ -109,6 +109,19 @@ def run_evaluation(
                 str(output_dir / "inference.png"),
             )
 
+    if eval_config.warmup_frames > 0:
+        logger.info(
+            f"Running {eval_config.warmup_frames} warmup frame(s) to stabilise GPU clock.",
+            category=LogCategory.EVALUATION,
+        )
+        warmup_uniforms = sampler.sample_uniforms(
+            phase="warmup", epoch=0, render_index=0
+        )
+        for _ in range(eval_config.warmup_frames):
+            reference_renderer.render(warmup_uniforms)
+            inference_renderer.render(warmup_uniforms)
+        device.wait()
+
     logger.info(
         f"Evaluating '{eval_run_name}' over {eval_config.num_frames} frame(s).",
         category=LogCategory.EVALUATION,

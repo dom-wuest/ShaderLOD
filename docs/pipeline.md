@@ -131,6 +131,7 @@ verbatim if present.
 | `save_reference_image`  | bool    | `true`      | Save `reference.png` per trial     |
 | `save_inference_image`  | bool    | `true`      | Save `inference.png` per trial     |
 | `random_seed`           | int     | `23`        |                                    |
+| `warmup_frames`         | int     | `50`        | Frames rendered (both renderers) before timing starts, to stabilise GPU clock |
 
 ## Output layout
 

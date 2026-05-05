@@ -9,7 +9,7 @@
     "max_collection_renders": 1024,
     "buffer_dtype": "float32",
     "random_seed": 7,
-    "time_interval": [0.0, 0.0]
+    "time_interval": [38.0, 38.0]
   },
   "optimization": {
     "backend": "mlp",
@@ -27,7 +27,7 @@
         "learning_rate": { "max": 0.01, "min": 0.0001 },
         "frequency_encoding_freqs": { "values": [0, 2, 4] }
       },
-      "count": 15
+      "count": 10
     },
     "model_defaults": {
       "dtype": "float16",
@@ -45,11 +45,12 @@
     }
   },
   "evaluation": {
-    "num_frames": 100,
-    "time_interval": [0.0, 0.0],
+    "num_frames": 1000,
+    "time_interval": [35.0, 42.0],
     "metric": "mse_gpu",
     "save_reference_image": true,
     "save_inference_image": true,
-    "random_seed": 23
+    "random_seed": 23,
+    "warmup_frames": 500
   }
 }

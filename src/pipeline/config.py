@@ -102,6 +102,7 @@ class EvaluationConfig:
     save_reference_image: bool = True
     save_inference_image: bool = True
     random_seed: int = 23
+    warmup_frames: int = 50
 
 
 @dataclass
@@ -214,6 +215,7 @@ def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
         save_reference_image=bool(d.get("save_reference_image", True)),
         save_inference_image=bool(d.get("save_inference_image", True)),
         random_seed=int(d.get("random_seed", 23)),
+        warmup_frames=int(d.get("warmup_frames", 50)),
     )
 
 
