@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "colored>=2.3.2",
+    "dash>=4.1.0",
     "imageio>=2.37.2",
     "imageio-ffmpeg>=0.6.0",
     "ipykernel>=7.2.0",
@@ -14,6 +15,7 @@ dependencies = [
     "numpy>=2.2.6",
     "pandas>=2.3.3",
     "pillow>=12.1.0",
+    "plotly>=6.7.0",
     "seaborn>=0.13.2",
     "slangpy==0.38.1",
     "tqdm>=4.67.3",
