@@ -21,7 +21,7 @@ stays small.
 ## Usage
 
 ```bash
-uv run python main.py --config configs/example_mlp.json
+uv run main.py --config configs/example_mlp.json
 ```
 
 Optional flags:
@@ -104,6 +104,13 @@ trial. Anything not listed in `parameters` is filled from
 Optional: set `"sweep_id": "<id>"` to attach to a sweep created
 elsewhere instead of creating a new one. `early_terminate` is forwarded
 verbatim if present.
+
+**Fixed-parameter runs**: if `parameters` is omitted or set to `{}`, the
+pipeline skips W&B sweeps entirely and runs `count` independent trials
+(default `count: 1`) using the `model_defaults` hyperparameters. All
+trials are grouped together in the W&B UI under the run-folder name, making
+it easy to average results across seeds. The output folder structure is
+identical to a normal sweep run; `sweep/sweep_id.txt` is not written.
 
 #### model_defaults
 

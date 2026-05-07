@@ -213,42 +213,66 @@ class MLPStage:
         ctx.paths.sweep.mkdir(exist_ok=True)
         ctx.paths.trials.mkdir(exist_ok=True)
 
-        sweep_id = sweep_cfg.sweep_id
-        if sweep_id:
-            logger.info(
-                f"Attaching to existing W&B sweep {sweep_id}",
-                category=LogCategory.TRAINING,
-            )
-        else:
-            sweep_definition = {
-                "method": sweep_cfg.method,
-                "metric": dict(sweep_cfg.metric),
-                "parameters": dict(sweep_cfg.parameters),
-            }
-            if sweep_cfg.early_terminate:
-                sweep_definition["early_terminate"] = dict(sweep_cfg.early_terminate)
-            sweep_id = wandb.sweep(
-                sweep_definition,
-                project=wandb_cfg.project,
-                entity=wandb_cfg.entity,
-            )
-            logger.info(f"Created W&B sweep {sweep_id}", category=LogCategory.TRAINING)
-        ctx.paths.sweep_id_file.write_text(sweep_id, encoding="utf-8")
+        # When no sweep parameters are defined W&B rejects the sweep config.
+        # Run trials directly in a plain loop instead, grouped so they appear
+        # together in the W&B UI.
+        is_fixed_run = not sweep_cfg.parameters and not sweep_cfg.sweep_id
 
         outcomes: list[TrialOutcome] = []
-
-        def _trial_entry() -> None:
-            outcome = _run_trial(ctx, wandb_cfg=wandb_cfg)
-            outcomes.append(outcome)
-
         start = time.time()
-        wandb.agent(
-            sweep_id,
-            function=_trial_entry,
-            project=wandb_cfg.project,
-            entity=wandb_cfg.entity,
-            count=sweep_cfg.count,
-        )
+
+        if is_fixed_run:
+            group = ctx.paths.root.name
+            logger.info(
+                f"No sweep parameters — running {sweep_cfg.count} fixed trial(s) "
+                f"(group={group})",
+                category=LogCategory.TRAINING,
+            )
+            for _ in range(sweep_cfg.count):
+                outcome = _run_trial(
+                    ctx,
+                    wandb_cfg=wandb_cfg,
+                    extra_tags=["fixed-trial"],
+                    group=group,
+                )
+                outcomes.append(outcome)
+        else:
+            sweep_id = sweep_cfg.sweep_id
+            if sweep_id:
+                logger.info(
+                    f"Attaching to existing W&B sweep {sweep_id}",
+                    category=LogCategory.TRAINING,
+                )
+            else:
+                sweep_definition = {
+                    "method": sweep_cfg.method,
+                    "metric": dict(sweep_cfg.metric),
+                    "parameters": dict(sweep_cfg.parameters),
+                }
+                if sweep_cfg.early_terminate:
+                    sweep_definition["early_terminate"] = dict(sweep_cfg.early_terminate)
+                sweep_id = wandb.sweep(
+                    sweep_definition,
+                    project=wandb_cfg.project,
+                    entity=wandb_cfg.entity,
+                )
+                logger.info(
+                    f"Created W&B sweep {sweep_id}", category=LogCategory.TRAINING
+                )
+            ctx.paths.sweep_id_file.write_text(sweep_id, encoding="utf-8")
+
+            def _trial_entry() -> None:
+                outcome = _run_trial(ctx, wandb_cfg=wandb_cfg)
+                outcomes.append(outcome)
+
+            wandb.agent(
+                sweep_id,
+                function=_trial_entry,
+                project=wandb_cfg.project,
+                entity=wandb_cfg.entity,
+                count=sweep_cfg.count,
+            )
+
         duration = time.time() - start
 
         succeeded = [o for o in outcomes if o.status == "succeeded"]
@@ -263,8 +287,8 @@ class MLPStage:
             else None
         )
         logger.info(
-            f"MLP sweep complete: {len(succeeded)}/{len(outcomes)} trials succeeded "
-            f"in {duration:.1f}s.",
+            f"MLP {'fixed' if is_fixed_run else 'sweep'} complete: "
+            f"{len(succeeded)}/{len(outcomes)} trials succeeded in {duration:.1f}s.",
             category=LogCategory.TRAINING,
         )
         return SurrogateResult(
@@ -280,7 +304,13 @@ class MLPStage:
 # ---------------------------------------------------------------------------
 
 
-def _run_trial(ctx: SurrogateContext, *, wandb_cfg) -> TrialOutcome:
+def _run_trial(
+    ctx: SurrogateContext,
+    *,
+    wandb_cfg,
+    extra_tags: list[str] | None = None,
+    group: str | None = None,
+) -> TrialOutcome:
     logger = log()
     pipeline_cfg: PipelineConfig = ctx.config
     defaults = pipeline_cfg.optimization.model_defaults
@@ -291,7 +321,8 @@ def _run_trial(ctx: SurrogateContext, *, wandb_cfg) -> TrialOutcome:
         entity=wandb_cfg.entity,
         mode=wandb_cfg.mode,
         dir=str(ctx.paths.root),
-        tags=list(wandb_cfg.tags) + ["sweep-trial"],
+        tags=list(wandb_cfg.tags) + (extra_tags if extra_tags is not None else ["sweep-trial"]),
+        group=group,
         reinit=True,
     )
     trial_dir = ctx.paths.trial_dir(run.id)
