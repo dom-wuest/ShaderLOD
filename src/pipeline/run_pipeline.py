@@ -54,7 +54,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--config",
         type=Path,
         required=True,
-        help="Path to the pipeline JSON config.",
+        help="Path to a pipeline JSON config file, or a directory of *.json configs to run sequentially.",
     )
     parser.add_argument(
         "--log-level",
@@ -170,14 +170,13 @@ def _apply_cli_overrides(config: PipelineConfig, args: argparse.Namespace) -> No
         config.optimization.wandb.mode = "offline"
 
 
-def run_pipeline(argv: list[str] | None = None) -> int:
-    """Entry point — returns a process exit code."""
-    args = parse_args(argv)
+def _run_single(config_path: Path, args: argparse.Namespace) -> int:
+    """Run the pipeline for one config file. Returns a process exit code."""
     log_level = parse_log_level(args.log_level)
 
     # Phase 1: load config + verify assets exist on disk (no device, no run dir).
     try:
-        config = load_config(args.config)
+        config = load_config(config_path)
         _apply_cli_overrides(config, args)
         shader_config, shader_dir = validate_shader_assets(config.shader_id)
         canonical_path = shader_config.get_slang_path()
@@ -207,7 +206,7 @@ def run_pipeline(argv: list[str] | None = None) -> int:
     # Phase 2: create run dir + per-run file logger.
     paths = build_run_paths(args.output_root, config.shader_id)
     paths.ensure()
-    shutil.copyfile(args.config, paths.config_copy)
+    shutil.copyfile(config_path, paths.config_copy)
     dump_config(config, paths.resolved_config)
     setup_logging(log_level, paths.log_file)
 
@@ -309,3 +308,33 @@ def run_pipeline(argv: list[str] | None = None) -> int:
         category=LogCategory.SYSTEM,
     )
     return exit_code
+
+
+def run_pipeline(argv: list[str] | None = None) -> int:
+    """Entry point — returns a process exit code."""
+    args = parse_args(argv)
+
+    if args.config.is_dir():
+        configs = sorted(args.config.glob("*.json"))
+        if not configs:
+            print(f"ERROR: no *.json files found in {args.config}", file=sys.stderr)
+            return 2
+        worst = 0
+        for i, cfg in enumerate(configs, 1):
+            print(f"\n[{i}/{len(configs)}] Config: {cfg}")
+            try:
+                code = _run_single(cfg, args)
+            except KeyboardInterrupt:
+                print("\nInterrupted — stopping batch.", file=sys.stderr)
+                return 130
+            except Exception as exc:  # noqa: BLE001
+                print(f"ERROR (unhandled): {exc}", file=sys.stderr)
+                code = 1
+            if code == 130:
+                return 130
+            if code != 0:
+                print(f"  {cfg.name} failed with exit code {code}.", file=sys.stderr)
+            worst = max(worst, code)
+        return worst
+
+    return _run_single(args.config, args)

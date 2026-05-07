@@ -24,6 +24,9 @@ stays small.
 uv run main.py --config configs/example_mlp.json
 ```
 
+`--config` also accepts a directory, in which case all `*.json` files inside are run sequentially in alphabetical order.
+A failed run is logged and skipped; the batch continues with the next config and exits with the worst exit code seen.
+
 Optional flags:
 
 | Flag             | Purpose                                                      |
