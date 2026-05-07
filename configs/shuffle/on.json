@@ -1,0 +1,56 @@
+{
+  "shader_id": "Xds3zN",
+  "target_function": "sdSphere",
+  "transitive_globals": false,
+  "render": { "width": 256, "height": 256 },
+  "dataset": {
+    "train_samples": 3000000,
+    "validation_samples": 10000,
+    "max_collection_renders": 100,
+    "buffer_dtype": "float32",
+    "random_seed": 7,
+    "time_interval": [38.0, 38.0]
+  },
+  "optimization": {
+    "backend": "mlp",
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["pipeline", "mlp", "fixed"],
+      "mode": "online"
+    },
+    "sweep": {
+      "count": 5
+    },
+    "model_defaults": {
+      "dtype": "float16",
+      "hidden_layers": 1,
+      "hidden_width": 32,
+      "hidden_act": "leaky_relu",
+      "output_act": "none",
+      "frequency_encoding_freqs": 0,
+      "learning_rate": 5e-4,
+      "grad_scale": 128.0,
+      "batch_size": 4096,
+      "max_iterations": 300000,
+      "early_stopping": { "patience": 5, "min_delta": 1e-7 },
+      "loss": "L2Relative",
+      "shuffle_training_samples": true
+    }
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 20,
+      "time_interval": [35.0, 42.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "mse_gpu",
+    "correctness_resolution": [512, 512],
+    "image_trajectory_point": 0.5,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "warmup_per_step": 50,
+    "measurement_frames": 100
+  }
+}

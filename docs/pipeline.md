@@ -127,6 +127,7 @@ identical to a normal sweep run; `sweep/sweep_id.txt` is not written.
 | `max_iterations`            | int     | `3_000_000`      |                                                        |
 | `early_stopping`            | object  | `{18, 1e-7}`     | `patience`, `min_delta`                                |
 | `loss`                      | string  | `"L2Relative"`   | Slang loss name — becomes `rtxns::mlp::<loss><float, fan_out>` |
+| `shuffle_training_samples`  | bool    | `true`           | Shuffle sample order each epoch; set to `false` for deterministic passes |
 
 ### evaluation
 

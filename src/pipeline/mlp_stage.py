@@ -87,6 +87,7 @@ class _TrialHParams:
     max_iterations: int
     early_stopping: EarlyStoppingConfig
     loss: str
+    shuffle_training_samples: bool
 
     @classmethod
     def merge(cls, defaults: ModelDefaults, sweep: dict[str, Any]) -> "_TrialHParams":
@@ -109,6 +110,9 @@ class _TrialHParams:
                 min_delta=float(es.get("min_delta", defaults.early_stopping.min_delta)),
             ),
             loss=str(sweep.get("loss", defaults.loss)),
+            shuffle_training_samples=bool(
+                sweep.get("shuffle_training_samples", defaults.shuffle_training_samples)
+            ),
         )
 
 
@@ -250,7 +254,9 @@ class MLPStage:
                     "parameters": dict(sweep_cfg.parameters),
                 }
                 if sweep_cfg.early_terminate:
-                    sweep_definition["early_terminate"] = dict(sweep_cfg.early_terminate)
+                    sweep_definition["early_terminate"] = dict(
+                        sweep_cfg.early_terminate
+                    )
                 sweep_id = wandb.sweep(
                     sweep_definition,
                     project=wandb_cfg.project,
@@ -321,7 +327,8 @@ def _run_trial(
         entity=wandb_cfg.entity,
         mode=wandb_cfg.mode,
         dir=str(ctx.paths.root),
-        tags=list(wandb_cfg.tags) + (extra_tags if extra_tags is not None else ["sweep-trial"]),
+        tags=list(wandb_cfg.tags)
+        + (extra_tags if extra_tags is not None else ["sweep-trial"]),
         group=group,
         reinit=True,
     )
@@ -358,6 +365,7 @@ def _run_trial(
             max_iterations=hp.max_iterations,
             grad_scale=hp.grad_scale,
             random_seed=pipeline_cfg.dataset.random_seed if pipeline_cfg.dataset else 7,
+            shuffle_training_samples=hp.shuffle_training_samples,
         )
         scheduler = ConstantLearningRateScheduler(learning_rate=hp.learning_rate)
         early_stopping = PatienceEarlyStopping(

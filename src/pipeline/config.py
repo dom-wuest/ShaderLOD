@@ -66,6 +66,7 @@ class ModelDefaults:
     max_iterations: int = 3_000_000
     early_stopping: EarlyStoppingConfig = field(default_factory=EarlyStoppingConfig)
     loss: str = "L2Relative"  # mapped to rtxns::mlp::<loss><float, fan_out>
+    shuffle_training_samples: bool = True
 
 
 @dataclass
@@ -194,6 +195,7 @@ def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
         max_iterations=int(d.get("max_iterations", 3_000_000)),
         early_stopping=_build_early_stop(d.get("early_stopping", {})),
         loss=str(d.get("loss", "L2Relative")),
+        shuffle_training_samples=bool(d.get("shuffle_training_samples", True)),
     )
 
 
