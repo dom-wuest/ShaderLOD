@@ -33,7 +33,7 @@ Optional flags:
 |------------------|--------------------------------------------------------------|
 | `--log-level`    | `silent` / `error` / `warn` / `info` / `debug` / `verbose` / `trace` |
 | `--no-wandb`     | Force `wandb.mode = "offline"` regardless of the config      |
-| `--dry-run`      | Validate config + shader + target function, then exit        |
+| `--dry-run`      | Resolve all target functions and print planned runs, then exit without creating any output |
 | `--output-root`  | Override the default `output/` directory                     |
 
 A starter config lives at [`configs/example_mlp.json`](../configs/example_mlp.json).
@@ -47,7 +47,7 @@ The config is a single JSON object. Required keys are marked **required**.
 | Key                  | Type    | Default | Notes                                                        |
 |----------------------|---------|---------|--------------------------------------------------------------|
 | `shader_id`          | string  | **required** | Resolves to `slangtoys/<shader_id>/shader.json`         |
-| `target_function`    | string  | **required** | Float-only Slang function to replace with a surrogate    |
+| `target_function`    | string \| string[] \| absent | `null` | Float-only Slang function(s) to replace with surrogates. A plain string trains one model. A JSON array trains one model per entry. Omitting the key (or setting it to `null`) triggers **auto-discovery**: the pipeline reflects the shader, filters all float-only top-level functions, and starts one run per suitable function. |
 | `transitive_globals` | bool    | `false` | Add globals read by transitive callees as MLP inputs         |
 | `render`             | object  | `{256, 256}` | See [render](#render)                                    |
 | `dataset`            | object  | `null`  | Either `dataset` or `dataset_path` must be set               |
@@ -145,6 +145,23 @@ identical to a normal sweep run; `sweep/sweep_id.txt` is not written.
 | `warmup_frames`         | int     | `50`        | Frames rendered (both renderers) before timing starts, to stabilise GPU clock |
 
 ## Output layout
+
+When **more than one run** is dispatched (list or auto `target_function`, or
+a directory of configs), the pipeline creates an additional **suite folder**
+alongside the individual run folders:
+
+```
+output/suite_<YYYY-MM-DD_HHMMSS>/
+├── suite.log              # plain-text record of every run start/outcome
+├── suite_summary.json     # structured JSON: planned runs, outcomes, and
+│                          #   (auto/list mode) full per-function analysis
+└── configs/               # verbatim copies of all input configs
+```
+
+`suite_summary.json` includes a `function_analyses` section for list and
+auto modes. Each function entry records whether it was suitable for a
+surrogate, the rejection reason if not, and the `run_id` / status of the
+run that was created for it.
 
 ```
 output/<shader-id>_<YYYY-MM-DD_HHMMSS>/

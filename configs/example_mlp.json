@@ -1,6 +1,6 @@
 {
   "shader_id": "Xds3zN",
-  "target_function": "sdSphere",
+  "target_function": ["sdSphere", "raycast"],
   "transitive_globals": false,
   "render": { "width": 256, "height": 256 },
   "dataset": {

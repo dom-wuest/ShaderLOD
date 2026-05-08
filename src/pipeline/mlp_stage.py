@@ -431,7 +431,6 @@ def _run_trial(
         run.summary["status"] = "succeeded"
         outcome = TrialOutcome(
             trial_id=run.id,
-            trial_dir=trial_dir,
             status="succeeded",
             error_mean=float(eval_result.error_mean),
             speedup_ratio_mean=float(eval_result.speedup_ratio),
@@ -456,7 +455,6 @@ def _run_trial(
         (trial_dir / "error.txt").write_text(message, encoding="utf-8")
         return TrialOutcome(
             trial_id=run.id,
-            trial_dir=trial_dir,
             status="failed",
             error_mean=None,
             extra={"error": message},

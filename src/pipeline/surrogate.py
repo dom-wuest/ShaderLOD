@@ -47,7 +47,6 @@ class TrialOutcome:
     """Summary of one trial within a backend run."""
 
     trial_id: str
-    trial_dir: Path
     status: str  # "succeeded" | "failed"
     error_mean: float | None = None
     speedup_ratio_mean: float | None = None

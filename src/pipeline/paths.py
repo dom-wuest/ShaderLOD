@@ -72,3 +72,44 @@ def build_run_paths(output_root: Path | str, shader_id: str) -> RunPaths:
     """Return a fresh :class:`RunPaths` for a unique ``<id>_<ts>`` directory."""
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     return RunPaths(root=Path(output_root) / f"{shader_id}_{ts}")
+
+
+@dataclass
+class SuitePaths:
+    """Output paths for a multi-run suite (created when > 1 run is dispatched).
+
+    Layout:
+
+        output/suite_<YYYY-MM-DD_HHMMSS>/
+            suite.log              (plain-text run log)
+            suite_summary.json     (structured outcomes + function analyses)
+            configs/               (copies of all input configs)
+    """
+
+    root: Path
+
+    @property
+    def suite_id(self) -> str:
+        return self.root.name
+
+    @property
+    def log_file(self) -> Path:
+        return self.root / "suite.log"
+
+    @property
+    def summary(self) -> Path:
+        return self.root / "suite_summary.json"
+
+    @property
+    def configs_dir(self) -> Path:
+        return self.root / "configs"
+
+    def ensure(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.configs_dir.mkdir(exist_ok=True)
+
+
+def build_suite_paths(output_root: Path | str) -> SuitePaths:
+    """Return a fresh :class:`SuitePaths` for a unique ``suite_<ts>`` directory."""
+    ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    return SuitePaths(root=Path(output_root) / f"suite_{ts}")

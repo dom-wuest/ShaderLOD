@@ -121,7 +121,8 @@ class EvaluationConfig:
 @dataclass
 class PipelineConfig:
     shader_id: str
-    target_function: str
+    # str → single target; list[str] → run each; None → auto-discover all suitable functions
+    target_function: str | list[str] | None = None
     transitive_globals: bool = False
     render: RenderConfig = field(default_factory=RenderConfig)
     dataset: Optional[DatasetConfig] = None
@@ -280,9 +281,27 @@ def load_config(path: Path | str) -> PipelineConfig:
     if not isinstance(raw, dict):
         raise PipelineError(f"Config root must be an object, got {type(raw).__name__}")
 
-    if "shader_id" not in raw or "target_function" not in raw:
+    if "shader_id" not in raw:
+        raise PipelineError("Config must include 'shader_id' at the root.")
+
+    # target_function: string | list[str] | absent (None → auto-discover)
+    raw_tf = raw.get("target_function")
+    if raw_tf is None:
+        target_function: str | list[str] | None = None
+    elif isinstance(raw_tf, str):
+        if not raw_tf.strip():
+            raise PipelineError("'target_function' must not be an empty string")
+        target_function = raw_tf
+    elif isinstance(raw_tf, list):
+        if not raw_tf:
+            raise PipelineError("'target_function' list must not be empty")
+        if not all(isinstance(x, str) for x in raw_tf):
+            raise PipelineError("'target_function' list entries must all be strings")
+        target_function = [str(x) for x in raw_tf]
+    else:
         raise PipelineError(
-            "Config must include 'shader_id' and 'target_function' at the root."
+            f"'target_function' must be a string, a list of strings, or absent "
+            f"(for auto-discovery); got {type(raw_tf).__name__}"
         )
 
     optimization_raw = raw.get("optimization")
@@ -291,7 +310,7 @@ def load_config(path: Path | str) -> PipelineConfig:
 
     return PipelineConfig(
         shader_id=str(raw["shader_id"]),
-        target_function=str(raw["target_function"]),
+        target_function=target_function,
         transitive_globals=bool(raw.get("transitive_globals", False)),
         render=_build_render(raw.get("render", {})),
         dataset=_build_dataset(raw["dataset"]) if raw.get("dataset") else None,

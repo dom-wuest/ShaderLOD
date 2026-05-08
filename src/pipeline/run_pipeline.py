@@ -1,6 +1,6 @@
 """Top-level pipeline orchestrator.
 
-Sequence (per :func:`run_pipeline`):
+Sequence (per :func:`_run_single_target`):
 
 1. Load + validate the JSON config.
 2. Verify the slangtoy directory, target function, and media files exist.
@@ -13,33 +13,84 @@ Sequence (per :func:`run_pipeline`):
 7. Collect or load the training/validation dataset.
 8. Resolve the surrogate backend and run its sweep.
 9. Write ``summary.json`` with timings, per-trial outcomes, best result.
+
+When more than one run is dispatched (multi-target list/auto mode, or a
+directory of configs), a ``suite_<ts>/`` folder is created alongside the
+individual run folders and contains ``suite_summary.json``, ``suite.log``,
+and copies of all input configs.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import shutil
 import sys
 import time
 import traceback
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from common.Logger import LogCategory
 from shader_parsing.parser import ShaderParser
 from shader_parsing.generator import ShaderVariantGenerator
-from shader_parsing.types import FunctionInfo
+from shader_parsing.types import FLOAT_TYPES, FunctionInfo
 
 from .config import PipelineConfig, dump_config, load_config
 from .dataset_stage import DatasetPayload, prepare_dataset
 from .errors import PipelineError
-from .paths import RunPaths, build_run_paths
+from .paths import RunPaths, SuitePaths, build_run_paths, build_suite_paths
 from .runtime import build_device, log, parse_log_level, setup_logging
 from .shader_check import validate_shader_assets
 from .surrogate import SurrogateContext, SurrogateResult, _bootstrap, get_backend
 from .trajectory import build_trajectory
+
+
+# ---------------------------------------------------------------------------
+# Internal data structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FunctionAnalysis:
+    """Per-function suitability record used in the suite summary."""
+
+    name: str
+    suitable: bool
+    reason: Optional[str] = None  # rejection reason; None when suitable
+    fan_in: Optional[int] = None
+    fan_out: Optional[int] = None
+    run_id: Optional[str] = None  # set after the run completes
+    status: Optional[str] = None  # "success" | "failure"; set after run
+
+
+@dataclass
+class RunResult:
+    """Outcome of one :func:`_run_single_target` call."""
+
+    config_path: Path
+    target_function: str
+    exit_code: int
+    run_id: Optional[str] = None
+    error: Optional[str] = None
+
+
+@dataclass
+class _PlannedRun:
+    config: PipelineConfig  # target_function is a plain string
+    config_path: Path
+    target_name: str
+    shader_config: Any
+    shader_dir: Path
+    canonical_path: Path
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -54,7 +105,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--config",
         type=Path,
         required=True,
-        help="Path to a pipeline JSON config file, or a directory of *.json configs to run sequentially.",
+        help=(
+            "Path to a pipeline JSON config file, or a directory of *.json "
+            "configs to run sequentially."
+        ),
     )
     parser.add_argument(
         "--log-level",
@@ -70,7 +124,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate config + assets, then exit before creating any output.",
+        help=(
+            "Resolve all target functions and print the runs that would be "
+            "started, then exit without creating any output."
+        ),
     )
     parser.add_argument(
         "--output-root",
@@ -81,12 +138,139 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+# ---------------------------------------------------------------------------
+# Target discovery
+# ---------------------------------------------------------------------------
+
+
+def _float_only_rejection_reason(info: FunctionInfo) -> str:
+    """Return a human-readable explanation of why *info* is not float-only."""
+    if info.return_type not in ("void", *FLOAT_TYPES):
+        return f"return type '{info.return_type}' is not float-compatible"
+    for p in info.params:
+        if not p.is_float_compatible:
+            return f"parameter '{p.name}' has non-float type '{p.type_name}'"
+    return "not float-only"
+
+
+def _discover_targets(
+    device,
+    canonical_path: Path,
+    config: PipelineConfig,
+) -> tuple[list[str], list[FunctionAnalysis]]:
+    """Return ``(target_names, function_analyses)`` for *config*.
+
+    **Single-string mode** (``target_function`` is a ``str``)
+        Validates the named function; raises :exc:`PipelineError` if missing
+        or not float-only. Returns a one-element target list and a matching
+        one-element analyses list.
+
+    **List mode** (``target_function`` is a ``list[str]``)
+        Validates each name; skips unsuitable entries with a warning. Both
+        valid and invalid entries appear in *function_analyses*.
+
+    **Auto mode** (``target_function is None``)
+        Enumerates all top-level functions via :class:`ShaderParser`; returns
+        only the float-only ones as targets. Every function appears in
+        *function_analyses* with its rejection reason when not suitable.
+    """
+    parser = ShaderParser(device, canonical_path)
+
+    if isinstance(config.target_function, str):
+        name = config.target_function
+        info = parser.get_function_info(name)
+        if info is None:
+            raise PipelineError(f"Function '{name}' not found in {canonical_path}")
+        if not info.is_float_only:
+            raise PipelineError(
+                f"Function '{name}' is not float-only: "
+                f"{_float_only_rejection_reason(info)}"
+            )
+        return [name], [
+            FunctionAnalysis(
+                name=name,
+                suitable=True,
+                fan_in=info.total_input_floats,
+                fan_out=info.total_output_floats,
+            )
+        ]
+
+    if isinstance(config.target_function, list):
+        targets: list[str] = []
+        analyses: list[FunctionAnalysis] = []
+        for name in config.target_function:
+            info = parser.get_function_info(name)
+            if info is None:
+                analyses.append(
+                    FunctionAnalysis(
+                        name=name,
+                        suitable=False,
+                        reason="function not found in shader",
+                    )
+                )
+                print(f"  WARNING: '{name}' not found — skipping", file=sys.stderr)
+            elif not info.is_float_only:
+                reason = _float_only_rejection_reason(info)
+                analyses.append(
+                    FunctionAnalysis(
+                        name=name,
+                        suitable=False,
+                        reason=reason,
+                        fan_in=info.total_input_floats,
+                        fan_out=info.total_output_floats,
+                    )
+                )
+                print(f"  WARNING: '{name}' skipped — {reason}", file=sys.stderr)
+            else:
+                targets.append(name)
+                analyses.append(
+                    FunctionAnalysis(
+                        name=name,
+                        suitable=True,
+                        fan_in=info.total_input_floats,
+                        fan_out=info.total_output_floats,
+                    )
+                )
+        return targets, analyses
+
+    # Auto mode: enumerate all top-level functions
+    all_funcs = parser.list_functions()
+    targets = []
+    analyses = []
+    for info in all_funcs:
+        if info.is_float_only:
+            targets.append(info.name)
+            analyses.append(
+                FunctionAnalysis(
+                    name=info.name,
+                    suitable=True,
+                    fan_in=info.total_input_floats,
+                    fan_out=info.total_output_floats,
+                )
+            )
+        else:
+            analyses.append(
+                FunctionAnalysis(
+                    name=info.name,
+                    suitable=False,
+                    reason=_float_only_rejection_reason(info),
+                )
+            )
+    return targets, analyses
+
+
+# ---------------------------------------------------------------------------
+# Per-run helpers
+# ---------------------------------------------------------------------------
+
+
 def _resolve_target(
     *,
     device,
     canonical_path: Path,
     config: PipelineConfig,
 ) -> FunctionInfo:
+    assert isinstance(config.target_function, str)
     parser = ShaderParser(device, canonical_path)
     target = parser.get_function_info(config.target_function)
     if target is None:
@@ -170,38 +354,29 @@ def _apply_cli_overrides(config: PipelineConfig, args: argparse.Namespace) -> No
         config.optimization.wandb.mode = "offline"
 
 
-def _run_single(config_path: Path, args: argparse.Namespace) -> int:
-    """Run the pipeline for one config file. Returns a process exit code."""
-    log_level = parse_log_level(args.log_level)
+# ---------------------------------------------------------------------------
+# Single-target runner
+# ---------------------------------------------------------------------------
 
-    # Phase 1: load config + verify assets exist on disk (no device, no run dir).
-    try:
-        config = load_config(config_path)
-        _apply_cli_overrides(config, args)
-        shader_config, shader_dir = validate_shader_assets(config.shader_id)
-        canonical_path = shader_config.get_slang_path()
-    except PipelineError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
 
-    # Dry-run: also validate the target function via a transient device,
-    # then exit before any output is created.
-    if args.dry_run:
-        try:
-            tmp_device = build_device(include_paths=[shader_dir])
-            target = _resolve_target(
-                device=tmp_device, canonical_path=canonical_path, config=config
-            )
-        except PipelineError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
-        print("Dry-run OK.")
-        print(f"  shader     : {canonical_path}")
-        print(f"  target     : {target.name} {target.signature()}")
-        print(
-            f"  fan_in/out : {target.total_input_floats} / {target.total_output_floats}"
-        )
-        return 0
+def _run_single_target(
+    *,
+    config: PipelineConfig,
+    config_path: Path,
+    log_level: int,
+    args: argparse.Namespace,
+    shader_config: Any,
+    shader_dir: Path,
+    canonical_path: Path,
+) -> RunResult:
+    """Run all pipeline phases for one resolved (string) target.
+
+    Re-raises :exc:`KeyboardInterrupt` after writing the per-run summary so
+    the suite loop can stop cleanly.
+    """
+    assert isinstance(config.target_function, str), (
+        "target_function must be a string when calling _run_single_target"
+    )
 
     # Phase 2: create run dir + per-run file logger.
     paths = build_run_paths(args.output_root, config.shader_id)
@@ -211,14 +386,16 @@ def _run_single(config_path: Path, args: argparse.Namespace) -> int:
     setup_logging(log_level, paths.log_file)
 
     logger = log()
-    logger.info(f"Run id: {paths.run_id}", category=LogCategory.SYSTEM)
+    logger.info(f"Run id : {paths.run_id}", category=LogCategory.SYSTEM)
     logger.info(f"Run dir: {paths.root.resolve()}", category=LogCategory.SYSTEM)
+    logger.info(f"Target : {config.target_function}", category=LogCategory.SYSTEM)
 
     pipeline_start = time.time()
     dataset_payload: DatasetPayload | None = None
     surrogate_result: SurrogateResult | None = None
     error: str | None = None
     exit_code = 0
+    interrupted = False
 
     try:
         # Phase 3: device with both include paths.
@@ -285,6 +462,7 @@ def _run_single(config_path: Path, args: argparse.Namespace) -> int:
         error = "interrupted by user (KeyboardInterrupt)"
         logger.warn(error, category=LogCategory.SYSTEM)
         exit_code = 130
+        interrupted = True
     except PipelineError as exc:
         error = f"PipelineError: {exc}"
         logger.error(error, category=LogCategory.SYSTEM)
@@ -307,7 +485,306 @@ def _run_single(config_path: Path, args: argparse.Namespace) -> int:
         f"Pipeline finished in {duration:.1f}s. Summary: {paths.summary}",
         category=LogCategory.SYSTEM,
     )
-    return exit_code
+
+    result = RunResult(
+        config_path=config_path,
+        target_function=config.target_function,
+        exit_code=exit_code,
+        run_id=paths.run_id,
+        error=error,
+    )
+
+    if interrupted:
+        raise KeyboardInterrupt
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Suite summary writer
+# ---------------------------------------------------------------------------
+
+
+def _write_suite_summary(
+    *,
+    suite_paths: SuitePaths,
+    plans: list[_PlannedRun],
+    run_results: list[RunResult],
+    config_analyses: dict[Path, list[FunctionAnalysis]],
+    config_errors: dict[Path, str],
+    config_modes: dict[Path, str],
+    duration_s: float,
+    started_at: str,
+) -> None:
+    succeeded = sum(1 for r in run_results if r.exit_code == 0)
+    failed = len(run_results) - succeeded
+
+    unique_config_names: list[str] = list(
+        dict.fromkeys(p.config_path.name for p in plans)
+    )
+
+    summary: dict[str, Any] = {
+        "suite_id": suite_paths.suite_id,
+        "started_at": started_at,
+        "duration_s": round(duration_s, 2),
+        "input_configs": unique_config_names,
+        "total_planned_runs": len(plans),
+        "total_executed": len(run_results),
+        "total_succeeded": succeeded,
+        "total_failed": failed,
+        "runs": [
+            {
+                "config": r.config_path.name,
+                "target_function": r.target_function,
+                "run_id": r.run_id,
+                "status": "success" if r.exit_code == 0 else "failure",
+                "exit_code": r.exit_code,
+                "error": r.error,
+            }
+            for r in run_results
+        ],
+    }
+
+    if config_errors:
+        summary["config_errors"] = [
+            {"config": k.name, "error": v} for k, v in config_errors.items()
+        ]
+
+    # Function analyses are included for list and auto modes.  Single-string
+    # mode produces a one-element list which isn't interesting for the summary.
+    analyses_to_show = {
+        cp: analyses
+        for cp, analyses in config_analyses.items()
+        if config_modes.get(cp) in ("list", "auto")
+    }
+    if analyses_to_show:
+        summary["function_analyses"] = {
+            cp.name: {
+                "mode": config_modes.get(cp, "unknown"),
+                "functions": [asdict(a) for a in analyses],
+            }
+            for cp, analyses in analyses_to_show.items()
+        }
+
+    suite_paths.summary.write_text(
+        json.dumps(summary, indent=2, default=str), encoding="utf-8"
+    )
+
+    # Plain-text log
+    log_lines = [
+        f"Suite  : {suite_paths.suite_id}",
+        f"Started: {started_at}",
+        f"Runs   : {len(run_results)} executed, {succeeded} succeeded, {failed} failed",
+        "",
+    ]
+    for r in run_results:
+        status = "OK" if r.exit_code == 0 else f"FAILED ({r.exit_code})"
+        log_lines.append(
+            f"  [{status:12}] {r.config_path.name} -> {r.target_function}"
+            f"  run_id={r.run_id or 'n/a'}"
+        )
+        if r.error:
+            first_line = r.error.splitlines()[0][:120]
+            log_lines.append(f"               error: {first_line}")
+    log_lines.append(f"\nDuration: {duration_s:.1f}s")
+    suite_paths.log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Suite orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _run_suite(config_paths: list[Path], args: argparse.Namespace) -> int:
+    """Resolve targets for all configs then execute one run per target.
+
+    Creates a ``suite_<ts>/`` folder alongside individual run folders when
+    more than one run is dispatched.
+    """
+    log_level = parse_log_level(args.log_level)
+    started_at = datetime.now().isoformat(timespec="seconds")
+    suite_start = time.time()
+
+    # ── Planning phase ───────────────────────────────────────────────────────
+    # Build a device per config (transient, for target resolution only).
+    # Errors per config are collected rather than aborting the whole suite.
+
+    plans: list[_PlannedRun] = []
+    config_analyses: dict[Path, list[FunctionAnalysis]] = {}
+    config_errors: dict[Path, str] = {}
+    config_modes: dict[Path, str] = {}
+
+    for config_path in config_paths:
+        try:
+            config = load_config(config_path)
+            _apply_cli_overrides(config, args)
+            shader_config, shader_dir = validate_shader_assets(config.shader_id)
+            canonical_path = shader_config.get_slang_path()
+        except PipelineError as exc:
+            print(f"ERROR: {config_path.name}: {exc}", file=sys.stderr)
+            config_errors[config_path] = str(exc)
+            continue
+
+        # Record mode before we deepcopy & set a string target_function.
+        if config.target_function is None:
+            config_modes[config_path] = "auto"
+        elif isinstance(config.target_function, list):
+            config_modes[config_path] = "list"
+        else:
+            config_modes[config_path] = "single"
+
+        try:
+            tmp_device = build_device(include_paths=[shader_dir])
+            targets, analyses = _discover_targets(tmp_device, canonical_path, config)
+        except PipelineError as exc:
+            print(f"ERROR: {config_path.name}: {exc}", file=sys.stderr)
+            config_errors[config_path] = str(exc)
+            continue
+
+        config_analyses[config_path] = analyses
+
+        if not targets:
+            msg = "no suitable float-only target functions found"
+            print(f"WARNING: {config_path.name}: {msg}", file=sys.stderr)
+            config_errors[config_path] = msg
+            continue
+
+        for target_name in targets:
+            cfg = copy.deepcopy(config)
+            cfg.target_function = target_name
+            plans.append(
+                _PlannedRun(
+                    config=cfg,
+                    config_path=config_path,
+                    target_name=target_name,
+                    shader_config=shader_config,
+                    shader_dir=shader_dir,
+                    canonical_path=canonical_path,
+                )
+            )
+
+    # ── Dry-run ──────────────────────────────────────────────────────────────
+    if args.dry_run:
+        total = len(plans)
+        print(f"Dry-run: {total} run(s) planned.")
+        for i, p in enumerate(plans, 1):
+            mode = config_modes.get(p.config_path, "?")
+            a = next(
+                (
+                    x
+                    for x in config_analyses.get(p.config_path, [])
+                    if x.name == p.target_name
+                ),
+                None,
+            )
+            fan = f"  fan_in={a.fan_in}, fan_out={a.fan_out}" if a else ""
+            print(
+                f"  [{i}/{total}] {p.config_path.name} -> {p.target_name}{fan}  [{mode}]"
+            )
+
+        for config_path, analyses in config_analyses.items():
+            unsuitable = [a for a in analyses if not a.suitable]
+            if unsuitable:
+                print(
+                    f"\n  Skipped in {config_path.name} "
+                    f"({len(unsuitable)} function(s) not suitable):"
+                )
+                for a in unsuitable:
+                    print(f"    - {a.name}: {a.reason}")
+
+        if config_errors:
+            print(f"\n  Errors ({len(config_errors)}):")
+            for cfg_path, err in config_errors.items():
+                print(f"    {cfg_path.name}: {err}")
+
+        if not plans:
+            print("No runs would be started.", file=sys.stderr)
+            return 2
+        return 0
+
+    # ── Suite folder (only when > 1 run) ─────────────────────────────────────
+    suite_paths: SuitePaths | None = None
+    if len(plans) > 1:
+        suite_paths = build_suite_paths(args.output_root)
+        suite_paths.ensure()
+        seen_names: set[str] = set()
+        for p in plans:
+            if p.config_path.name not in seen_names:
+                seen_names.add(p.config_path.name)
+                shutil.copyfile(
+                    p.config_path,
+                    suite_paths.configs_dir / p.config_path.name,
+                )
+        print(f"Suite  : {suite_paths.root}")
+
+    # ── Execute runs ──────────────────────────────────────────────────────────
+    run_results: list[RunResult] = []
+    worst = 2 if config_errors else 0
+
+    for i, plan in enumerate(plans, 1):
+        print(f"\n[{i}/{len(plans)}] {plan.config_path.name} -> {plan.target_name}")
+
+        try:
+            result = _run_single_target(
+                config=plan.config,
+                config_path=plan.config_path,
+                log_level=log_level,
+                args=args,
+                shader_config=plan.shader_config,
+                shader_dir=plan.shader_dir,
+                canonical_path=plan.canonical_path,
+            )
+        except KeyboardInterrupt:
+            print("\nInterrupted — stopping suite.", file=sys.stderr)
+            if suite_paths is not None:
+                _write_suite_summary(
+                    suite_paths=suite_paths,
+                    plans=plans,
+                    run_results=run_results,
+                    config_analyses=config_analyses,
+                    config_errors=config_errors,
+                    config_modes=config_modes,
+                    duration_s=time.time() - suite_start,
+                    started_at=started_at,
+                )
+                print(f"Partial suite summary: {suite_paths.summary}", file=sys.stderr)
+            return 130
+
+        run_results.append(result)
+
+        # Update analyses with run outcome so the suite summary reflects it.
+        for a in config_analyses.get(plan.config_path, []):
+            if a.name == plan.target_name:
+                a.run_id = result.run_id
+                a.status = "success" if result.exit_code == 0 else "failure"
+                break
+
+        status_str = (
+            "OK" if result.exit_code == 0 else f"FAILED (exit {result.exit_code})"
+        )
+        print(f"  -> {status_str}  run_id={result.run_id or 'n/a'}")
+        worst = max(worst, result.exit_code)
+
+    # ── Suite summary ─────────────────────────────────────────────────────────
+    if suite_paths is not None:
+        _write_suite_summary(
+            suite_paths=suite_paths,
+            plans=plans,
+            run_results=run_results,
+            config_analyses=config_analyses,
+            config_errors=config_errors,
+            config_modes=config_modes,
+            duration_s=time.time() - suite_start,
+            started_at=started_at,
+        )
+        print(f"\nSuite complete. Summary: {suite_paths.summary}")
+
+    return worst
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 
 def run_pipeline(argv: list[str] | None = None) -> int:
@@ -319,22 +796,6 @@ def run_pipeline(argv: list[str] | None = None) -> int:
         if not configs:
             print(f"ERROR: no *.json files found in {args.config}", file=sys.stderr)
             return 2
-        worst = 0
-        for i, cfg in enumerate(configs, 1):
-            print(f"\n[{i}/{len(configs)}] Config: {cfg}")
-            try:
-                code = _run_single(cfg, args)
-            except KeyboardInterrupt:
-                print("\nInterrupted — stopping batch.", file=sys.stderr)
-                return 130
-            except Exception as exc:  # noqa: BLE001
-                print(f"ERROR (unhandled): {exc}", file=sys.stderr)
-                code = 1
-            if code == 130:
-                return 130
-            if code != 0:
-                print(f"  {cfg.name} failed with exit code {code}.", file=sys.stderr)
-            worst = max(worst, code)
-        return worst
+        return _run_suite(configs, args)
 
-    return _run_single(args.config, args)
+    return _run_suite([args.config], args)
