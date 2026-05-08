@@ -50,7 +50,7 @@ namespace rtxns
     [Differentiable]
     CoopVec<T, NUM_SCALES * PARAMS_COUNT * 2> EncodeFrequencyN<T : __BuiltinFloatingPointType, let PARAMS_COUNT : int, let NUM_SCALES : int>(CoopVec<T, PARAMS_COUNT> inputParams)
     {
-        var inputVec = VectorFromCoopVec(inputParams);
+        var inputVec = ArrayFromCoopVec(inputParams);
         float[NUM_SCALES * PARAMS_COUNT * 2] outputVec;
 
         [ForceUnroll]
