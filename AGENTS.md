@@ -24,8 +24,10 @@ For research purposes, experiments need to be reproducable.
 | `media/a/`     | textures, envmaps, etc for the shaders |
 
 ## Package Manager
-Use `uv` for all Python dependency management. Never use `pip` or `python3` directly.
-- Run: `uv run ...` / `uv add <pkg>` / `uv sync`
+Use `uv` for all Python dependency management. Never use `pip`, `python`, or `python3` directly.
+- Run scripts: `uv run samples/LUT/lut_example.py` (always `uv run`, never `python`)
+- Add deps: `uv add <pkg>`
+- Sync env: `uv sync`
 
 ## Running the project
 `uv run main.py --config configs/example_mlp.json`
