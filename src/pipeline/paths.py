@@ -68,10 +68,12 @@ class RunPaths:
         self.dataset.mkdir()
 
 
-def build_run_paths(output_root: Path | str, shader_id: str) -> RunPaths:
-    """Return a fresh :class:`RunPaths` for a unique ``<id>_<ts>`` directory."""
+def build_run_paths(
+    output_root: Path | str, shader_id: str, target_function: str
+) -> RunPaths:
+    """Return a fresh :class:`RunPaths` for a unique ``<id>_<target_function>_<ts>`` directory."""
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    return RunPaths(root=Path(output_root) / f"{shader_id}_{ts}")
+    return RunPaths(root=Path(output_root) / f"{shader_id}_{target_function}_{ts}")
 
 
 @dataclass

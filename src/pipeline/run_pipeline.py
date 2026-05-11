@@ -379,7 +379,7 @@ def _run_single_target(
     )
 
     # Phase 2: create run dir + per-run file logger.
-    paths = build_run_paths(args.output_root, config.shader_id)
+    paths = build_run_paths(args.output_root, config.shader_id, config.target_function)
     paths.ensure()
     shutil.copyfile(config_path, paths.config_copy)
     dump_config(config, paths.resolved_config)
