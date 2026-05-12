@@ -1,0 +1,49 @@
+{
+  "shader_id": "Xds3zN",
+  "target_function": "sdSphere",
+  "transitive_globals": false,
+  "render": { "width": 256, "height": 256 },
+  "dataset": {
+    "train_samples": 1638400,
+    "validation_samples": 20480,
+    "max_collection_renders": 1024,
+    "buffer_dtype": "float32",
+    "random_seed": 7,
+    "time_interval": [38.0, 38.0]
+  },
+  "optimization": {
+    "backend": "lut",
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["pipeline", "lut", "fixed"],
+      "mode": "online"
+    },
+    "sweep": {
+      "method": "grid",
+      "metric": { "goal": "minimize", "name": "eval/error_mean" },
+      "parameters": {},
+      "count": 1
+    },
+    "lut_defaults": {
+      "resolution": 32,
+      "sampling": "linear",
+      "filling_strategy": "grid"
+    }
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 10,
+      "time_interval": [35.0, 42.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "mse_gpu",
+    "correctness_resolution": [512, 512],
+    "image_trajectory_point": 0.5,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "warmup_per_step": 50,
+    "measurement_frames": 100
+  }
+}

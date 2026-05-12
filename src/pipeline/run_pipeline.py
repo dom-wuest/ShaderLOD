@@ -400,8 +400,12 @@ def _run_single_target(
     interrupted = False
 
     try:
-        # Phase 3: device with both include paths.
-        device = build_device(include_paths=[shader_dir, paths.shaders])
+        # Phase 3: device with all include paths.
+        # src/lut/shaders is needed so any backend can `import lut;`.
+        lut_shaders_dir = Path(__file__).parent.parent / "lut" / "shaders"
+        device = build_device(
+            include_paths=[shader_dir, paths.shaders, lut_shaders_dir]
+        )
 
         # Phase 4: target reflection (now backed by the real device).
         target = _resolve_target(

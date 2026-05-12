@@ -113,8 +113,10 @@ def _bootstrap() -> None:
 
         return _factory
 
+    from .lut_stage import LUTStage  # noqa: WPS433
+
     register_backend("pysr", _not_implemented("pysr"))
-    register_backend("lut", _not_implemented("lut"))
+    register_backend("lut", LUTStage)
 
 
 # Forward declaration so SurrogateContext.dataset_payload type-checks.

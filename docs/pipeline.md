@@ -80,10 +80,11 @@ running collection. The file must contain two arrays named `train` and
 
 | Key              | Type   | Default | Notes                                              |
 |------------------|--------|---------|----------------------------------------------------|
-| `backend`        | string | `"mlp"` | One of `mlp`, `pysr` (TODO), `lut` (TODO)          |
+| `backend`        | string | `"mlp"` | One of `mlp`, `pysr` (TODO), `lut`                 |
 | `wandb`          | object | `{...}` | `project`, `entity`, `tags`, `mode`                |
 | `sweep`          | object | `{...}` | Forwarded to `wandb.sweep` — see below             |
-| `model_defaults` | object | `{...}` | Defaults used where a sweep parameter is absent    |
+| `model_defaults` | object | `{...}` | Defaults used where a sweep parameter is absent (MLP only) |
+| `lut_defaults`   | object | `{...}` | Defaults for the LUT backend — see [lut_defaults](#lut_defaults) |
 
 #### sweep
 
@@ -132,6 +133,53 @@ identical to a normal sweep run; `sweep/sweep_id.txt` is not written.
 | `loss`                      | string  | `"L2Relative"`   | Slang loss name — becomes `rtxns::mlp::<loss><float, fan_out>` |
 | `shuffle_training_samples`  | bool    | `true`           | Shuffle sample order each epoch; set to `false` for deterministic passes |
 
+#### lut_defaults
+
+Used when `backend` is `"lut"`.  Like `model_defaults`, any key can also
+appear in `sweep.parameters` to search over it (e.g. sweep over
+`resolution`).
+
+| Key                 | Type              | Default    | Notes                                                                 |
+|---------------------|-------------------|------------|-----------------------------------------------------------------------|
+| `resolution`        | int \| int[]      | `16`       | Grid resolution per dimension. A single int is broadcast to all dims. A list must have one entry per input dimension. |
+| `sampling`          | string            | `"linear"` | Texture sampler used at inference time. `"linear"` (bilinear/trilinear hardware interpolation) or `"nn"` (nearest neighbour). |
+| `filling_strategy`  | string            | `"grid"`   | How to populate the LUT cells. `"grid"` evaluates the target function on a regular grid via a GPU dispatch (accurate, fast). `"nn_dataset"` assigns each cell the dataset sample whose input is closest (nearest-neighbour lookup via KD-tree, CPU). |
+| `domain`            | `[[lo,hi],…]`     | `null`     | Optional per-dimension domain override. When absent the domain is computed as the per-dimension min/max of the training data. A list of `[lo, hi]` pairs, one per input dimension. |
+
+**Example — sweep over resolution:**
+
+```json
+"optimization": {
+  "backend": "lut",
+  "sweep": {
+    "method": "grid",
+    "metric": { "goal": "minimize", "name": "eval/error_mean" },
+    "parameters": {
+      "resolution": { "values": [8, 16, 32, 64] }
+    },
+    "count": 4
+  },
+  "lut_defaults": {
+    "sampling": "linear",
+    "filling_strategy": "grid"
+  }
+}
+```
+
+**Output artefacts** (per trial, inside `sweep/trials/<trial_id>/`):
+
+| File                          | Contents                                               |
+|-------------------------------|--------------------------------------------------------|
+| `hparams.json`                | Resolved resolution, sampling, filling_strategy, domain |
+| `lut.npz`                     | Serialised `LUTBuffer` (data + config)                 |
+| `lut_initializer_autogen.h`   | Per-trial copy of the generated Slang header           |
+| `reference.png` / `inference.png` | Still-frame renders (if enabled in `evaluation`)   |
+| `eval_report.json`            | Full evaluation metrics                                |
+
+The shared `shaders/lut_initializer_autogen.h` is overwritten by each
+successive trial (last-trial-wins), so always use the per-trial copy for
+reproducibility.
+
 ### evaluation
 
 | Key                     | Type    | Default     | Notes                              |
@@ -169,9 +217,12 @@ output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 ├── config.json                 # verbatim copy of the input config
 ├── resolved_config.json        # config after defaults are applied
 ├── shaders/
-│   ├── <id>_collect.slang      # data-collection variant (used by stage 5)
-│   ├── <id>_infer.slang        # inference variant (used by every trial)
-│   └── model_initializer_autogen.h   # rewritten by the most recent trial
+│   ├── <id>_collect.slang             # data-collection variant (used by stage 5)
+│   ├── <id>_infer.slang               # MLP inference variant
+│   ├── <id>_lut_infer.slang           # LUT inference variant (lut backend only)
+│   ├── <id>_lut_fill.slang            # LUT GPU-fill shader (lut+grid strategy only)
+│   ├── model_initializer_autogen.h    # rewritten by the most recent MLP trial
+│   └── lut_initializer_autogen.h      # rewritten by the most recent LUT trial
 ├── dataset/
 │   ├── dataset.npz             # train + validation as float arrays
 │   └── stats.json              # per-column min/mean/max + collection stats
@@ -180,8 +231,10 @@ output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 │   └── trials/
 │       └── trial_<wandb_run_id>/
 │           ├── hparams.json
-│           ├── weights.json
-│           ├── model_initializer_autogen.h   # per-trial copy
+│           ├── weights.json                    # MLP: serialised weights
+│           ├── model_initializer_autogen.h     # MLP: per-trial copy
+│           ├── lut.npz                         # LUT: serialised LUTBuffer
+│           ├── lut_initializer_autogen.h       # LUT: per-trial copy
 │           ├── reference.png   # if eval.save_reference_image
 │           ├── inference.png   # if eval.save_inference_image
 │           ├── eval_report.json

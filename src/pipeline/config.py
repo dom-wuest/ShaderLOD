@@ -88,11 +88,27 @@ class SweepConfig:
 
 
 @dataclass
+class LUTDefaults:
+    """Defaults for the LUT surrogate backend.
+
+    ``resolution`` can be a single integer (same for every input dimension)
+    or a list of per-dimension values.  ``domain`` is optional: when set it
+    overrides the per-dimension min/max derived from the training dataset.
+    """
+
+    resolution: list[int] | int = 16
+    sampling: str = "linear"  # "nn" | "linear"
+    filling_strategy: str = "grid"  # "grid" | "nn_dataset"
+    domain: list[tuple[float, float]] | None = None  # override dataset domain
+
+
+@dataclass
 class OptimizationConfig:
     backend: str = "mlp"  # "mlp" | "pysr" | "lut"
     wandb: WandBConfig = field(default_factory=WandBConfig)
     sweep: SweepConfig = field(default_factory=SweepConfig)
     model_defaults: ModelDefaults = field(default_factory=ModelDefaults)
+    lut_defaults: LUTDefaults = field(default_factory=LUTDefaults)
 
 
 @dataclass
@@ -211,12 +227,43 @@ def _build_sweep(d: dict[str, Any]) -> SweepConfig:
     )
 
 
+def _build_lut_defaults(d: dict[str, Any]) -> LUTDefaults:
+    raw_res = d.get("resolution", 16)
+    if isinstance(raw_res, int):
+        resolution: list[int] | int = raw_res
+    elif isinstance(raw_res, list):
+        if not raw_res or not all(isinstance(r, int) for r in raw_res):
+            raise PipelineError(
+                "lut_defaults.resolution must be an int or a list of ints"
+            )
+        resolution = [int(r) for r in raw_res]
+    else:
+        raise PipelineError("lut_defaults.resolution must be an int or a list of ints")
+
+    raw_domain = d.get("domain")
+    domain: list[tuple[float, float]] | None = None
+    if raw_domain is not None:
+        if not isinstance(raw_domain, list) or not all(
+            isinstance(e, (list, tuple)) and len(e) == 2 for e in raw_domain
+        ):
+            raise PipelineError("lut_defaults.domain must be a list of [lo, hi] pairs")
+        domain = [(float(e[0]), float(e[1])) for e in raw_domain]
+
+    return LUTDefaults(
+        resolution=resolution,
+        sampling=str(d.get("sampling", "linear")),
+        filling_strategy=str(d.get("filling_strategy", "grid")),
+        domain=domain,
+    )
+
+
 def _build_optimization(d: dict[str, Any]) -> OptimizationConfig:
     return OptimizationConfig(
         backend=str(d.get("backend", "mlp")),
         wandb=_build_wandb(d.get("wandb", {})),
         sweep=_build_sweep(d.get("sweep", {})),
         model_defaults=_build_defaults(d.get("model_defaults", {})),
+        lut_defaults=_build_lut_defaults(d.get("lut_defaults", {})),
     )
 
 
