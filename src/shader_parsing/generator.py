@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from .types import (
+    IO_IN,
     IO_INOUT,
     FunctionInfo,
     _FLOAT_WIDTHS,
@@ -51,6 +52,7 @@ from .types import (
 
 if TYPE_CHECKING:
     from .types import CallGraph
+    from lut.buffer import LUTBufferConfig
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1041,227 @@ class ShaderVariantGenerator:
         )
 
         result = header + source + render_wrapper + e2e_entrypoints
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(result, encoding="utf-8")
+        return output_path
+
+    # ------------------------------------------------------------------ #
+    # LUT fill variant
+    # ------------------------------------------------------------------ #
+
+    def generate_lut_fill(
+        self,
+        source_path: Path | str,
+        func_info: FunctionInfo,
+        output_path: Path | str,
+    ) -> Path:
+        """Write a buffered LUT-fill shader for *func_info*.
+
+        Strategy
+        --------
+        Copy the original shader source verbatim (so the target function is
+        available) and append a ``void fill_lut_<name>(int idx,
+        StructuredBuffer<float> in_coords, RWStructuredBuffer<float> out_data)``
+        wrapper that:
+
+        1. Reads ``n_in`` floats from ``in_coords[idx * n_in + d]`` and
+           reconstructs the typed parameter(s) expected by the target function.
+        2. Calls the target function (capturing any return value and ``out``
+           parameters).
+        3. Writes all output floats to ``out_data[idx * n_out + k]``.
+
+        The resulting shader is designed to be dispatched via
+        :func:`fill_from_target_buffered` using ``idx=grid((N_cells,))``.
+        The caller is responsible for precomputing ``in_coords`` (cell-centre
+        coordinates in the original domain) and constructing ``out_data``.
+        """
+        source_path = Path(source_path)
+        output_path = Path(output_path)
+        source = source_path.read_text(encoding="utf-8")
+
+        n_in = sum(p.float_count for p in func_info.input_params)
+        n_out = func_info.total_output_floats
+
+        if n_in == 0:
+            raise ValueError(
+                f"Target function '{func_info.name}' has no float input parameters."
+            )
+        if n_out == 0:
+            raise ValueError(
+                f"Target function '{func_info.name}' has no float outputs."
+            )
+
+        # 1. Declare / read all parameters in original order
+        param_decls: list[str] = []
+        in_offset = 0
+        for p in func_info.params:
+            if p.is_input:
+                count = p.float_count
+                if count == 1:
+                    param_decls.append(
+                        f"    {p.type_name} {p.name} = "
+                        f"in_coords[idx * {n_in} + {in_offset}];"
+                    )
+                else:
+                    comps = ", ".join(
+                        f"in_coords[idx * {n_in} + {in_offset + i}]"
+                        for i in range(count)
+                    )
+                    param_decls.append(
+                        f"    {p.type_name} {p.name} = {p.type_name}({comps});"
+                    )
+                in_offset += count
+            else:
+                # pure-out: declare uninitialised, written by the call
+                param_decls.append(f"    {p.type_name} {p.name};")
+
+        # 2. Call the target function
+        all_names = ", ".join(p.name for p in func_info.params)
+        if func_info.return_type != "void":
+            call_line = (
+                f"    {func_info.return_type} _result = {func_info.name}({all_names});"
+            )
+        else:
+            call_line = f"    {func_info.name}({all_names});"
+
+        # 3. Write outputs (expand_outputs returns component expressions)
+        output_writes: list[str] = []
+        for out_offset, expr in enumerate(func_info.expand_outputs()):
+            output_writes.append(
+                f"    out_data[idx * {n_out} + {out_offset}] = {expr};"
+            )
+
+        fn_name = f"fill_lut_{func_info.name}"
+        fill_fn = (
+            "\n// --- LUT fill wrapper (auto-generated) ---\n"
+            f"void {fn_name}(\n"
+            "    int                        idx,\n"
+            "    StructuredBuffer<float>    in_coords,\n"
+            "    RWStructuredBuffer<float>  out_data\n"
+            ") {\n"
+            + "\n".join(param_decls)
+            + "\n"
+            + call_line
+            + "\n"
+            + "\n".join(output_writes)
+            + "\n}\n"
+        )
+
+        result = source + fill_fn
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(result, encoding="utf-8")
+        return output_path
+
+    # ------------------------------------------------------------------ #
+    # LUT inference variant
+    # ------------------------------------------------------------------ #
+
+    def generate_lut_inference(
+        self,
+        source_path: Path | str,
+        func_info: FunctionInfo,
+        output_path: Path | str,
+    ) -> Path:
+        """Write a LUT-inference shader that replaces the target function body.
+
+        Strategy
+        --------
+        1. Prepend ``import lut;`` and ``#include "lut_initializer_autogen.h"``
+           (the autogen header must be on the shader compiler's include path).
+        2. Replace the target function's body with:
+
+           a. Pack explicit ``in``/``inout`` parameters into ``float _in[N_in]``.
+           b. Normalise with ``NORM(_in)`` (domain → [0, 1]).
+           c. Instantiate ``LUT_TYPE _lut = LUT_INITIALIZER`` and call
+              ``_lut.lookup(_in, _out)`` to fill ``float _out[N_out]``.
+           d. Unpack ``_out`` into the return value and any ``out``/``inout``
+              parameters.
+
+        Note: PC / ConstantBuffer extra inputs are *not* packed into the LUT
+        query — the LUT is a static table and cannot capture time-varying state.
+        """
+        source_path = Path(source_path)
+        output_path = Path(output_path)
+        source = source_path.read_text(encoding="utf-8")
+
+        n_in = sum(p.float_count for p in func_info.input_params)
+        n_out = func_info.total_output_floats
+
+        if n_in == 0:
+            raise ValueError(
+                f"Target function '{func_info.name}' has no float input parameters."
+            )
+
+        # Pack input components from explicit in/inout params only
+        input_comps: list[str] = []
+        for p in func_info.input_params:
+            input_comps.extend(p.expand_components())
+        comp_str = ", ".join(input_comps)
+
+        body_lines: list[str] = ["{"]
+        body_lines.append(f"    float _in[{n_in}] = {{ {comp_str} }};")
+        body_lines.append("    NORM(_in);")
+        body_lines.append("    LUT_TYPE _lut = LUT_INITIALIZER;")
+        body_lines.append(f"    float _out[{n_out}];")
+        body_lines.append(f"    _lut.lookup(_in, _out);")
+
+        # Unpack outputs
+        offset = 0
+        ret_count = _FLOAT_WIDTHS.get(func_info.return_type, 0)
+        if ret_count == 1:
+            body_lines.append(f"    {func_info.return_type} _result = _out[{offset}];")
+            offset += 1
+        elif ret_count > 1:
+            comps = ", ".join(f"_out[{offset + i}]" for i in range(ret_count))
+            body_lines.append(
+                f"    {func_info.return_type} _result = {func_info.return_type}({comps});"
+            )
+            offset += ret_count
+
+        for p in func_info.output_params:
+            count = p.float_count
+            if count == 1:
+                body_lines.append(f"    {p.name} = _out[{offset}];")
+            else:
+                comps = ", ".join(f"_out[{offset + i}]" for i in range(count))
+                body_lines.append(f"    {p.name} = {p.type_name}({comps});")
+            offset += count
+
+        if func_info.return_type != "void":
+            body_lines.append("    return _result;")
+        body_lines.append("}")
+        new_body = "\n".join(body_lines)
+
+        # Rebuild the function signature
+        param_str = ", ".join(str(p) for p in func_info.params)
+        new_func = (
+            f"{func_info.return_type} {func_info.name}({param_str})\n" + new_body + "\n"
+        )
+
+        extent = _find_function_extent(source, func_info.name)
+        if extent is None:
+            raise ValueError(
+                f"Could not locate definition of '{func_info.name}' in {source_path}"
+            )
+        decl_start, decl_end = extent
+
+        lut_header = (
+            "import slangpy;\n"
+            "import lut;\n"
+            '#include "lut_initializer_autogen.h"\n'
+            "\n"
+            "// --- LUT inference variant (auto-generated) ---\n\n"
+        )
+
+        result = (
+            lut_header
+            + source[:decl_start]
+            + "\n\n"
+            + new_func
+            + "\n"
+            + source[decl_end:]
+        )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(result, encoding="utf-8")
