@@ -351,6 +351,32 @@ def _write_summary(
     )
 
 
+def _persist_evaluation_trajectory(
+    *,
+    resolved_config_path: Path,
+    run_root: Path,
+    uniforms: list[dict[str, Any]],
+) -> None:
+    """Persist fully-resolved trajectory samples for exact replay."""
+    resolved_raw = json.loads(resolved_config_path.read_text(encoding="utf-8"))
+    evaluation = resolved_raw.get("evaluation")
+    if not isinstance(evaluation, dict):
+        evaluation = {}
+        resolved_raw["evaluation"] = evaluation
+
+    evaluation["trajectory_samples"] = uniforms
+
+    resolved_config_path.write_text(
+        json.dumps(resolved_raw, indent=2),
+        encoding="utf-8",
+    )
+
+    (run_root / "trajectory.json").write_text(
+        json.dumps({"uniforms": uniforms}, indent=2),
+        encoding="utf-8",
+    )
+
+
 def _apply_cli_overrides(config: PipelineConfig, args: argparse.Namespace) -> None:
     if args.no_wandb:
         config.optimization.wandb.mode = "offline"
@@ -429,6 +455,11 @@ def _run_single_target(
         evaluation_trajectory = build_trajectory(
             config.evaluation.trajectory,
             resolution=(float(config.render.width), float(config.render.height), 1.0),
+        )
+        _persist_evaluation_trajectory(
+            resolved_config_path=paths.resolved_config,
+            run_root=paths.root,
+            uniforms=evaluation_trajectory.uniforms,
         )
         logger.info(
             f"Evaluation trajectory: {len(evaluation_trajectory)} samples "
