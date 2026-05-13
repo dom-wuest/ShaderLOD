@@ -27,8 +27,10 @@ import copy
 import json
 import shutil
 import sys
+import gc
 import time
 import traceback
+import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -591,6 +593,205 @@ def _write_suite_summary(
 
 
 # ---------------------------------------------------------------------------
+# Multiprocess suite orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _write_suite_summary_from_runs(
+    *,
+    suite_paths: SuitePaths,
+    config_paths: list[Path],
+    duration_s: float,
+    started_at: str,
+) -> None:
+    """Aggregate suite summary from all run folders created by subprocesses.
+
+    Scans the suite directory for individual run folders, reads their
+    summary.json, and aggregates into a single suite_summary.json.
+    """
+    # Build a map of shader_id -> config filename for proper attribution
+    shader_to_config: dict[str, str] = {}
+    for config_path in config_paths:
+        try:
+            config = load_config(config_path)
+            shader_to_config[config.shader_id] = config_path.name
+        except Exception:
+            pass  # Config load failed, will mark as unknown later
+
+    # Scan suite folder for run folders (exclude configs subfolder)
+    run_summaries: list[dict[str, Any]] = []
+    total_succeeded = 0
+    total_failed = 0
+
+    for run_root in sorted(suite_paths.root.iterdir()):
+        if not run_root.is_dir() or run_root.name == "configs":
+            continue
+
+        summary_file = run_root / "summary.json"
+        if not summary_file.exists():
+            continue
+
+        try:
+            run_data = json.loads(summary_file.read_text(encoding="utf-8"))
+            run_id = run_data.get("run_id", "")
+            shader_id = run_data.get("shader_id", "")
+            config_name = shader_to_config.get(shader_id, "unknown")
+            error = run_data.get("error")
+            status = "success" if error is None else "failure"
+
+            run_summaries.append(
+                {
+                    "config": config_name,
+                    "target_function": run_data.get("target_function"),
+                    "run_id": run_id,
+                    "status": status,
+                    "exit_code": 0 if status == "success" else 1,
+                    "error": error,
+                }
+            )
+
+            if status == "success":
+                total_succeeded += 1
+            else:
+                total_failed += 1
+        except Exception as exc:
+            logger = log()
+            logger.warn(
+                f"Failed to read {summary_file}: {exc}",
+                category=LogCategory.SYSTEM,
+            )
+
+    suite_summary: dict[str, Any] = {
+        "suite_id": suite_paths.suite_id,
+        "started_at": started_at,
+        "duration_s": round(duration_s, 2),
+        "input_configs": sorted([p.name for p in config_paths]),
+        "total_planned_runs": len(run_summaries),
+        "total_executed": len(run_summaries),
+        "total_succeeded": total_succeeded,
+        "total_failed": total_failed,
+        "runs": run_summaries,
+    }
+
+    suite_paths.summary.write_text(
+        json.dumps(suite_summary, indent=2, default=str), encoding="utf-8"
+    )
+
+    # Plain-text log
+    log_lines = [
+        f"Suite  : {suite_paths.suite_id}",
+        f"Started: {started_at}",
+        f"Runs   : {len(run_summaries)} executed, {total_succeeded} succeeded, {total_failed} failed",
+        "",
+    ]
+    for r in run_summaries:
+        status = "OK" if r["status"] == "success" else "FAILED"
+        log_lines.append(
+            f"  [{status:6}] {r['config']:20} -> {r['target_function']:30}"
+            f"  run_id={r['run_id'] or 'n/a'}"
+        )
+        if r["error"]:
+            first_line = r["error"].splitlines()[0][:120]
+            log_lines.append(f"           error: {first_line}")
+    log_lines.append(f"\nDuration: {duration_s:.1f}s")
+    suite_paths.log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+
+def _run_suite_multiprocess(config_paths: list[Path], args: argparse.Namespace) -> int:
+    """Run each config in a separate subprocess for isolated GPU context.
+
+    Each subprocess:
+    - Executes: python main.py --config <single_config> --output-root <suite_dir>
+    - Creates run folders inside the suite directory
+    - Writes its own run summaries
+
+    Parent process:
+    - Spawns all subprocesses sequentially (no GPU contention)
+    - Aggregates individual run summaries into a suite summary
+    - Tracks exit codes
+
+    Returns the worst exit code encountered (max).
+    """
+    log_level = parse_log_level(args.log_level)
+    logger = log()
+    started_at = datetime.now().isoformat(timespec="seconds")
+    suite_start = time.time()
+
+    # For single config, fall back to regular execution (no subprocess overhead)
+    if len(config_paths) == 1:
+        return _run_suite(config_paths, args)
+
+    # Create suite folder
+    suite_paths = build_suite_paths(args.output_root)
+    suite_paths.ensure()
+    seen_names: set[str] = set()
+    for config_path in config_paths:
+        if config_path.name not in seen_names:
+            seen_names.add(config_path.name)
+            shutil.copyfile(
+                config_path,
+                suite_paths.configs_dir / config_path.name,
+            )
+    print(f"Suite  : {suite_paths.root}")
+
+    # Spawn subprocess for each config (sequentially)
+    exit_codes: list[int] = []
+    for i, config_path in enumerate(config_paths, 1):
+        print(f"\n[{i}/{len(config_paths)}] {config_path.name}")
+
+        # Build subprocess command with all CLI flags
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve().parent.parent.parent / "main.py"),
+            "--config",
+            str(config_path.resolve()),
+            "--log-level",
+            args.log_level,
+            "--output-root",
+            str(suite_paths.root),
+        ]
+
+        if args.no_wandb:
+            cmd.append("--no-wandb")
+        if args.dry_run:
+            cmd.append("--dry-run")
+
+        logger.debug(
+            f"Spawning subprocess: {' '.join(cmd)}", category=LogCategory.SYSTEM
+        )
+
+        # Run subprocess (stdout/stderr go to console)
+        result = subprocess.run(cmd)
+        exit_codes.append(result.returncode)
+
+        if result.returncode != 0:
+            print(
+                f"  -> subprocess exited with code {result.returncode}", file=sys.stderr
+            )
+        else:
+            print("  -> OK")
+
+        gc.collect()
+
+    # Aggregate suite summary from all run folders
+    duration = time.time() - suite_start
+    _write_suite_summary_from_runs(
+        suite_paths=suite_paths,
+        config_paths=config_paths,
+        duration_s=duration,
+        started_at=started_at,
+    )
+    logger.info(
+        f"Suite complete. Summary: {suite_paths.summary}", category=LogCategory.SYSTEM
+    )
+    print(f"\nSuite complete. Summary: {suite_paths.summary}")
+
+    # Return worst exit code
+    return max(exit_codes) if exit_codes else 0
+
+
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # Suite orchestrator
 # ---------------------------------------------------------------------------
 
@@ -636,6 +837,8 @@ def _run_suite(config_paths: list[Path], args: argparse.Namespace) -> int:
         try:
             tmp_device = build_device(include_paths=[shader_dir])
             targets, analyses = _discover_targets(tmp_device, canonical_path, config)
+            del tmp_device
+            gc.collect()
         except PipelineError as exc:
             print(f"ERROR: {config_path.name}: {exc}", file=sys.stderr)
             config_errors[config_path] = str(exc)
@@ -750,6 +953,7 @@ def _run_suite(config_paths: list[Path], args: argparse.Namespace) -> int:
                 print(f"Partial suite summary: {suite_paths.summary}", file=sys.stderr)
             return 130
 
+        gc.collect()
         run_results.append(result)
 
         # Update analyses with run outcome so the suite summary reflects it.
@@ -796,6 +1000,6 @@ def run_pipeline(argv: list[str] | None = None) -> int:
         if not configs:
             print(f"ERROR: no *.json files found in {args.config}", file=sys.stderr)
             return 2
-        return _run_suite(configs, args)
+        return _run_suite_multiprocess(configs, args)
 
     return _run_suite([args.config], args)
