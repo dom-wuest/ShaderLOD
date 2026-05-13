@@ -8,7 +8,9 @@ Usage:
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +60,18 @@ class TrialData:
 
 
 @dataclass
+class DatasetStats:
+    collection_duration_s: float | None
+    frames_rendered: int | None
+    fan_in: int | None
+    fan_out: int | None
+    train_min: list[float]
+    train_max: list[float]
+    validation_min: list[float]
+    validation_max: list[float]
+
+
+@dataclass
 class RunData:
     run_id: str
     run_dir: Path
@@ -65,6 +79,7 @@ class RunData:
     target_function: str
     backend: str
     config: dict[str, Any]
+    dataset_stats: DatasetStats | None
     best_trial_id: str | None
     trials: list[TrialData]
     # Hparam keys whose values differ across trials — drives the table columns.
@@ -74,6 +89,52 @@ class RunData:
     sweep_id: str | None
     wandb_entity: str | None
     wandb_project: str | None
+
+
+@dataclass
+class SuiteIndexData:
+    suite_id: str
+    suite_dir: Path
+    started_at: datetime | None
+    duration_s: float | None
+    input_configs: list[str]
+    total_planned_runs: int
+    total_executed: int
+    total_succeeded: int
+    total_failed: int
+    run_ids: list[str]
+
+
+@dataclass
+class RunIndexData:
+    run_id: str
+    run_dir: Path
+    shader_id: str
+    target_function: str
+    backend: str
+    started_at: datetime | None
+    total_duration_s: float | None
+    status: str
+    error_mean: float | None
+    speedup_ratio_mean: float | None
+    best_trial_id: str | None
+    suite_id: str | None
+
+    @property
+    def started_at_label(self) -> str:
+        return _format_datetime(self.started_at)
+
+
+@dataclass
+class OutputIndexData:
+    output_dir: Path
+    suites: list[SuiteIndexData]
+    runs: list[RunIndexData]
+    standalone_runs: list[RunIndexData]
+    run_by_id: dict[str, RunIndexData]
+
+
+_RUN_TIMESTAMP_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|\d{8})_(?P<time>\d{6})$")
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +270,197 @@ def _detect_varied_keys(trials: list[TrialData]) -> list[str]:
     ]
 
 
+def _parse_datetime(text: str | None) -> datetime | None:
+    if not text:
+        return None
+
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        pass
+
+    match = _RUN_TIMESTAMP_RE.search(text)
+    if match is None:
+        return None
+
+    date_part = match.group("date")
+    time_part = match.group("time")
+    for fmt in ("%Y-%m-%d_%H%M%S", "%Y%m%d_%H%M%S"):
+        try:
+            return datetime.strptime(f"{date_part}_{time_part}", fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _load_dataset_stats(run_dir: Path) -> DatasetStats | None:
+    stats_path = run_dir / "dataset" / "stats.json"
+    if not stats_path.exists():
+        return None
+
+    with open(stats_path) as f:
+        stats = json.load(f)
+
+    train_stats = stats.get("train", {}) or {}
+    validation_stats = stats.get("validation", {}) or {}
+
+    def _as_float_list(value: Any) -> list[float]:
+        if not isinstance(value, list):
+            return []
+        result: list[float] = []
+        for item in value:
+            try:
+                result.append(float(item))
+            except (TypeError, ValueError):
+                result.append(float("nan"))
+        return result
+
+    extra = stats.get("extra", {})
+    if not isinstance(extra, dict):
+        extra = {}
+
+    return DatasetStats(
+        collection_duration_s=stats.get("collection_duration_s"),
+        frames_rendered=extra.get("frames_rendered"),
+        fan_in=stats.get("fan_in"),
+        fan_out=stats.get("fan_out"),
+        train_min=_as_float_list(train_stats.get("min")),
+        train_max=_as_float_list(train_stats.get("max")),
+        validation_min=_as_float_list(validation_stats.get("min")),
+        validation_max=_as_float_list(validation_stats.get("max")),
+    )
+
+
+def _format_datetime(value: datetime | None) -> str:
+    return "—" if value is None else value.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexData:
+    sweep = summary.get("sweep", {}) or {}
+    trials = sweep.get("trials", []) or []
+    best_trial_id = sweep.get("best_trial_id")
+    best_trial = next(
+        (trial for trial in trials if trial.get("trial_id") == best_trial_id), None
+    )
+
+    return RunIndexData(
+        run_id=summary.get("run_id", run_dir.name),
+        run_dir=run_dir,
+        shader_id=summary.get("shader_id", "—"),
+        target_function=summary.get("target_function", "—"),
+        backend=summary.get("backend", "mlp"),
+        started_at=_parse_datetime(run_dir.name),
+        total_duration_s=summary.get("total_duration_s"),
+        status="failure" if summary.get("error") else "success",
+        error_mean=best_trial.get("error_mean") if best_trial else None,
+        speedup_ratio_mean=best_trial.get("speedup_ratio_mean") if best_trial else None,
+        best_trial_id=best_trial_id,
+        suite_id=None,
+    )
+
+
+def _suite_index_from_summary(
+    suite_dir: Path, summary: dict[str, Any]
+) -> SuiteIndexData:
+    run_ids = [
+        run.get("run_id")
+        for run in summary.get("runs", [])
+        if isinstance(run, dict) and run.get("run_id")
+    ]
+
+    return SuiteIndexData(
+        suite_id=summary.get("suite_id", suite_dir.name),
+        suite_dir=suite_dir,
+        started_at=_parse_datetime(summary.get("started_at") or suite_dir.name),
+        duration_s=summary.get("duration_s"),
+        input_configs=list(summary.get("input_configs", []) or []),
+        total_planned_runs=int(summary.get("total_planned_runs", 0)),
+        total_executed=int(summary.get("total_executed", 0)),
+        total_succeeded=int(summary.get("total_succeeded", 0)),
+        total_failed=int(summary.get("total_failed", 0)),
+        run_ids=run_ids,
+    )
+
+
+def load_output_index(output_dir: str | Path) -> OutputIndexData:
+    """Discover every run summary under an output directory.
+
+    This scans for run folders with summary.json as well as suite_*/suite-*
+    folders with suite_summary.json, then associates runs with their suite when
+    suite metadata is available.
+    """
+    output_dir = Path(output_dir)
+
+    suites: list[SuiteIndexData] = []
+    suite_by_run_id: dict[str, str] = {}
+
+    for suite_dir in sorted(output_dir.iterdir()):
+        if not suite_dir.is_dir():
+            continue
+        if not (
+            suite_dir.name.startswith("suite_") or suite_dir.name.startswith("suite-")
+        ):
+            continue
+
+        suite_summary_path = suite_dir / "suite_summary.json"
+        if not suite_summary_path.exists():
+            continue
+
+        with open(suite_summary_path) as f:
+            summary = json.load(f)
+
+        suite = _suite_index_from_summary(suite_dir, summary)
+        suites.append(suite)
+        for run_id in suite.run_ids:
+            suite_by_run_id.setdefault(run_id, suite.suite_id)
+
+    run_summaries: list[Path] = []
+    for summary_path in output_dir.rglob("summary.json"):
+        if summary_path.name != "summary.json":
+            continue
+        if summary_path.parent.name.startswith(
+            "suite_"
+        ) or summary_path.parent.name.startswith("suite-"):
+            continue
+        run_summaries.append(summary_path)
+
+    runs: list[RunIndexData] = []
+    for summary_path in sorted(run_summaries):
+        with open(summary_path) as f:
+            summary = json.load(f)
+
+        run = _run_index_from_summary(summary_path.parent, summary)
+        run.suite_id = suite_by_run_id.get(run.run_id)
+        runs.append(run)
+
+    runs.sort(
+        key=lambda run: (
+            run.started_at is None,
+            run.started_at or datetime.min,
+            run.run_id,
+        ),
+        reverse=True,
+    )
+    suites.sort(
+        key=lambda suite: (
+            suite.started_at is None,
+            suite.started_at or datetime.min,
+            suite.suite_id,
+        ),
+        reverse=True,
+    )
+
+    standalone_runs = [run for run in runs if run.suite_id is None]
+    run_by_id = {run.run_id: run for run in runs}
+    return OutputIndexData(
+        output_dir=output_dir,
+        suites=suites,
+        runs=runs,
+        standalone_runs=standalone_runs,
+        run_by_id=run_by_id,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -234,6 +486,8 @@ def load_run(run_dir: str | Path) -> RunData:
         cfg_path = run_dir / "config.json"
     with open(cfg_path) as f:
         config = json.load(f)
+
+    dataset_stats = _load_dataset_stats(run_dir)
 
     wandb_dir = run_dir / "wandb"
 
@@ -314,6 +568,7 @@ def load_run(run_dir: str | Path) -> RunData:
         target_function=summary["target_function"],
         backend=summary.get("backend", "mlp"),
         config=config,
+        dataset_stats=dataset_stats,
         best_trial_id=summary.get("sweep", {}).get("best_trial_id"),
         trials=trials,
         varied_hparam_keys=_detect_varied_keys(trials),

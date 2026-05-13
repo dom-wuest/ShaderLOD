@@ -36,6 +36,17 @@ Development setup, tooling, commit conventions, formatting and more are document
 ## Documentation
 For detailed examples, see [docs/samples.md](docs/samples.md).
 
+## Visualization
+To browse every run in an output directory, use:
+```bash
+uv run visualization/run_index_dashboard.py output/
+```
+
+To inspect a single run in detail, use the existing trial dashboard:
+```bash
+uv run visualization/sweep_dashboard.py output/Xds3zN_sdSphere_2026-05-13_125242
+```
+
 ## Shadertoys
 To use Shadertoys in this project, the need to be cross-compiled from GLSL to Slang. We provide a `convert_shadertoy.py` script to do this, see [docs/convert_shadertoys.md](docs/convert_shadertoys.md)
 

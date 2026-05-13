@@ -327,7 +327,7 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
         {"name": "error_mean", "id": "error_mean"},
         {"name": "speedup", "id": "speedup"},
         {
-            "name": "W&B name",
+            "name": "W&B run",
             "id": "wb_name",
             "type": "text",
             "presentation": "markdown",
@@ -350,7 +350,7 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
         row["speedup"] = _fmt_ratio(trial.speedup_ratio)
         if trial.wandb_run_name and wandb_run_url_base:
             row["wb_name"] = (
-                f"[{trial.wandb_run_name}]({wandb_run_url_base}/{trial.trial_id})"
+                f"[↗ {trial.wandb_run_name}]({wandb_run_url_base}/{trial.trial_id})"
             )
         else:
             row["wb_name"] = trial.wandb_run_name or "—"
