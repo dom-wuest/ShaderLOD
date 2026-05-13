@@ -215,7 +215,8 @@ run that was created for it.
 output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 ├── run.log                     # full Logger output (file mirror of console)
 ├── config.json                 # verbatim copy of the input config
-├── resolved_config.json        # config after defaults are applied
+├── resolved_config.json        # config after defaults are applied (+ evaluation.trajectory_samples)
+├── trajectory.json             # fully resolved evaluation trajectory samples
 ├── shaders/
 │   ├── <id>_collect.slang             # data-collection variant (used by stage 5)
 │   ├── <id>_infer.slang               # MLP inference variant
@@ -245,6 +246,32 @@ output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 Each trial folder is named after its W&B run id, so `ls
 sweep/trials/` lines up 1:1 with the run list in the W&B UI.
 
+## Replay Trial Videos
+
+Render a persisted trial along the evaluation trajectory. By default the
+replay resolution uses `evaluation.correctness_resolution` from the run's
+`resolved_config.json`; override either dimension with CLI flags if you want a
+different video size.
+
+```bash
+uv run visualization/render_video.py output/<run-id>
+```
+
+Optional flags:
+
+```bash
+uv run visualization/render_video.py output/<run-id> --trial-id <trial-id> --fps 15 --width 1024 --height 1024
+```
+
+Video output defaults to `<run>/generated/video.mp4` (H.264 via `libx264`).
+The replay renders a 3-panel comparison in this order: reference, inference,
+and an error heatmap. The error panel currently supports squared and absolute
+error, and its transform is implemented as a small pluggable pipeline so flip
+or other modes can be added later.
+
+The replay loads the canonical shader config from `slangtoys/<shader-id>/shader.json`,
+so canonical rendering is available for future side-by-side and error-video tooling.
+
 ## Adding a new surrogate backend
 
 1. Create `src/pipeline/<name>_stage.py` exporting a class that
@@ -273,6 +300,25 @@ sweep/trials/` lines up 1:1 with the run list in the W&B UI.
 The `SurrogateContext` already exposes the dataset payload, the device,
 the run paths, the shader config and the inference shader path — most
 backends should not need anything else from the orchestrator.
+
+### Adding A New Backend To Video Replay
+
+Video replay uses a separate loader registry in `src/visualization/surrogates.py`.
+To support a new backend:
+
+1. Implement `LoadedSurrogate.attach(renderer)` for the backend artifact.
+2. Add a loader function that reads trial files and returns that object.
+3. Register it with:
+
+```python
+register_surrogate_loader("my-backend", _load_my_backend)
+```
+
+No CLI changes are required once the loader is registered.
+
+The frame compositor itself lives in `src/renderer/VideoRenderer.py` so future
+replay modes can reuse the same rendering and encoding utilities outside the
+CLI.
 
 ## Reproducibility
 
