@@ -2,7 +2,7 @@
 
 Usage:
     uv run python visualization/run_index_dashboard.py output/
-    uv run python visualization/run_index_dashboard.py output/Xds3zN_sdSphere_2026-05-13_125242
+    uv run python visualization/run_index_dashboard.py output/runs/Xds3zN_sdSphere_2026-05-13_125242_a1b2
     uv run python visualization/run_index_dashboard.py output/ --port 8051
 """
 
@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import Any, cast
 
 import plotly.graph_objects as go
-from dash import ALL, Dash, Input, Output, State, ctx, dash_table, dcc, html
+from dash import ALL, Dash, Input, Output, State, ctx, dash_table, dcc, html, no_update
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from loader import OutputIndexData, RunIndexData, load_output_index  # noqa: E402
 from loader import RunData  # noqa: E402
 from sweep_dashboard import (  # noqa: E402
@@ -32,6 +33,18 @@ from sweep_dashboard import (  # noqa: E402
     _make_training_figure,
     _styles_with_selection,
 )
+
+try:
+    from sync.orchestrator import RunSyncOrchestrator, SyncError  # type: ignore[import]
+
+    _SYNC_AVAILABLE = True
+except ImportError:
+    _SYNC_AVAILABLE = False
+    RunSyncOrchestrator = None  # type: ignore[assignment,misc]
+    SyncError = Exception  # type: ignore[assignment,misc]
+
+# Module-level orchestrator — set once in build_app(), used in callbacks.
+_orchestrator: Any = None
 
 
 _BACKEND_BADGES = {
@@ -115,6 +128,22 @@ def _action_button_style(*, accent: str = "#fff") -> dict[str, str]:
     }
 
 
+def _remote_badge() -> html.Span:
+    return html.Span(
+        "☁ Remote",
+        style={
+            "display": "inline-flex",
+            "alignItems": "center",
+            "padding": "3px 10px",
+            "borderRadius": "999px",
+            "fontSize": "12px",
+            "fontWeight": "700",
+            "background": "#e0f2fe",
+            "color": "#0369a1",
+        },
+    )
+
+
 def _backend_badge(backend: str) -> html.Span:
     meta = _BACKEND_BADGES.get(
         backend.lower(),
@@ -142,7 +171,10 @@ def _backend_badge(backend: str) -> html.Span:
 
 
 def _relative_run_path(run_dir: Path) -> str:
-    return f"output/{run_dir.name}"
+    try:
+        return str(run_dir.relative_to(Path.cwd()))
+    except ValueError:
+        return str(run_dir)
 
 
 def _open_run_folder(run_dir: Path) -> None:
@@ -709,6 +741,7 @@ def _placeholder_figure(message: str) -> go.Figure:
 
 
 def _run_row(run: RunIndexData) -> dict:
+    is_success = run.status == "success"
     return {
         "run_path": str(run.run_dir),
         "shader_id": run.shader_id,
@@ -717,11 +750,10 @@ def _run_row(run: RunIndexData) -> dict:
         "suite_id": run.suite_id or "—",
         "total_duration_s": _fmt_duration(run.total_duration_s),
         "status": _fmt_status(run.status),
-        "mse_mean": _fmt_sci(run.mse_mean) if run.status == "success" else "—",
-        "speedup_mean": _fmt_ratio(run.speedup_ratio_mean)
-        if run.status == "success"
-        else "—",
+        "mse_mean": _fmt_sci(run.mse_mean) if is_success else "—",
+        "speedup_mean": _fmt_ratio(run.speedup_ratio_mean) if is_success else "—",
         "backend": run.backend,
+        "is_local": run.is_local,
     }
 
 
@@ -774,6 +806,12 @@ def _make_run_table(table_id: Any, rows: list[dict]) -> dash_table.DataTable:
                 {
                     "if": {"filter_query": '{status} = "Success"'},
                     "backgroundColor": "#f7fff7",
+                },
+                {
+                    "if": {"filter_query": '{status} = "Remote"'},
+                    "backgroundColor": "#f0f9ff",
+                    "color": "#0369a1",
+                    "fontStyle": "italic",
                 },
             ],
         ),
@@ -898,6 +936,42 @@ def _build_run_sections(index: OutputIndexData) -> list:
     return children
 
 
+def _remote_run_placeholder(run_path: str) -> list:
+    run_id = Path(run_path).name
+    download_btn = html.Button(
+        "☁ Download & view",
+        id="download-run-btn",
+        n_clicks=0,
+        **{"data-run-path": run_path},
+        style={
+            **_action_button_style(accent="#e0f2fe"),
+            "color": "#0369a1",
+            "border": "1px solid #7dd3fc",
+        },
+    )
+    return [
+        html.Div(
+            [
+                html.Span(run_id, style={"fontSize": "22px", "fontWeight": "800"}),
+                _remote_badge(),
+            ],
+            style={"display": "flex", "alignItems": "center", "gap": "10px"},
+        ),
+        html.Div(
+            "This run is stored in B2 and has not been downloaded yet.",
+            style={"color": "#555", "fontSize": "13px", "marginTop": "6px"},
+        ),
+        html.Div(
+            [download_btn],
+            style={"display": "flex", "gap": "8px", "marginTop": "10px"},
+        ),
+        html.Div(
+            id="download-status-msg",
+            style={"color": "#b91c1c", "fontSize": "12px", "marginTop": "6px"},
+        ),
+    ]
+
+
 def _detail_layout(run_path: str | None):
     if not run_path:
         return (
@@ -911,6 +985,22 @@ def _detail_layout(run_path: str | None):
             [],
             _placeholder_figure("Select a run to inspect it here"),
             _placeholder_figure("Select a run to inspect it here"),
+            _image_panel_children(None),
+        )
+
+    # Remote-only run: summary.json not present locally yet.
+    if not (Path(run_path) / "summary.json").exists():
+        return (
+            {"display": "none"},
+            {"display": "block"},
+            {"display": "none"},
+            html.Div(_remote_run_placeholder(run_path), style={"alignSelf": "center"}),
+            [],
+            [],
+            [],
+            [],
+            _placeholder_figure("Download run to inspect it"),
+            _placeholder_figure("Download run to inspect it"),
             _image_panel_children(None),
         )
 
@@ -935,8 +1025,14 @@ def _detail_layout(run_path: str | None):
     )
 
 
-def build_app(output_dir: Path, initial_run_dir: Path | None = None) -> Dash:
-    index = load_output_index(output_dir)
+def build_app(
+    output_dir: Path,
+    initial_run_dir: Path | None = None,
+    orchestrator: Any = None,
+) -> Dash:
+    global _orchestrator
+    _orchestrator = orchestrator
+    index = load_output_index(output_dir, orchestrator=orchestrator)
     initial_run_path = str(initial_run_dir) if initial_run_dir is not None else None
 
     app = Dash(__name__, title="Output run browser")
@@ -945,6 +1041,7 @@ def build_app(output_dir: Path, initial_run_dir: Path | None = None) -> Dash:
             dcc.Store(id="selected-run-store", data=initial_run_path),
             dcc.Store(id="detail-selection-store", data=None),
             dcc.Store(id="detail-action-store", data=None),
+            dcc.Store(id="download-complete-store", data=0),
             html.Div(
                 [
                     html.H2(
@@ -1224,12 +1321,21 @@ def build_app(output_dir: Path, initial_run_dir: Path | None = None) -> Dash:
         Output("detail-trial-table", "style_data_conditional"),
         Input("detail-selection-store", "data"),
         Input("selected-run-store", "data"),
+        Input("download-complete-store", "data"),
     )
-    def render_detail_selection(selected_row, run_path):
+    def render_detail_selection(selected_row, run_path, _download_trigger):
         if not run_path:
             return (
                 _placeholder_figure("Select a run to inspect it here"),
                 _placeholder_figure("Select a run to inspect it here"),
+                _image_panel_children(None),
+                [],
+            )
+
+        if not (Path(run_path) / "summary.json").exists():
+            return (
+                _placeholder_figure("Download run to inspect it"),
+                _placeholder_figure("Download run to inspect it"),
                 _image_panel_children(None),
                 [],
             )
@@ -1251,6 +1357,25 @@ def build_app(output_dir: Path, initial_run_dir: Path | None = None) -> Dash:
             styles,
         )
 
+    @app.callback(
+        Output("download-complete-store", "data"),
+        Output("selected-run-store", "data", allow_duplicate=True),
+        Input("download-run-btn", "n_clicks"),
+        State("selected-run-store", "data"),
+        State("download-complete-store", "data"),
+        prevent_initial_call=True,
+    )
+    def download_remote_run(n_clicks, run_path, current_counter):
+        if not n_clicks or not run_path or _orchestrator is None:
+            return no_update, no_update
+        run_id = Path(run_path).name
+        try:
+            _orchestrator.ensure_run_local(run_id)
+        except Exception:
+            return no_update, no_update
+        # Increment counter to trigger re-render, and re-set run_path to re-trigger detail.
+        return (current_counter or 0) + 1, run_path
+
     return app
 
 
@@ -1267,22 +1392,34 @@ def main() -> None:
 
     run_path = Path(args.run_path)
     if (run_path / "summary.json").exists():
-        output_dir = run_path.parent
+        output_dir = run_path.parent.parent  # output/runs/<id> → output/
         initial_run_dir = run_path
     else:
         output_dir = run_path
         initial_run_dir = None
 
-    index = load_output_index(output_dir)
+    # Try to create a sync orchestrator from environment variables.
+    orchestrator = None
+    if _SYNC_AVAILABLE:
+        try:
+            orchestrator = RunSyncOrchestrator.try_create(output_dir)  # type: ignore[union-attr]
+            if orchestrator is not None:
+                print("[sync] B2 orchestrator active — remote runs will be listed.")
+        except Exception:
+            pass
+
+    index = load_output_index(output_dir, orchestrator=orchestrator)
     print(f"Output dir : {index.output_dir}")
-    print(f"Runs found : {len(index.runs)}")
+    local_count = sum(1 for r in index.runs if r.is_local)
+    remote_count = sum(1 for r in index.runs if not r.is_local)
+    print(f"Runs found : {local_count} local, {remote_count} remote-only")
     if initial_run_dir is not None:
         print(f"Initial run : {initial_run_dir.name}")
 
-    if initial_run_dir is not None:
+    if initial_run_dir is not None and (initial_run_dir / "summary.json").exists():
         _get_run(str(initial_run_dir))
 
-    app = build_app(output_dir, initial_run_dir)
+    app = build_app(output_dir, initial_run_dir, orchestrator=orchestrator)
     print(f"Serving at http://{args.host}:{args.port}")
     app.run(host=args.host, port=args.port, debug=args.debug)
 

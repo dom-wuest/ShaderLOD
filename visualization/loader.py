@@ -2,17 +2,28 @@
 
 Usage:
     from visualization.loader import load_run
-    run = load_run("output/Xds3zN_2026-05-06_132443")
+    run = load_run("output/runs/Xds3zN_diffuse_2026-05-06_132443_a1b2")
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+# Optional sync support (zero mandatory dependency — module may not be installed)
+try:
+    sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+    from sync.orchestrator import RunSyncOrchestrator  # type: ignore[import]
+
+    _SYNC_AVAILABLE = True
+except ImportError:
+    _SYNC_AVAILABLE = False
+    RunSyncOrchestrator = None  # type: ignore[assignment,misc]
 
 
 @dataclass
@@ -95,6 +106,7 @@ class RunData:
 class SuiteIndexData:
     suite_id: str
     suite_dir: Path
+    name: str
     started_at: datetime | None
     duration_s: float | None
     input_configs: list[str]
@@ -119,6 +131,7 @@ class RunIndexData:
     speedup_ratio_mean: float | None
     best_trial_id: str | None
     suite_id: str | None
+    is_local: bool = True  # False for remote-only runs not yet downloaded
 
     @property
     def started_at_label(self) -> str:
@@ -134,7 +147,7 @@ class OutputIndexData:
     run_by_id: dict[str, RunIndexData]
 
 
-_RUN_TIMESTAMP_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|\d{8})_(?P<time>\d{6})$")
+_RUN_TIMESTAMP_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|\d{8})_(?P<time>\d{6})")
 
 
 # ---------------------------------------------------------------------------
@@ -170,8 +183,6 @@ def _load_wandb_history(wandb_dir: Path, trial_id: str) -> TrainingHistory | Non
             try:
                 raw = store.scan_record()
             except (IndexError, AssertionError):
-                # Corrupted or truncated .wandb file (e.g. trial still running);
-                # return whatever history was collected so far.
                 break
             if raw is None:
                 break
@@ -183,7 +194,6 @@ def _load_wandb_history(wandb_dir: Path, trial_id: str) -> TrainingHistory | Non
                 continue
             if rec.WhichOneof("record_type") != "history":
                 continue
-            # nested_key is a repeated field (list); value_json is already numeric.
             items = {
                 i.nested_key[0]: i.value_json for i in rec.history.item if i.nested_key
             }
@@ -220,7 +230,7 @@ def _read_wandb_run_meta(wandb_dir: Path, trial_id: str) -> dict[str, str]:
     store.open_for_scan(str(wandb_files[0]))
     result: dict[str, str] = {}
     try:
-        for _ in range(100):  # the run record appears near the beginning
+        for _ in range(100):
             try:
                 raw = store.scan_record()
             except (IndexError, AssertionError):
@@ -245,10 +255,7 @@ def _read_wandb_run_meta(wandb_dir: Path, trial_id: str) -> dict[str, str]:
 
 
 def _fetch_wandb_run_names(entity: str, project: str, sweep_id: str) -> dict[str, str]:
-    """Return {run_id: display_name} for all runs in the W&B sweep.
-
-    Fails silently (returns empty dict) if offline or credentials are missing.
-    """
+    """Return {run_id: display_name} for all runs in the W&B sweep."""
     try:
         import wandb  # type: ignore[import]
 
@@ -355,22 +362,48 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         mse_mean=best_trial.get("mse_mean") if best_trial else None,
         speedup_ratio_mean=best_trial.get("speedup_ratio_mean") if best_trial else None,
         best_trial_id=best_trial_id,
+        suite_id=summary.get("suite_id"),
+        is_local=True,
+    )
+
+
+def _run_index_from_remote(meta: Any, local_run_dir: Path) -> RunIndexData:
+    """Build a lightweight RunIndexData for a remote-only run (not yet downloaded)."""
+    run_id = meta.run_id
+    started_at = _parse_datetime(run_id) or meta.last_modified
+    return RunIndexData(
+        run_id=run_id,
+        run_dir=local_run_dir,
+        shader_id="—",
+        target_function="—",
+        backend="—",
+        started_at=started_at,
+        total_duration_s=None,
+        status="remote",
+        mse_mean=None,
+        speedup_ratio_mean=None,
+        best_trial_id=None,
         suite_id=None,
+        is_local=False,
     )
 
 
 def _suite_index_from_summary(
     suite_dir: Path, summary: dict[str, Any]
 ) -> SuiteIndexData:
-    run_ids = [
-        run.get("run_id")
-        for run in summary.get("runs", [])
-        if isinstance(run, dict) and run.get("run_id")
-    ]
+    # Prefer the explicit run_ids list; fall back to extracting from runs[].
+    run_ids = list(summary.get("run_ids") or [])
+    if not run_ids:
+        run_ids = [
+            run.get("run_id")
+            for run in summary.get("runs", [])
+            if isinstance(run, dict) and run.get("run_id")
+        ]
 
     return SuiteIndexData(
         suite_id=summary.get("suite_id", suite_dir.name),
         suite_dir=suite_dir,
+        name=summary.get("name", suite_dir.name),
         started_at=_parse_datetime(summary.get("started_at") or suite_dir.name),
         duration_s=summary.get("duration_s"),
         input_configs=list(summary.get("input_configs", []) or []),
@@ -382,57 +415,75 @@ def _suite_index_from_summary(
     )
 
 
-def load_output_index(output_dir: str | Path) -> OutputIndexData:
+def load_output_index(
+    output_dir: str | Path,
+    orchestrator: Any = None,  # RunSyncOrchestrator | None
+) -> OutputIndexData:
     """Discover every run summary under an output directory.
 
-    This scans for run folders with summary.json as well as suite_*/suite-*
-    folders with suite_summary.json, then associates runs with their suite when
-    suite metadata is available.
+    Scans ``output_dir/runs/`` for run summaries and ``output_dir/suites/``
+    for suite manifests.  If *orchestrator* is provided, remote-only runs from
+    B2 are merged into the index with ``is_local=False``.
     """
     output_dir = Path(output_dir)
+    runs_dir = output_dir / "runs"
+    suites_dir = output_dir / "suites"
 
+    # ── Suites ───────────────────────────────────────────────────────────────
     suites: list[SuiteIndexData] = []
     suite_by_run_id: dict[str, str] = {}
 
-    for suite_dir in sorted(output_dir.iterdir()):
-        if not suite_dir.is_dir():
-            continue
-        if not (
-            suite_dir.name.startswith("suite_") or suite_dir.name.startswith("suite-")
-        ):
-            continue
+    if suites_dir.exists():
+        for suite_dir in sorted(suites_dir.iterdir()):
+            if not suite_dir.is_dir():
+                continue
+            suite_summary_path = suite_dir / "suite_summary.json"
+            if not suite_summary_path.exists():
+                continue
+            try:
+                with open(suite_summary_path) as f:
+                    summary = json.load(f)
+                suite = _suite_index_from_summary(suite_dir, summary)
+                suites.append(suite)
+                for run_id in suite.run_ids:
+                    suite_by_run_id.setdefault(run_id, suite.suite_id)
+            except Exception:
+                pass
 
-        suite_summary_path = suite_dir / "suite_summary.json"
-        if not suite_summary_path.exists():
-            continue
-
-        with open(suite_summary_path) as f:
-            summary = json.load(f)
-
-        suite = _suite_index_from_summary(suite_dir, summary)
-        suites.append(suite)
-        for run_id in suite.run_ids:
-            suite_by_run_id.setdefault(run_id, suite.suite_id)
-
-    run_summaries: list[Path] = []
-    for summary_path in output_dir.rglob("summary.json"):
-        if summary_path.name != "summary.json":
-            continue
-        if summary_path.parent.name.startswith(
-            "suite_"
-        ) or summary_path.parent.name.startswith("suite-"):
-            continue
-        run_summaries.append(summary_path)
-
+    # ── Local runs ───────────────────────────────────────────────────────────
     runs: list[RunIndexData] = []
-    for summary_path in sorted(run_summaries):
-        with open(summary_path) as f:
-            summary = json.load(f)
+    local_run_ids: set[str] = set()
 
-        run = _run_index_from_summary(summary_path.parent, summary)
-        run.suite_id = suite_by_run_id.get(run.run_id)
-        runs.append(run)
+    if runs_dir.exists():
+        for summary_path in sorted(runs_dir.glob("*/summary.json")):
+            run_dir = summary_path.parent
+            # Skip nested summaries (e.g. sweep/trials/trial_X/summary.json)
+            if run_dir.parent != runs_dir:
+                continue
+            try:
+                with open(summary_path) as f:
+                    summary = json.load(f)
+                run = _run_index_from_summary(run_dir, summary)
+                run.suite_id = suite_by_run_id.get(run.run_id, run.suite_id)
+                runs.append(run)
+                local_run_ids.add(run.run_id)
+            except Exception:
+                pass
 
+    # ── Remote-only runs ─────────────────────────────────────────────────────
+    if orchestrator is not None:
+        try:
+            remote_metas = orchestrator.list_remote_runs()
+        except Exception:
+            remote_metas = []
+
+        for meta in remote_metas:
+            if meta.run_id in local_run_ids:
+                continue  # already have it locally
+            remote_entry = _run_index_from_remote(meta, runs_dir / meta.run_id)
+            runs.append(remote_entry)
+
+    # ── Sort ─────────────────────────────────────────────────────────────────
     runs.sort(
         key=lambda run: (
             run.started_at is None,
@@ -471,7 +522,7 @@ def load_run(run_dir: str | Path) -> RunData:
 
     Args:
         run_dir: Path to the run output directory
-                 (e.g. ``output/Xds3zN_2026-05-06_132443``).
+                 (e.g. ``output/runs/Xds3zN_diffuse_2026-05-06_132443_a1b2``).
 
     Returns:
         :class:`RunData` with all trials populated.

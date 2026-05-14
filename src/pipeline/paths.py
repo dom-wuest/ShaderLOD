@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import re
+import secrets
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+
+def _sanitize_name(name: str) -> str:
+    safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_")
+    return safe or "batch"
 
 
 @dataclass
@@ -13,7 +20,7 @@ class RunPaths:
 
     Layout:
 
-        output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
+        output/runs/<shader-id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/
             run.log
             config.json                  (verbatim user input)
             resolved_config.json         (after defaults)
@@ -71,9 +78,11 @@ class RunPaths:
 def build_run_paths(
     output_root: Path | str, shader_id: str, target_function: str
 ) -> RunPaths:
-    """Return a fresh :class:`RunPaths` for a unique ``<id>_<target_function>_<ts>`` directory."""
+    """Return a fresh :class:`RunPaths` with a unique ``runs/<id>_<target>_<ts>_<hex4>`` directory."""
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    return RunPaths(root=Path(output_root) / f"{shader_id}_{target_function}_{ts}")
+    suffix = secrets.token_hex(2)
+    run_id = f"{shader_id}_{target_function}_{ts}_{suffix}"
+    return RunPaths(root=Path(output_root) / "runs" / run_id)
 
 
 @dataclass
@@ -82,9 +91,9 @@ class SuitePaths:
 
     Layout:
 
-        output/suite_<YYYY-MM-DD_HHMMSS>/
+        output/suites/suite_<name>_<YYYY-MM-DD_HHMMSS>/
             suite.log              (plain-text run log)
-            suite_summary.json     (structured outcomes + function analyses)
+            suite_summary.json     (structured outcomes + run_ids)
             configs/               (copies of all input configs)
     """
 
@@ -93,6 +102,12 @@ class SuitePaths:
     @property
     def suite_id(self) -> str:
         return self.root.name
+
+    @property
+    def name(self) -> str:
+        """Extract the human-readable name from the suite folder name."""
+        match = re.match(r"suite_(.+)_\d{4}-\d{2}-\d{2}_\d{6}$", self.root.name)
+        return match.group(1) if match else self.root.name
 
     @property
     def log_file(self) -> Path:
@@ -111,7 +126,8 @@ class SuitePaths:
         self.configs_dir.mkdir(exist_ok=True)
 
 
-def build_suite_paths(output_root: Path | str) -> SuitePaths:
-    """Return a fresh :class:`SuitePaths` for a unique ``suite_<ts>`` directory."""
+def build_suite_paths(output_root: Path | str, name: str = "batch") -> SuitePaths:
+    """Return a fresh :class:`SuitePaths` for a ``suites/suite_<name>_<ts>`` directory."""
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    return SuitePaths(root=Path(output_root) / f"suite_{ts}")
+    safe_name = _sanitize_name(name)
+    return SuitePaths(root=Path(output_root) / "suites" / f"suite_{safe_name}_{ts}")

@@ -184,6 +184,14 @@ class EvaluationConfig:
 
 
 @dataclass
+class SyncConfig:
+    """Optional B2 cloud sync settings.  Run upload is enabled by default; dataset upload is not."""
+
+    enabled: bool = True
+    upload_dataset: bool = False
+
+
+@dataclass
 class PipelineConfig:
     shader_id: str
     # str → single target; list[str] → run each; None → auto-discover all suitable functions
@@ -194,6 +202,7 @@ class PipelineConfig:
     dataset_path: Optional[str] = None  # absolute or relative .npz to reuse
     optimization: OptimizationConfig = field(default_factory=OptimizationConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
+    sync: SyncConfig = field(default_factory=SyncConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +434,15 @@ def load_config(path: Path | str) -> PipelineConfig:
     if not isinstance(optimization_raw, dict):
         raise PipelineError("Config must include an 'optimization' section.")
 
+    sync_raw = raw.get("sync")
+    if isinstance(sync_raw, dict):
+        sync = SyncConfig(
+            enabled=bool(sync_raw.get("enabled", True)),
+            upload_dataset=bool(sync_raw.get("upload_dataset", False)),
+        )
+    else:
+        sync = SyncConfig()
+
     return PipelineConfig(
         shader_id=str(raw["shader_id"]),
         target_function=target_function,
@@ -434,6 +452,7 @@ def load_config(path: Path | str) -> PipelineConfig:
         dataset_path=raw.get("dataset_path"),
         optimization=_build_optimization(optimization_raw),
         evaluation=_build_evaluation(raw.get("evaluation", {})),
+        sync=sync,
     )
 
 
