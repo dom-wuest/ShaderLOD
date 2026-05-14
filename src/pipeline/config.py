@@ -16,6 +16,27 @@ from .errors import PipelineError
 
 
 # ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+VALID_LOSS_NAMES: frozenset[str] = frozenset(
+    ["L1", "L1Relative", "MAPE", "SMAPE", "L2", "L2Relative"]
+)
+
+VALID_OBJECTIVE_NAMES: frozenset[str] = frozenset(
+    [
+        "mse_mean",
+        "speedup_over_error",
+        "speedup_log_error",
+        "log_speedup_scaled",
+        "log_speedup_psnr",
+        "clamped_speedup_log_error",
+        "speedup_minus1_log_error",
+    ]
+)
+
+
+# ---------------------------------------------------------------------------
 # Section dataclasses
 # ---------------------------------------------------------------------------
 
@@ -75,16 +96,41 @@ class SweepConfig:
 
     ``parameters`` follows the W&B sweep schema verbatim, e.g.
     ``{"hidden_width": {"values": [16, 32, 64]}}``.
+
+    Note: ``metric`` is ignored at runtime — the pipeline always derives the
+    W&B sweep metric from ``OptimizationConfig.objective``.
     """
 
     method: str = "bayes"
     metric: dict[str, Any] = field(
-        default_factory=lambda: {"goal": "minimize", "name": "eval/error_mean"}
+        default_factory=lambda: {"goal": "minimize", "name": "eval/mse_mean"}
     )
     parameters: dict[str, Any] = field(default_factory=dict)
     count: int = 1
     sweep_id: Optional[str] = None  # attach to existing sweep when set
     early_terminate: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class EfficiencyObjectiveConfig:
+    """Sweep optimisation objective combining quality (MSE) and speed (speedup).
+
+    ``name`` selects the formula; ``k`` is the scale factor used only by
+    ``log_speedup_scaled``.  All log-based formulas use log10.
+
+    Valid names and their formulas (all maximised except ``mse_mean``):
+
+    * ``mse_mean``              — minimise MSE directly (default)
+    * ``speedup_over_error``    — speedup / mse
+    * ``speedup_log_error``     — speedup * −log10(mse)
+    * ``log_speedup_scaled``    — log10(speedup) / (1 + k·mse)
+    * ``log_speedup_psnr``      — log10(speedup) · PSNR
+    * ``clamped_speedup_log_error`` — max(speedup−1, 0) · −log10(mse)
+    * ``speedup_minus1_log_error``  — (speedup−1) · −log10(mse)
+    """
+
+    name: str = "mse_mean"
+    k: float = 50.0
 
 
 @dataclass
@@ -109,6 +155,9 @@ class OptimizationConfig:
     sweep: SweepConfig = field(default_factory=SweepConfig)
     model_defaults: ModelDefaults = field(default_factory=ModelDefaults)
     lut_defaults: LUTDefaults = field(default_factory=LUTDefaults)
+    objective: EfficiencyObjectiveConfig = field(
+        default_factory=EfficiencyObjectiveConfig
+    )
 
 
 @dataclass
@@ -198,6 +247,26 @@ def _build_early_stop(d: dict[str, Any]) -> EarlyStoppingConfig:
     )
 
 
+def _validate_loss(name: str) -> str:
+    if name not in VALID_LOSS_NAMES:
+        raise PipelineError(
+            f"Unknown loss '{name}'. Valid values: {sorted(VALID_LOSS_NAMES)}"
+        )
+    return name
+
+
+def _build_objective(d: dict[str, Any]) -> EfficiencyObjectiveConfig:
+    name = str(d.get("name", "mse_mean"))
+    if name not in VALID_OBJECTIVE_NAMES:
+        raise PipelineError(
+            f"Unknown objective '{name}'. Valid values: {sorted(VALID_OBJECTIVE_NAMES)}"
+        )
+    return EfficiencyObjectiveConfig(
+        name=name,
+        k=float(d.get("k", 50.0)),
+    )
+
+
 def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
     return ModelDefaults(
         dtype=str(d.get("dtype", "float16")),
@@ -211,7 +280,7 @@ def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
         batch_size=int(d.get("batch_size", 4096)),
         max_iterations=int(d.get("max_iterations", 3_000_000)),
         early_stopping=_build_early_stop(d.get("early_stopping", {})),
-        loss=str(d.get("loss", "L2Relative")),
+        loss=_validate_loss(str(d.get("loss", "L2Relative"))),
         shuffle_training_samples=bool(d.get("shuffle_training_samples", True)),
     )
 
@@ -219,7 +288,7 @@ def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
 def _build_sweep(d: dict[str, Any]) -> SweepConfig:
     return SweepConfig(
         method=str(d.get("method", "bayes")),
-        metric=dict(d.get("metric", {"goal": "minimize", "name": "eval/error_mean"})),
+        metric=dict(d.get("metric", {"goal": "minimize", "name": "eval/mse_mean"})),
         parameters=dict(d.get("parameters", {})),
         count=int(d.get("count", 1)),
         sweep_id=d.get("sweep_id"),
@@ -264,6 +333,7 @@ def _build_optimization(d: dict[str, Any]) -> OptimizationConfig:
         sweep=_build_sweep(d.get("sweep", {})),
         model_defaults=_build_defaults(d.get("model_defaults", {})),
         lut_defaults=_build_lut_defaults(d.get("lut_defaults", {})),
+        objective=_build_objective(d.get("objective", {})),
     )
 
 

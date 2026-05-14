@@ -46,6 +46,7 @@ from training_loop.training import (
 )
 
 from .config import EarlyStoppingConfig, ModelDefaults, PipelineConfig
+from .efficiency import compute_efficiency_score, sweep_metric_for_objective
 from .dataset_stage import DatasetPayload
 from .errors import TrialFailure
 from .evaluation_stage import run_evaluation
@@ -250,7 +251,9 @@ class MLPStage:
             else:
                 sweep_definition = {
                     "method": sweep_cfg.method,
-                    "metric": dict(sweep_cfg.metric),
+                    "metric": sweep_metric_for_objective(
+                        ctx.config.optimization.objective.name
+                    ),
                     "parameters": dict(sweep_cfg.parameters),
                 }
                 if sweep_cfg.early_terminate:
@@ -285,9 +288,7 @@ class MLPStage:
         best = (
             min(
                 succeeded,
-                key=lambda o: (
-                    o.error_mean if o.error_mean is not None else float("inf")
-                ),
+                key=lambda o: o.mse_mean if o.mse_mean is not None else float("inf"),
             )
             if succeeded
             else None
@@ -419,8 +420,18 @@ def _run_trial(
             eval_run_name=run.id,
         )
 
-        run.summary["eval/error_mean"] = float(eval_result.error_mean)
-        run.summary["eval/error_std"] = float(eval_result.error_std)
+        objective = pipeline_cfg.optimization.objective
+        efficiency_score = compute_efficiency_score(
+            mse_mean=float(eval_result.mse_mean),
+            speedup_ratio=float(eval_result.speedup_ratio),
+            objective_name=objective.name,
+            k=objective.k,
+        )
+        if objective.name != "mse_mean":
+            run.summary[f"eval/efficiency/{objective.name}"] = efficiency_score
+
+        run.summary["eval/mse_mean"] = float(eval_result.mse_mean)
+        run.summary["eval/mse_std"] = float(eval_result.mse_std)
         run.summary["eval/speedup_ratio"] = float(eval_result.speedup_ratio)
         run.summary["perf/reference/time_ms_mean"] = float(
             eval_result.reference_time_ms_mean
@@ -432,12 +443,12 @@ def _run_trial(
         outcome = TrialOutcome(
             trial_id=run.id,
             status="succeeded",
-            error_mean=float(eval_result.error_mean),
+            mse_mean=float(eval_result.mse_mean),
             speedup_ratio_mean=float(eval_result.speedup_ratio),
             extra={"finish_reason": train_result.finish_reason},
         )
         logger.info(
-            f"[trial {run.id}] succeeded — error_mean={outcome.error_mean:.6g}",
+            f"[trial {run.id}] succeeded — mse_mean={outcome.mse_mean:.6g}",
             category=LogCategory.TRAINING,
         )
         return outcome
@@ -456,7 +467,7 @@ def _run_trial(
         return TrialOutcome(
             trial_id=run.id,
             status="failed",
-            error_mean=None,
+            mse_mean=None,
             extra={"error": message},
         )
     finally:

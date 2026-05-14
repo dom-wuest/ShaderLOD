@@ -48,7 +48,7 @@ class TrialOutcome:
 
     trial_id: str
     status: str  # "succeeded" | "failed"
-    error_mean: float | None = None
+    mse_mean: float | None = None
     speedup_ratio_mean: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 

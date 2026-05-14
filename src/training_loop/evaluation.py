@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, cast
@@ -25,11 +26,11 @@ class _StepPerf:
 class EvaluationResult:
     metric_name: str
     num_trajectory_steps: int
-    # Correctness — trajectory-level aggregates of per-step errors
-    error_mean: float
-    error_std: float
-    error_min: float
-    error_max: float
+    # Correctness — trajectory-level aggregates of per-step MSE
+    mse_mean: float
+    mse_std: float
+    mse_min: float
+    mse_max: float
     # Performance — trajectory-level aggregates of per-step timing means
     measurement_frames_per_step: int
     reference_time_ms_mean: float
@@ -154,7 +155,7 @@ def _evaluate_correctness(
 
         entry: dict[str, Any] = {
             "correctness/step": step_idx + 1,
-            "correctness/error": error,
+            "correctness/mse": error,
         }
         run.log(entry)
         errors.append(error)
@@ -265,10 +266,10 @@ def evaluate_renderer_pair(
     total_duration_s = time.perf_counter() - start
 
     errors_arr = np.asarray(errors, dtype=np.float64)
-    error_mean = float(np.mean(errors_arr))
-    error_std = float(np.std(errors_arr))
-    error_min = float(np.min(errors_arr))
-    error_max = float(np.max(errors_arr))
+    mse_mean = float(np.mean(errors_arr))
+    mse_std = float(np.std(errors_arr))
+    mse_min = float(np.min(errors_arr))
+    mse_max = float(np.max(errors_arr))
 
     ref_means = np.asarray([p.mean_ms for p in ref_step_perfs], dtype=np.float64)
     inf_means = np.asarray([p.mean_ms for p in inf_step_perfs], dtype=np.float64)
@@ -282,12 +283,18 @@ def evaluate_renderer_pair(
         ref_time_mean / inf_time_mean if inf_time_mean > 0.0 else float("inf")
     )
 
+    _EPS = 1e-10
+    psnr = 10.0 * math.log10(1.0 / max(mse_mean, _EPS))
+    log_mse = math.log10(max(mse_mean, _EPS))
+
     run.summary["eval/metric_name"] = metric_name
     run.summary["eval/num_steps"] = len(trajectory)
-    run.summary["eval/error_mean"] = error_mean
-    run.summary["eval/error_std"] = error_std
-    run.summary["eval/error_min"] = error_min
-    run.summary["eval/error_max"] = error_max
+    run.summary["eval/mse_mean"] = mse_mean
+    run.summary["eval/mse_std"] = mse_std
+    run.summary["eval/mse_min"] = mse_min
+    run.summary["eval/mse_max"] = mse_max
+    run.summary["eval/psnr"] = psnr
+    run.summary["eval/log_mse"] = log_mse
     run.summary["perf/reference/time_ms_mean"] = ref_time_mean
     run.summary["perf/reference/time_ms_min"] = ref_time_min
     run.summary["perf/reference/time_ms_max"] = ref_time_max
@@ -300,10 +307,10 @@ def evaluate_renderer_pair(
     return EvaluationResult(
         metric_name=metric_name,
         num_trajectory_steps=len(trajectory),
-        error_mean=error_mean,
-        error_std=error_std,
-        error_min=error_min,
-        error_max=error_max,
+        mse_mean=mse_mean,
+        mse_std=mse_std,
+        mse_min=mse_min,
+        mse_max=mse_max,
         measurement_frames_per_step=measurement_frames,
         reference_time_ms_mean=ref_time_mean,
         reference_time_ms_min=ref_time_min,

@@ -659,7 +659,7 @@ def _parse_sort_value(column_id: str, value: Any) -> Any:
         return value
     if column_id == "total_duration_s" and isinstance(value, str):
         return float(value.rstrip("s"))
-    if column_id in {"error_mean", "speedup_mean"} and isinstance(value, str):
+    if column_id in {"mse_mean", "speedup_mean"} and isinstance(value, str):
         return float(value)
     return value
 
@@ -717,7 +717,7 @@ def _run_row(run: RunIndexData) -> dict:
         "suite_id": run.suite_id or "—",
         "total_duration_s": _fmt_duration(run.total_duration_s),
         "status": _fmt_status(run.status),
-        "error_mean": _fmt_sci(run.error_mean) if run.status == "success" else "—",
+        "mse_mean": _fmt_sci(run.mse_mean) if run.status == "success" else "—",
         "speedup_mean": _fmt_ratio(run.speedup_ratio_mean)
         if run.status == "success"
         else "—",
@@ -735,7 +735,7 @@ def _make_run_table(table_id: Any, rows: list[dict]) -> dash_table.DataTable:
             {"name": "suite-id", "id": "suite_id"},
             {"name": "total duration", "id": "total_duration_s"},
             {"name": "success / failure", "id": "status"},
-            {"name": "error_mean", "id": "error_mean"},
+            {"name": "mse_mean", "id": "mse_mean"},
             {"name": "speedup mean", "id": "speedup_mean"},
             {"name": "backend", "id": "backend"},
         ],

@@ -85,6 +85,7 @@ running collection. The file must contain two arrays named `train` and
 | `sweep`          | object | `{...}` | Forwarded to `wandb.sweep` — see below             |
 | `model_defaults` | object | `{...}` | Defaults used where a sweep parameter is absent (MLP only) |
 | `lut_defaults`   | object | `{...}` | Defaults for the LUT backend — see [lut_defaults](#lut_defaults) |
+| `objective`      | object | `{...}` | Sweep optimisation objective — see [objective](#objective) |
 
 #### sweep
 
@@ -96,14 +97,17 @@ trial. Anything not listed in `parameters` is filled from
 ```json
 {
   "method": "bayes",
-  "metric": { "goal": "minimize", "name": "eval/error_mean" },
   "parameters": {
     "hidden_width": { "values": [16, 32, 64] },
-    "learning_rate": { "max": 0.01, "min": 0.0001 }
+    "learning_rate": { "max": 0.01, "min": 0.0001 },
+    "loss": { "values": ["L2", "L2Relative", "L1"] }
   },
   "count": 15
 }
 ```
+
+The W&B sweep metric is **derived automatically** from `optimization.objective`
+(see below) — the `metric` key inside `sweep` is ignored at runtime.
 
 Optional: set `"sweep_id": "<id>"` to attach to a sweep created
 elsewhere instead of creating a new one. `early_terminate` is forwarded
@@ -130,7 +134,7 @@ identical to a normal sweep run; `sweep/sweep_id.txt` is not written.
 | `batch_size`                | int     | `4096`           |                                                        |
 | `max_iterations`            | int     | `3_000_000`      |                                                        |
 | `early_stopping`            | object  | `{18, 1e-7}`     | `patience`, `min_delta`                                |
-| `loss`                      | string  | `"L2Relative"`   | Slang loss name — becomes `rtxns::mlp::<loss><float, fan_out>` |
+| `loss`                      | string  | `"L2Relative"`   | Slang loss name — becomes `rtxns::mlp::<loss><float, fan_out>`. Valid values: `L1`, `L1Relative`, `MAPE`, `SMAPE`, `L2`, `L2Relative`. Can be included in `sweep.parameters` to search over losses. |
 | `shuffle_training_samples`  | bool    | `true`           | Shuffle sample order each epoch; set to `false` for deterministic passes |
 
 #### lut_defaults
@@ -153,7 +157,6 @@ appear in `sweep.parameters` to search over it (e.g. sweep over
   "backend": "lut",
   "sweep": {
     "method": "grid",
-    "metric": { "goal": "minimize", "name": "eval/error_mean" },
     "parameters": {
       "resolution": { "values": [8, 16, 32, 64] }
     },
@@ -179,6 +182,46 @@ appear in `sweep.parameters` to search over it (e.g. sweep over
 The shared `shaders/lut_initializer_autogen.h` is overwritten by each
 successive trial (last-trial-wins), so always use the per-trial copy for
 reproducibility.
+
+#### objective
+
+Controls what the W&B Bayesian sweep optimises. The pipeline auto-derives
+the sweep metric from `name` — no need to set `sweep.metric` manually.
+
+| Key    | Type   | Default        | Notes |
+|--------|--------|----------------|-------|
+| `name` | string | `"mse_mean"`   | Objective identifier (see table below) |
+| `k`    | float  | `50.0`         | Scale factor used only by `log_speedup_scaled` |
+
+All log-based formulas use **log₁₀**. Everything except `mse_mean` is
+**maximised**; `mse_mean` is minimised.
+
+| `name`                       | Formula                                    | W&B metric logged |
+|------------------------------|--------------------------------------------|-------------------|
+| `mse_mean`                   | MSE (default)                              | `eval/mse_mean` ↓ |
+| `speedup_over_error`         | speedup / mse                              | `eval/efficiency/speedup_over_error` ↑ |
+| `speedup_log_error`          | speedup · (−log₁₀ mse)                    | `eval/efficiency/speedup_log_error` ↑ |
+| `log_speedup_scaled`         | log₁₀(speedup) / (1 + k · mse)            | `eval/efficiency/log_speedup_scaled` ↑ |
+| `log_speedup_psnr`           | log₁₀(speedup) · PSNR                     | `eval/efficiency/log_speedup_psnr` ↑ |
+| `clamped_speedup_log_error`  | max(speedup − 1, 0) · (−log₁₀ mse)        | `eval/efficiency/clamped_speedup_log_error` ↑ |
+| `speedup_minus1_log_error`   | (speedup − 1) · (−log₁₀ mse)              | `eval/efficiency/speedup_minus1_log_error` ↑ |
+
+The following metrics are always logged to W&B regardless of objective:
+`eval/mse_mean`, `eval/mse_std`, `eval/mse_min`, `eval/mse_max`,
+`eval/psnr`, `eval/log_mse`, `eval/speedup_ratio`.
+
+**Example — optimise for speed/quality trade-off:**
+
+```json
+"optimization": {
+  "backend": "mlp",
+  "objective": {
+    "name": "log_speedup_scaled",
+    "k": 30.0
+  },
+  "sweep": { ... }
+}
+```
 
 ### evaluation
 

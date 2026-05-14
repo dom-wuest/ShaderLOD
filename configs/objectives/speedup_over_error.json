@@ -1,0 +1,120 @@
+{
+  "shader_id": "7fBSWy",
+  "target_function": "sceneProbe",
+  "transitive_globals": false,
+  "render": {
+    "width": 256,
+    "height": 256
+  },
+  "dataset": {
+    "train_samples": 10000000,
+    "validation_samples": 20000,
+    "max_collection_renders": 1024,
+    "buffer_dtype": "float32",
+    "random_seed": 7,
+    "time_interval": [
+      0.0,
+      30.0
+    ]
+  },
+  "optimization": {
+    "backend": "mlp",
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": [
+        "pipeline",
+        "mlp"
+      ],
+      "mode": "online"
+    },
+    "objective": {
+      "name": "speedup_over_error"
+    },
+    "sweep": {
+      "method": "bayes",
+      "parameters": {
+        "hidden_layers": {
+          "values": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        "hidden_width": {
+          "values": [
+            16,
+            32,
+            48,
+            64
+          ]
+        },
+        "learning_rate": {
+          "max": 0.01,
+          "min": 0.0001
+        },
+        "frequency_encoding_freqs": {
+          "values": [
+            0,
+            2,
+            4,
+            6
+          ]
+        },
+        "loss": {
+          "values": [
+            "L1",
+            "L2",
+            "L2Relative",
+            "MAPE"
+          ]
+        }
+      },
+      "count": 30
+    },
+    "model_defaults": {
+      "dtype": "float16",
+      "hidden_layers": 1,
+      "hidden_width": 32,
+      "hidden_act": "leaky_relu",
+      "output_act": "none",
+      "frequency_encoding_freqs": 0,
+      "learning_rate": 5e-4,
+      "grad_scale": 128.0,
+      "batch_size": 4096,
+      "max_iterations": 300000000,
+      "early_stopping": {
+        "patience": 25,
+        "min_delta": 1e-7
+      },
+      "loss": "L2"
+    }
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 100,
+      "time_interval": [
+        0.0,
+        30.0
+      ],
+      "iFrame": 32,
+      "iMouse": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "metric": "mse_gpu",
+    "correctness_resolution": [
+      512,
+      512
+    ],
+    "image_trajectory_point": 0.7,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "warmup_per_step": 100,
+    "measurement_frames": 100
+  }
+}

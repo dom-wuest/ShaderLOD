@@ -364,7 +364,7 @@ def main() -> None:
     print(f"Final inference image: {inference_image_path}")
     print(f"Evaluation metric: {eval_result.metric_name}")
     print(f"Frames: {eval_result.num_frames}")
-    print(f"Mean error: {eval_result.error_mean:.8f}")
+    print(f"Mean error: {eval_result.mse_mean:.8f}")
     print(
         "Mean render time (ms): "
         f"reference={eval_result.reference_render_time_ms_mean:.4f}, "

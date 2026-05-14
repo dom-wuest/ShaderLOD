@@ -150,7 +150,7 @@ def run_evaluation(
     )
     _save_eval_report(result, output_dir / "eval_report.json")
     logger.info(
-        f"  error_mean={result.error_mean:.6g}  speedup={result.speedup_ratio:.3f}x",
+        f"  mse_mean={result.mse_mean:.6g}  speedup={result.speedup_ratio:.3f}x",
         category=LogCategory.EVALUATION,
     )
     return result

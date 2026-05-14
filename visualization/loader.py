@@ -36,14 +36,14 @@ class TrialData:
     hparams: dict[str, Any]
 
     # Aggregate eval metrics (from summary.json + eval_report.json)
-    error_mean: float | None
-    error_std: float | None
-    error_min: float | None
-    error_max: float | None
+    mse_mean: float | None
+    mse_std: float | None
+    mse_min: float | None
+    mse_max: float | None
     speedup_ratio: float | None
 
     # Per-trajectory-step histories from eval_report.json
-    # Each entry: {"correctness/step": int, "correctness/error": float}
+    # Each entry: {"correctness/step": int, "correctness/mse": float}
     correctness_history: list[dict[str, float]]
     # Each entry: {"perf/step": int, "perf/reference/mean_ms": float, ...}
     performance_history: list[dict[str, float]]
@@ -115,7 +115,7 @@ class RunIndexData:
     started_at: datetime | None
     total_duration_s: float | None
     status: str
-    error_mean: float | None
+    mse_mean: float | None
     speedup_ratio_mean: float | None
     best_trial_id: str | None
     suite_id: str | None
@@ -352,7 +352,7 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         started_at=_parse_datetime(run_dir.name),
         total_duration_s=summary.get("total_duration_s"),
         status="failure" if summary.get("error") else "success",
-        error_mean=best_trial.get("error_mean") if best_trial else None,
+        mse_mean=best_trial.get("mse_mean") if best_trial else None,
         speedup_ratio_mean=best_trial.get("speedup_ratio_mean") if best_trial else None,
         best_trial_id=best_trial_id,
         suite_id=None,
@@ -502,7 +502,7 @@ def load_run(run_dir: str | Path) -> RunData:
 
         correctness_history: list[dict] = []
         performance_history: list[dict] = []
-        error_std = error_min = error_max = None
+        mse_std = mse_min = mse_max = None
 
         eval_path = trial_dir / "eval_report.json"
         if eval_path.exists():
@@ -510,9 +510,9 @@ def load_run(run_dir: str | Path) -> RunData:
                 report = json.load(f)
             correctness_history = report.get("correctness_history", [])
             performance_history = report.get("performance_history", [])
-            error_std = report.get("error_std")
-            error_min = report.get("error_min")
-            error_max = report.get("error_max")
+            mse_std = report.get("mse_std")
+            mse_min = report.get("mse_min")
+            mse_max = report.get("mse_max")
 
         training_history: TrainingHistory | None = None
         if wandb_dir.exists():
@@ -528,10 +528,10 @@ def load_run(run_dir: str | Path) -> RunData:
                 trial_id=trial_id,
                 status=ts.get("status", "unknown"),
                 hparams=hparams,
-                error_mean=ts.get("error_mean"),
-                error_std=error_std,
-                error_min=error_min,
-                error_max=error_max,
+                mse_mean=ts.get("mse_mean"),
+                mse_std=mse_std,
+                mse_min=mse_min,
+                mse_max=mse_max,
                 speedup_ratio=ts.get("speedup_ratio_mean"),
                 correctness_history=correctness_history,
                 performance_history=performance_history,

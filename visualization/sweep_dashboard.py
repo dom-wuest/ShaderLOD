@@ -210,7 +210,7 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
         ch = trial.correctness_history
         if ch:
             steps = [h["correctness/step"] for h in ch]
-            errors = [h["correctness/error"] for h in ch]
+            errors = [h["correctness/mse"] for h in ch]
             fig.add_trace(
                 go.Scatter(
                     x=steps,
@@ -324,7 +324,7 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
     for key in varied:
         columns.append({"name": key, "id": key})
     columns += [
-        {"name": "error_mean", "id": "error_mean"},
+        {"name": "mse_mean", "id": "mse_mean"},
         {"name": "speedup", "id": "speedup"},
         {
             "name": "W&B run",
@@ -346,7 +346,7 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
         row: dict = {"trial_id": trial.trial_id}
         for key in varied:
             row[key] = _fmt_val(trial.hparams.get(key))
-        row["error_mean"] = _fmt_sci(trial.error_mean)
+        row["mse_mean"] = _fmt_sci(trial.mse_mean)
         row["speedup"] = _fmt_ratio(trial.speedup_ratio)
         if trial.wandb_run_name and wandb_run_url_base:
             row["wb_name"] = (
