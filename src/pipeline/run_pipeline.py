@@ -52,11 +52,13 @@ from .trajectory import build_trajectory
 
 try:
     from sync.orchestrator import RunSyncOrchestrator, SyncError  # noqa: F401
+    from sync.shader_orchestrator import ShaderSyncOrchestrator  # noqa: F401
 
     _SYNC_AVAILABLE = True
 except ImportError:
     _SYNC_AVAILABLE = False
     RunSyncOrchestrator = None  # type: ignore[assignment,misc]
+    ShaderSyncOrchestrator = None  # type: ignore[assignment,misc]
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +762,7 @@ def _run_suite_multiprocess(
     config_paths: list[Path],
     args: argparse.Namespace,
     orchestrator: Any = None,
+    shader_orchestrator: Any = None,
 ) -> int:
     """Run each config in a separate subprocess for isolated GPU context.
 
@@ -783,7 +786,7 @@ def _run_suite_multiprocess(
 
     # For single config, fall back to regular execution (no subprocess overhead)
     if len(config_paths) == 1:
-        return _run_suite(config_paths, args, orchestrator)
+        return _run_suite(config_paths, args, orchestrator, shader_orchestrator)
 
     # Create suite folder
     suite_name = args.suite_name or "batch"
@@ -877,6 +880,7 @@ def _run_suite(
     config_paths: list[Path],
     args: argparse.Namespace,
     orchestrator: Any = None,
+    shader_orchestrator: Any = None,
 ) -> int:
     """Resolve targets for all configs then execute one run per target.
 
@@ -902,6 +906,11 @@ def _run_suite(
         try:
             config = load_config(config_path)
             _apply_cli_overrides(config, args)
+            if shader_orchestrator is not None:
+                try:
+                    shader_orchestrator.ensure_shader(config.shader_id)
+                except Exception as exc:  # SyncError or anything unexpected
+                    print(f"[shader-sync] Warning: {exc}", file=sys.stderr)
             shader_config, shader_dir = validate_shader_assets(config.shader_id)
             canonical_path = shader_config.get_slang_path()
         except PipelineError as exc:
@@ -1110,19 +1119,23 @@ def run_pipeline(argv: list[str] | None = None) -> int:
         else:
             args.suite_name = args.config.stem
 
-    # Create orchestrator from environment (no-op if B2 not configured).
+    # Create orchestrators from environment (no-op if B2 not configured).
     orchestrator = None
+    shader_orchestrator = None
     if _SYNC_AVAILABLE:
         orchestrator = RunSyncOrchestrator.try_create(args.output_root)
+        shader_orchestrator = ShaderSyncOrchestrator.try_create(Path(".").resolve())
 
     if args.config.is_dir():
         configs = sorted(args.config.glob("*.json"))
         if not configs:
             print(f"ERROR: no *.json files found in {args.config}", file=sys.stderr)
             return 2
-        exit_code = _run_suite_multiprocess(configs, args, orchestrator)
+        exit_code = _run_suite_multiprocess(
+            configs, args, orchestrator, shader_orchestrator
+        )
     else:
-        exit_code = _run_suite([args.config], args, orchestrator)
+        exit_code = _run_suite([args.config], args, orchestrator, shader_orchestrator)
 
     if orchestrator is not None:
         print("[sync] Waiting for uploads to finish…")
