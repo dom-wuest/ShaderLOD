@@ -174,31 +174,49 @@ def _serialise_inference(
     *,
     device: spy.Device,
     model: CoopVecModule,
+    trial_id: str,
     trial_dir: Path,
+    base_infer_path: Path,
     shaders_dir: Path,
-) -> tuple[Path, Path, InferenceModule]:
-    """Write weights + the autogen header.
+) -> tuple[Path, InferenceModule]:
+    """Write weights and produce a per-trial inference shader with defines inlined.
 
-    The header lives next to ``<id>_infer.slang`` so the shader's
-    ``#include "model_initializer_autogen.h"`` resolves. Each trial overwrites
-    the shared file (trials are sequential), and a per-trial copy is kept
-    inside ``trial_dir`` for reproducibility.
+    A unique shader file is written to ``shaders_dir`` for each trial so that
+    ``device.load_program`` (which caches by path) compiles a fresh program
+    reflecting the trial's MLP architecture. The three ``#define`` lines are
+    written into the shader directly, replacing the ``#include`` directive that
+    appeared in the base template. A copy of those defines is kept in
+    ``trial_dir`` for reproducibility.
+
+    Returns ``(trial_infer_path, inference_model)``.
     """
     model_dict = model.serialize()
-    weights_path = trial_dir / "weights.json"
-    weights_path.write_text(json.dumps(model_dict, indent=2), encoding="utf-8")
+    (trial_dir / "weights.json").write_text(
+        json.dumps(model_dict, indent=2), encoding="utf-8"
+    )
 
     inference_model = InferenceModule(device, model_dict)
-    header_text = (
+    defines = (
         f"#define MODEL_TYPE {inference_model.inference_type_name}\n"
         f"#define MODEL_INITIALIZER {inference_model.get_initializer()}\n"
         f"#define VECTOR_FORMAT {inference_model.elem_name}\n"
     )
-    shared_header = shaders_dir / "model_initializer_autogen.h"
-    shared_header.write_text(header_text, encoding="utf-8")
-    trial_header = trial_dir / "model_initializer_autogen.h"
-    trial_header.write_text(header_text, encoding="utf-8")
-    return weights_path, trial_header, inference_model
+
+    # Per-trial copy for debugging / reproducibility.
+    (trial_dir / "model_initializer_autogen.h").write_text(defines, encoding="utf-8")
+
+    # Produce a per-trial shader file with the defines inlined so each trial
+    # compiles against its own unique path, defeating the program cache.
+    base_source = base_infer_path.read_text(encoding="utf-8")
+    trial_source = base_source.replace(
+        '#include "model_initializer_autogen.h"', defines.rstrip("\n"), 1
+    )
+    trial_infer_path = (
+        shaders_dir / f"{base_infer_path.stem}_{trial_id}{base_infer_path.suffix}"
+    )
+    trial_infer_path.write_text(trial_source, encoding="utf-8")
+
+    return trial_infer_path, inference_model
 
 
 # ---------------------------------------------------------------------------
@@ -395,11 +413,13 @@ def _run_trial(
         run.summary["train/final_train_loss"] = train_result.final_train_loss
         run.summary["train/final_validation_loss"] = train_result.final_validation_loss
 
-        # Serialise weights + inference module for downstream / repro.
-        _, _, inference_model = _serialise_inference(
+        # Serialise weights and produce a per-trial inference shader.
+        trial_infer_path, inference_model = _serialise_inference(
             device=ctx.device,
             model=model,
+            trial_id=run.id,
             trial_dir=trial_dir,
+            base_infer_path=ctx.inference_shader_path,
             shaders_dir=ctx.paths.shaders,
         )
 
@@ -410,7 +430,7 @@ def _run_trial(
             device=ctx.device,
             shader_config=ctx.shader_config,
             canonical_shader_path=ctx.canonical_shader_path,
-            inference_shader_path=ctx.inference_shader_path,
+            inference_shader_path=trial_infer_path,
             render=pipeline_cfg.render,
             eval_config=pipeline_cfg.evaluation,
             trajectory=ctx.evaluation_trajectory,

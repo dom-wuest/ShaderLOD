@@ -175,13 +175,9 @@ appear in `sweep.parameters` to search over it (e.g. sweep over
 |-------------------------------|--------------------------------------------------------|
 | `hparams.json`                | Resolved resolution, sampling, filling_strategy, domain |
 | `lut.npz`                     | Serialised `LUTBuffer` (data + config)                 |
-| `lut_initializer_autogen.h`   | Per-trial copy of the generated Slang header           |
+| `lut_initializer_autogen.h`   | Per-trial copy of the generated Slang header (for debugging / reproducibility) |
 | `reference.png` / `inference.png` | Still-frame renders (if enabled in `evaluation`)   |
 | `eval_report.json`            | Full evaluation metrics                                |
-
-The shared `shaders/lut_initializer_autogen.h` is overwritten by each
-successive trial (last-trial-wins), so always use the per-trial copy for
-reproducibility.
 
 #### objective
 
@@ -261,12 +257,12 @@ output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 ├── resolved_config.json        # config after defaults are applied (+ evaluation.trajectory_samples)
 ├── trajectory.json             # fully resolved evaluation trajectory samples
 ├── shaders/
-│   ├── <id>_collect.slang             # data-collection variant (used by stage 5)
-│   ├── <id>_infer.slang               # MLP inference variant
-│   ├── <id>_lut_infer.slang           # LUT inference variant (lut backend only)
-│   ├── <id>_lut_fill.slang            # LUT GPU-fill shader (lut+grid strategy only)
-│   ├── model_initializer_autogen.h    # rewritten by the most recent MLP trial
-│   └── lut_initializer_autogen.h      # rewritten by the most recent LUT trial
+│   ├── <id>_collect.slang                    # data-collection variant (used by stage 5)
+│   ├── <id>_infer.slang                      # MLP base inference template
+│   ├── <id>_infer_<trial_id>.slang           # MLP per-trial shader (defines inlined)
+│   ├── <id>_lut_infer.slang                  # LUT base inference template (lut backend only)
+│   ├── <id>_lut_infer_<trial_id>.slang       # LUT per-trial shader (header inlined)
+│   └── <id>_lut_fill.slang                   # LUT GPU-fill shader (lut+grid strategy only)
 ├── dataset/
 │   ├── dataset.npz             # train + validation as float arrays
 │   └── stats.json              # per-column min/mean/max + collection stats
@@ -276,9 +272,9 @@ output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 │       └── trial_<wandb_run_id>/
 │           ├── hparams.json
 │           ├── weights.json                    # MLP: serialised weights
-│           ├── model_initializer_autogen.h     # MLP: per-trial copy
+│           ├── model_initializer_autogen.h     # MLP: defines for this trial (debugging)
 │           ├── lut.npz                         # LUT: serialised LUTBuffer
-│           ├── lut_initializer_autogen.h       # LUT: per-trial copy
+│           ├── lut_initializer_autogen.h       # LUT: header for this trial (debugging)
 │           ├── reference.png   # if eval.save_reference_image
 │           ├── inference.png   # if eval.save_inference_image
 │           ├── eval_report.json

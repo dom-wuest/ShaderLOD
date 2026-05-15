@@ -343,11 +343,24 @@ def _run_lut_trial(
         # --- Upload to GPU texture ---
         lut_tex = LUTTexture(ctx.device, lut_buf)
 
-        # --- Write autogen header (shared shaders dir + per-trial copy) ---
+        # Write per-trial header copy for debugging / reproducibility.
         autogen = LUTAutoGen()
-        shared_header = ctx.paths.shaders / "lut_initializer_autogen.h"
-        autogen.generate_header(cfg, shared_header)
-        autogen.generate_header(cfg, trial_dir / "lut_initializer_autogen.h")
+        lut_header_text = autogen.header_text(cfg)
+        (trial_dir / "lut_initializer_autogen.h").write_text(
+            lut_header_text, encoding="utf-8"
+        )
+
+        # Produce a per-trial LUT inference shader with the header inlined so
+        # that device.load_program sees a unique path for each trial's LUT
+        # configuration, defeating the program cache.
+        base_lut_source = lut_infer_path.read_text(encoding="utf-8")
+        trial_lut_source = base_lut_source.replace(
+            '#include "lut_initializer_autogen.h"', lut_header_text.rstrip("\n"), 1
+        )
+        trial_lut_infer_path = (
+            ctx.paths.shaders / f"{lut_infer_path.stem}_{run.id}{lut_infer_path.suffix}"
+        )
+        trial_lut_infer_path.write_text(trial_lut_source, encoding="utf-8")
 
         # --- Inference attachment ---
         linear = hp.sampling == "linear"
@@ -359,7 +372,7 @@ def _run_lut_trial(
             device=ctx.device,
             shader_config=ctx.shader_config,
             canonical_shader_path=ctx.canonical_shader_path,
-            inference_shader_path=lut_infer_path,
+            inference_shader_path=trial_lut_infer_path,
             render=pipeline_cfg.render,
             eval_config=pipeline_cfg.evaluation,
             trajectory=ctx.evaluation_trajectory,
