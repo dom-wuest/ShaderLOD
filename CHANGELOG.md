@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.3.0 (2026-05-15)
+
+### BREAKING CHANGE
+
+- Removed the model_initializer_autogen.h, evaluation generates a copy per trial now.
+- remove `error_mean` from all logs, replaced by explicit `mse_mean`.
+- separate perf/ and correctness/ logs instead of eval/.
+- Remove random sampling during evaluation, invalidate 'evaluation/num_frames' and 'evaluation/time_interval'.
+
+### Feat
+
+- add ShaderSyncOrchestrator for managing shader asset uploads to Backblaze B2
+- add Backblaze B2 sync orchestrator for pipeline run artifacts
+- add efficiency scores as optimization objectives.
+- add run browser to view and organize runs and suites
+- add surrogate loader and video renderer to replay the evaluation video
+- add function to persist evaluation trajectory samples for replay
+- implement LUT backend with configuration and evaluation support
+- add LUT implementation and tests
+- add LUT example
+- include target function in run folder name
+- support multiple target functions in pipeline configuration
+- support running multiple JSON config files sequentially in the pipeline
+- add shuffle_training_samples parameter to model defaults and update related configurations
+- add fixed-parameter run support in MLP stage and update pipeline documentation
+- add interactive dashboard for hyperparameter trials
+- separate correctness and performance evaluation
+- fixed trajectories for evaluation stage
+- add warmup_frames parameter to evaluation configuration and logic
+- add tooling for generating differentiable shadertoys
+- Implement pipeline structure with MLP surrogate backend
+
+### Fix
+
+- run ID parsing and sync functionality for remote suite manifests to correctly show remote runs in dashboard
+- generate per-trial inference shader to bypass slangpy caching
+- ensure LOSS_EPSILON is correctly typed in RTXNS loss function calculations
+- multiprocess suite orchestration for isolated GPU context
+- support dim>4 in frequency encoding by using array
+- skip sound passes in shader conversion
+
 ## v0.2.0 (2026-04-30)
 
 ### BREAKING CHANGE
