@@ -115,6 +115,34 @@ def _encode_image(path: Path) -> str:
         return "data:image/png;base64," + base64.b64encode(fh.read()).decode()
 
 
+def _compute_error_image(ref_path: Path, inf_path: Path) -> str | None:
+    """Return a hot-colormap error image (|ref − inf|) as a base64 PNG data URL."""
+    try:
+        import io
+
+        import numpy as np
+        from PIL import Image
+
+        ref = np.array(Image.open(ref_path).convert("RGB"), dtype=np.float32) / 255.0
+        inf = np.array(Image.open(inf_path).convert("RGB"), dtype=np.float32) / 255.0
+        error = np.mean(np.abs(ref - inf), axis=2)  # (H, W) in [0, 1]
+        max_err = error.max()
+        error_norm = (error / max_err) if max_err > 0 else error
+        try:
+            import matplotlib.cm as cm
+
+            rgb = (cm.hot(error_norm)[:, :, :3] * 255).astype(np.uint8)
+        except ImportError:
+            gray = (error_norm * 255).astype(np.uint8)
+            rgb = np.stack([gray, gray, gray], axis=2)
+        buf = io.BytesIO()
+        Image.fromarray(rgb, "RGB").save(buf, format="PNG")
+        buf.seek(0)
+        return "data:image/png;base64," + base64.b64encode(buf.read()).decode()
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Figure builders
 # ---------------------------------------------------------------------------
@@ -311,6 +339,101 @@ def _make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
     return fig
 
 
+def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
+    """Scatter plot of MSE vs speedup ratio with Pareto frontier highlighted."""
+    valid = [
+        (trial, trial.mse_mean, trial.speedup_ratio)
+        for trial in run.trials
+        if trial.mse_mean is not None and trial.speedup_ratio is not None
+    ]
+
+    fig = go.Figure()
+
+    if not valid:
+        fig.add_annotation(
+            text="No MSE / speedup data available",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=14, color="#888"),
+        )
+        fig.update_layout(
+            template="plotly_white",
+            height=600,
+            margin=dict(l=60, r=20, t=40, b=40),
+        )
+        return fig
+
+    for idx, trial in enumerate(run.trials):
+        if trial.mse_mean is None or trial.speedup_ratio is None:
+            continue
+        color = COLORS[idx % len(COLORS)]
+        is_best = trial.trial_id == run.best_trial_id
+        is_selected = selected_id is not None and trial.trial_id == selected_id
+        opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
+        label = _trial_label(trial, run.varied_hparam_keys)
+        fig.add_trace(
+            go.Scatter(
+                x=[trial.speedup_ratio],
+                y=[trial.mse_mean],
+                mode="markers",
+                marker=dict(
+                    symbol="star" if is_best else "circle",
+                    size=18 if is_best else (12 if is_selected else 8),
+                    color=color,
+                    line=dict(
+                        color="gold" if is_best else color, width=2 if is_best else 0
+                    ),
+                ),
+                opacity=opacity,
+                name=label,
+                hovertemplate=(
+                    f"{label}<br>speedup={trial.speedup_ratio:.3f}×"
+                    f"<br>MSE={trial.mse_mean:.3e}<extra></extra>"
+                ),
+                showlegend=False,
+            )
+        )
+
+    # Pareto frontier: maximize speedup, minimize MSE
+    sorted_by_speedup = sorted(valid, key=lambda x: x[2], reverse=True)
+    pareto_x: list[float] = []
+    pareto_y: list[float] = []
+    min_mse: float = float("inf")
+    for _, mse, speedup in sorted_by_speedup:
+        if mse <= min_mse:
+            pareto_x.append(speedup)
+            pareto_y.append(mse)
+            min_mse = mse
+
+    if len(pareto_x) >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=pareto_x,
+                y=pareto_y,
+                mode="lines",
+                line=dict(color="black", width=1.5, dash="dot"),
+                name="Pareto front",
+                hoverinfo="skip",
+                showlegend=True,
+            )
+        )
+
+    fig.update_layout(
+        xaxis_title="Speedup ratio",
+        yaxis_title="MSE",
+        yaxis_type="log",
+        legend=dict(orientation="h", y=-0.15),
+        template="plotly_white",
+        height=600,
+        margin=dict(l=60, r=20, t=40, b=60),
+        uirevision=run.run_id,
+    )
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # Table helpers
 # ---------------------------------------------------------------------------
@@ -443,6 +566,45 @@ def _image_panel_children(trial: TrialData | None) -> list:
                     style={"color": "#aaa", "fontStyle": "italic", "fontSize": "12px"},
                 )
             )
+
+    if (
+        trial.reference_image_path is not None
+        and trial.inference_image_path is not None
+    ):
+        children.append(
+            html.P(
+                "Error (|ref − inf|)",
+                style={
+                    "fontWeight": "bold",
+                    "margin": "8px 0 4px",
+                    "fontSize": "12px",
+                    "color": "#555",
+                },
+            )
+        )
+        error_src = _compute_error_image(
+            trial.reference_image_path, trial.inference_image_path
+        )
+        if error_src is not None:
+            children.append(
+                html.Img(
+                    src=error_src,
+                    style={
+                        "width": "100%",
+                        "borderRadius": "4px",
+                        "border": "1px solid #ddd",
+                        "display": "block",
+                    },
+                )
+            )
+        else:
+            children.append(
+                html.P(
+                    "(could not compute — PIL/numpy required)",
+                    style={"color": "#aaa", "fontStyle": "italic", "fontSize": "12px"},
+                )
+            )
+
     return children
 
 
@@ -613,6 +775,18 @@ def build_app(output_dir: Path, default_run_dir: Path) -> Dash:
                                         )
                                     ],
                                 ),
+                                dcc.Tab(
+                                    label="Pareto",
+                                    children=[
+                                        dcc.Graph(
+                                            id="pareto-chart",
+                                            figure=_make_pareto_figure(
+                                                default_run, None
+                                            ),
+                                            config={"displayModeBar": True},
+                                        )
+                                    ],
+                                ),
                             ]
                         ),
                         style={"flex": "1 1 0", "minWidth": 0},
@@ -674,6 +848,7 @@ def build_app(output_dir: Path, default_run_dir: Path) -> Dash:
     @app.callback(
         Output("eval-chart", "figure"),
         Output("training-chart", "figure"),
+        Output("pareto-chart", "figure"),
         Output("image-panel", "children"),
         Output("trial-table", "style_data_conditional"),
         Input("selection-store", "data"),
@@ -694,6 +869,7 @@ def build_app(output_dir: Path, default_run_dir: Path) -> Dash:
         return (
             _make_eval_figure(run, selected_id),
             _make_training_figure(run, selected_id),
+            _make_pareto_figure(run, selected_id),
             _image_panel_children(selected_trial),
             styles,
         )

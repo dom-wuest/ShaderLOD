@@ -148,6 +148,24 @@ class OutputIndexData:
 
 
 _RUN_TIMESTAMP_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|\d{8})_(?P<time>\d{6})")
+_RUN_ID_RE = re.compile(
+    r"^(?P<shader>[A-Za-z0-9]+)_(?P<target>.+?)_(?P<date>\d{4}-\d{2}-\d{2}|\d{8})_\d{6}_[A-Za-z0-9]+$"
+)
+
+
+def _parse_run_id(run_id: str) -> dict[str, str]:
+    """Extract shader_id and target_function from a run folder name.
+
+    Expected format: <shader_id>_<target_function>_<YYYY-MM-DD>_<HHMMSS>_<hash>
+    The date component acts as an anchor so target functions with underscores work.
+    """
+    match = _RUN_ID_RE.match(run_id)
+    if match is None:
+        return {}
+    return {
+        "shader_id": match.group("shader"),
+        "target_function": match.group("target"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -371,11 +389,12 @@ def _run_index_from_remote(meta: Any, local_run_dir: Path) -> RunIndexData:
     """Build a lightweight RunIndexData for a remote-only run (not yet downloaded)."""
     run_id = meta.run_id
     started_at = _parse_datetime(run_id) or meta.last_modified
+    parsed = _parse_run_id(run_id)
     return RunIndexData(
         run_id=run_id,
         run_dir=local_run_dir,
-        shader_id="—",
-        target_function="—",
+        shader_id=parsed.get("shader_id", "—"),
+        target_function=parsed.get("target_function", "—"),
         backend="—",
         started_at=started_at,
         total_duration_s=None,
@@ -429,6 +448,24 @@ def load_output_index(
     runs_dir = output_dir / "runs"
     suites_dir = output_dir / "suites"
 
+    # ── Sync remote suite manifests at startup ────────────────────────────────
+    # Suite manifests are small JSON files; syncing them ensures remote runs can
+    # be associated with their suites and won't appear as orphaned on startup.
+    if orchestrator is not None:
+        try:
+            remote_suites = orchestrator.list_remote_suites()
+            for remote_suite in remote_suites:
+                local_manifest = (
+                    suites_dir / remote_suite.suite_id / "suite_summary.json"
+                )
+                if not local_manifest.exists():
+                    try:
+                        orchestrator.ensure_suite_local(remote_suite.suite_id)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
     # ── Suites ───────────────────────────────────────────────────────────────
     suites: list[SuiteIndexData] = []
     suite_by_run_id: dict[str, str] = {}
@@ -481,6 +518,7 @@ def load_output_index(
             if meta.run_id in local_run_ids:
                 continue  # already have it locally
             remote_entry = _run_index_from_remote(meta, runs_dir / meta.run_id)
+            remote_entry.suite_id = suite_by_run_id.get(meta.run_id)
             runs.append(remote_entry)
 
     # ── Sort ─────────────────────────────────────────────────────────────────

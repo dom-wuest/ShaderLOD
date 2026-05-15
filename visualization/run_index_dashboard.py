@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -22,7 +23,7 @@ from dash import ALL, Dash, Input, Output, State, ctx, dash_table, dcc, html, no
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from loader import OutputIndexData, RunIndexData, load_output_index  # noqa: E402
-from loader import RunData  # noqa: E402
+from loader import RunData, _run_index_from_summary  # noqa: E402
 from sweep_dashboard import (  # noqa: E402
     _build_table,
     _fmt_ratio,
@@ -30,6 +31,7 @@ from sweep_dashboard import (  # noqa: E402
     _get_run,
     _image_panel_children,
     _make_eval_figure,
+    _make_pareto_figure,
     _make_training_figure,
     _styles_with_selection,
 )
@@ -399,17 +401,19 @@ def _dataset_table_cell_style(color: str = "#111827") -> dict[str, Any]:
     }
 
 
-def _dataset_card(run: RunData, signature: dict[str, Any]) -> html.Div:
+def _dataset_card(run: RunData) -> html.Div:
     dataset = run.config.get("dataset", {}) or {}
-    stats = run.dataset_stats
-
     config_rows = [
         _config_item("train samples", dataset.get("train_samples")),
         _config_item("validation samples", dataset.get("validation_samples")),
         _config_item("time interval", _fmt_interval(dataset.get("time_interval"))),
         _config_item("frames requested", dataset.get("max_collection_renders")),
     ]
+    return _config_card("Dataset", config_rows)
 
+
+def _dataset_stats_section(run: RunData, signature: dict[str, Any]) -> html.Details:
+    stats = run.dataset_stats
     collection_rows: list[html.Div] = [
         _config_item(
             "frames rendered",
@@ -420,23 +424,14 @@ def _dataset_card(run: RunData, signature: dict[str, Any]) -> html.Div:
             _fmt_duration(stats.collection_duration_s) if stats is not None else None,
         ),
     ]
-
-    return html.Div(
+    return html.Details(
         [
+            html.Summary(
+                "Dataset collection stats",
+                style={"fontWeight": "800", "cursor": "pointer"},
+            ),
             html.Div(
                 [
-                    html.Div(
-                        [
-                            html.Div(
-                                "Dataset config",
-                                style={"fontWeight": "700", "marginBottom": "8px"},
-                            ),
-                            html.Div(
-                                config_rows, style={"display": "grid", "gap": "6px"}
-                            ),
-                        ],
-                        style={"flex": "1 1 220px", "minWidth": "220px"},
-                    ),
                     html.Div(
                         [
                             html.Div(
@@ -446,9 +441,14 @@ def _dataset_card(run: RunData, signature: dict[str, Any]) -> html.Div:
                             html.Div(
                                 collection_rows, style={"display": "grid", "gap": "6px"}
                             ),
+                        ],
+                        style={"flex": "1 1 220px", "minWidth": "220px"},
+                    ),
+                    html.Div(
+                        [
                             html.Div(
                                 "Value ranges",
-                                style={"fontWeight": "700", "margin": "12px 0 8px"},
+                                style={"fontWeight": "700", "marginBottom": "8px"},
                             ),
                             _dataset_ranges_table(signature, run),
                         ],
@@ -464,16 +464,17 @@ def _dataset_card(run: RunData, signature: dict[str, Any]) -> html.Div:
                     "display": "flex",
                     "gap": "14px",
                     "flexWrap": "wrap",
+                    "paddingTop": "10px",
                 },
-            )
+            ),
         ],
+        open=False,
         style={
-            "flex": "1 1 520px",
-            "minWidth": "520px",
-            "padding": "12px",
-            "border": "1px solid #e5e7eb",
-            "borderRadius": "10px",
-            "background": "#fff",
+            "padding": "10px 12px",
+            "margin": "0 20px 12px",
+            "border": "1px solid #ddd",
+            "borderRadius": "8px",
+            "background": "#fafafa",
         },
     )
 
@@ -483,13 +484,6 @@ def _detail_header_children(run: RunData, signature: dict[str, Any]) -> list:
     relative_run_path = _relative_run_path(run.run_dir)
 
     header_links: list[Any] = [
-        html.Button(
-            "Open run folder",
-            id="open-folder-btn",
-            n_clicks=0,
-            type="button",
-            style=_action_button_style(),
-        ),
         dcc.Clipboard(
             id="copy-run-path-clipboard",
             content=relative_run_path,
@@ -590,7 +584,8 @@ def _detail_header_children(run: RunData, signature: dict[str, Any]) -> list:
     ]
 
 
-def _config_section(run: RunData) -> html.Details:
+def _config_sections(run: RunData) -> list:
+    """Return [run-config Details, dataset-stats Details] for the config panel."""
     signature = _signature_details(run)
     config = run.config
     optimization = config.get("optimization", {}) or {}
@@ -652,7 +647,7 @@ def _config_section(run: RunData) -> html.Details:
         _config_item("measurement frames", evaluation.get("measurement_frames")),
     ]
 
-    return html.Details(
+    config_details = html.Details(
         [
             html.Summary(
                 "Run config snapshot",
@@ -660,7 +655,7 @@ def _config_section(run: RunData) -> html.Details:
             ),
             html.Div(
                 [
-                    _dataset_card(run, signature),
+                    _dataset_card(run),
                     _config_card("Model" if backend != "lut" else "LUT", model_rows),
                     _config_card("Evaluation", evaluation_rows),
                 ],
@@ -681,6 +676,8 @@ def _config_section(run: RunData) -> html.Details:
             "background": "#fafafa",
         },
     )
+
+    return [config_details, _dataset_stats_section(run, signature)]
 
 
 def _parse_sort_value(column_id: str, value: Any) -> Any:
@@ -925,7 +922,48 @@ def _build_run_sections(index: OutputIndexData) -> list:
             )
         )
 
-    if not index.suites and not standalone_rows:
+    # Orphaned runs: have a suite_id but the suite manifest isn't available locally.
+    # This can happen when runs were downloaded individually without their suite.
+    known_suite_ids = {suite.suite_id for suite in index.suites}
+    orphaned_rows = [
+        _run_row(run)
+        for run in index.runs
+        if run.suite_id is not None and run.suite_id not in known_suite_ids
+    ]
+    if orphaned_rows:
+        children.append(
+            html.Details(
+                [
+                    html.Summary(
+                        f"Detached runs ({len(orphaned_rows)}) — suite not available locally",
+                        style={"fontWeight": "bold", "cursor": "pointer"},
+                    ),
+                    html.Div(
+                        [
+                            html.P(
+                                "These runs reference a suite whose manifest has not been downloaded.",
+                                style={"color": "#666", "margin": "8px 0 12px"},
+                            ),
+                            _make_run_table(
+                                {"type": "run-index-table", "suite": "__orphaned__"},
+                                orphaned_rows,
+                            ),
+                        ],
+                        style={"padding": "8px 0 0"},
+                    ),
+                ],
+                open=True,
+                style={
+                    "padding": "10px 12px",
+                    "marginBottom": "12px",
+                    "border": "1px solid #f59e0b",
+                    "borderRadius": "8px",
+                    "background": "#fffbeb",
+                },
+            )
+        )
+
+    if not index.suites and not standalone_rows and not orphaned_rows:
         children.append(
             html.Div(
                 "No runs found in this output directory.",
@@ -985,6 +1023,7 @@ def _detail_layout(run_path: str | None):
             [],
             _placeholder_figure("Select a run to inspect it here"),
             _placeholder_figure("Select a run to inspect it here"),
+            _placeholder_figure("Select a run to inspect it here"),
             _image_panel_children(None),
         )
 
@@ -1001,6 +1040,7 @@ def _detail_layout(run_path: str | None):
             [],
             _placeholder_figure("Download run to inspect it"),
             _placeholder_figure("Download run to inspect it"),
+            _placeholder_figure("Download run to inspect it"),
             _image_panel_children(None),
         )
 
@@ -1015,12 +1055,13 @@ def _detail_layout(run_path: str | None):
         html.Div(
             _detail_header_children(run, signature), style={"alignSelf": "center"}
         ),
-        _config_section(run),
+        _config_sections(run),
         columns,
         rows,
         styles,
         _make_eval_figure(run, None),
         _make_training_figure(run, None),
+        _make_pareto_figure(run, None),
         _image_panel_children(None),
     )
 
@@ -1092,10 +1133,17 @@ def build_app(
                 children=[
                     html.Div(
                         [
+                            html.Button(
+                                "Open run folder",
+                                id="open-folder-btn",
+                                n_clicks=0,
+                                disabled=True,
+                                type="button",
+                                style={**_action_button_style(), "flexShrink": "0"},
+                            ),
                             html.Div(
                                 id="detail-header-info",
                                 style={
-                                    "marginLeft": "16px",
                                     "alignSelf": "center",
                                     "fontSize": "13px",
                                 },
@@ -1104,6 +1152,7 @@ def build_app(
                         style={
                             "display": "flex",
                             "alignItems": "center",
+                            "gap": "10px",
                             "padding": "10px 20px",
                             "background": "#f8f9fa",
                             "borderBottom": "1px solid #dee2e6",
@@ -1200,6 +1249,18 @@ def build_app(
                                                 )
                                             ],
                                         ),
+                                        dcc.Tab(
+                                            label="Pareto",
+                                            children=[
+                                                dcc.Graph(
+                                                    id="detail-pareto-chart",
+                                                    figure=_placeholder_figure(
+                                                        "Select a run to inspect it here"
+                                                    ),
+                                                    config={"displayModeBar": True},
+                                                )
+                                            ],
+                                        ),
                                     ]
                                 ),
                                 style={"flex": "1 1 0", "minWidth": 0},
@@ -1225,6 +1286,15 @@ def build_app(
         ],
         style={"fontFamily": "sans-serif"},
     )
+
+    @app.callback(
+        Output("open-folder-btn", "disabled"),
+        Input("selected-run-store", "data"),
+    )
+    def toggle_open_folder_btn(run_path):
+        if not run_path:
+            return True
+        return not (Path(run_path) / "summary.json").exists()
 
     @app.callback(
         Output("detail-action-store", "data"),
@@ -1277,6 +1347,7 @@ def build_app(
         Output("detail-trial-table", "style_data_conditional"),
         Output("detail-eval-chart", "figure"),
         Output("detail-training-chart", "figure"),
+        Output("detail-pareto-chart", "figure"),
         Output("detail-image-panel", "children"),
         Input("selected-run-store", "data"),
     )
@@ -1317,6 +1388,7 @@ def build_app(
     @app.callback(
         Output("detail-eval-chart", "figure"),
         Output("detail-training-chart", "figure"),
+        Output("detail-pareto-chart", "figure"),
         Output("detail-image-panel", "children"),
         Output("detail-trial-table", "style_data_conditional"),
         Input("detail-selection-store", "data"),
@@ -1328,12 +1400,14 @@ def build_app(
             return (
                 _placeholder_figure("Select a run to inspect it here"),
                 _placeholder_figure("Select a run to inspect it here"),
+                _placeholder_figure("Select a run to inspect it here"),
                 _image_panel_children(None),
                 [],
             )
 
         if not (Path(run_path) / "summary.json").exists():
             return (
+                _placeholder_figure("Download run to inspect it"),
                 _placeholder_figure("Download run to inspect it"),
                 _placeholder_figure("Download run to inspect it"),
                 _image_panel_children(None),
@@ -1353,6 +1427,7 @@ def build_app(
         return (
             _make_eval_figure(run, selected_id),
             _make_training_figure(run, selected_id),
+            _make_pareto_figure(run, selected_id),
             _image_panel_children(selected_trial),
             styles,
         )
@@ -1376,6 +1451,34 @@ def build_app(
         # Increment counter to trigger re-render, and re-set run_path to re-trigger detail.
         return (current_counter or 0) + 1, run_path
 
+    @app.callback(
+        Output({"type": "run-index-table", "suite": ALL}, "data", allow_duplicate=True),
+        Input("download-complete-store", "data"),
+        State({"type": "run-index-table", "suite": ALL}, "data"),
+        State("selected-run-store", "data"),
+        prevent_initial_call=True,
+    )
+    def refresh_run_table_after_download(counter, all_rows, run_path):
+        if not counter or not run_path:
+            return [no_update] * len(all_rows)
+        run_dir = Path(run_path)
+        summary_path = run_dir / "summary.json"
+        if not summary_path.exists():
+            return [no_update] * len(all_rows)
+        try:
+            with open(summary_path) as f:
+                summary = json.load(f)
+            new_run_index = _run_index_from_summary(run_dir, summary)
+            new_row = _run_row(new_run_index)
+        except Exception:
+            return [no_update] * len(all_rows)
+        updated = []
+        for rows in all_rows:
+            updated.append(
+                [new_row if row.get("run_path") == run_path else row for row in rows]
+            )
+        return updated
+
     return app
 
 
@@ -1383,7 +1486,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Output run browser.")
     parser.add_argument(
         "run_path",
-        help="Path to the output/ directory or a specific run directory.",
+        nargs="?",
+        default="output",
+        help="Path to the output/ directory or a specific run directory (default: output/).",
     )
     parser.add_argument("--port", type=int, default=8050)
     parser.add_argument("--host", default="127.0.0.1")
