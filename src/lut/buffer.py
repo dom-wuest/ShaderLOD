@@ -16,7 +16,7 @@ class LUTBufferConfig:
     in_domain: list[tuple[float, float]]
 
     def __post_init__(self) -> None:
-        assert 1 <= self.input_dim <= 5, f"input_dim must be 1-5, got {self.input_dim}"
+        assert 1 <= self.input_dim <= 6, f"input_dim must be 1-6, got {self.input_dim}"
         assert self.output_dim >= 1
         assert len(self.resolutions) == self.input_dim
         assert len(self.in_domain) == self.input_dim

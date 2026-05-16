@@ -15,8 +15,9 @@
 
 import slangpy;
 
-// 5-D coordinate struct — keep local so slangpy exposes it on this module directly.
+// N-D coordinate structs — keep local so slangpy exposes them on this module directly.
 struct Query5D { float x0; float x1; float x2; float x3; float x4; };
+struct Query6D { float x0; float x1; float x2; float x3; float x4; float x5; };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1-D vectorised functions
@@ -93,6 +94,16 @@ float3 fill_gaussian_3d(float3 xyz, float sigma)
 float fill_ramp_5d(Query5D q)
 {
     return (q.x0 + q.x1 + q.x2 + q.x3 + q.x4) / 5.0;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6-D vectorised function
+// ─────────────────────────────────────────────────────────────────────────────
+
+// f(x0..x5) = mean(x0..x5)   domain [0, 1]⁶
+float fill_ramp_6d(Query6D q)
+{
+    return (q.x0 + q.x1 + q.x2 + q.x3 + q.x4 + q.x5) / 6.0;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

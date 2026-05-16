@@ -41,8 +41,12 @@ def _make_coord_buf(
         buf = spy.NDBuffer(device, module.float4.as_struct(), shape=(N,))
         buf.copy_from_numpy(coords)
         return buf
-    # 5-D: use Query5D struct defined in lut_fill_target.slang
-    buf = spy.NDBuffer(device, module.Query5D.as_struct(), shape=(N,))
+    if cfg.input_dim == 5:
+        buf = spy.NDBuffer(device, module.Query5D.as_struct(), shape=(N,))
+        buf.copy_from_numpy(coords)
+        return buf
+    # 6-D: use Query6D struct defined in lut_sample_texture.slang
+    buf = spy.NDBuffer(device, module.Query6D.as_struct(), shape=(N,))
     buf.copy_from_numpy(coords)
     return buf
 

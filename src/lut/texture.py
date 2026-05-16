@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import math
+import warnings
 from pathlib import Path
 
 import numpy as np
 import slangpy as spy
 
 from lut.buffer import LUTBuffer
+
+_F16_MAX = float(np.finfo(np.float16).max)
 
 _CHANNELS = 4
 _FORMAT = spy.Format.rgba16_float
@@ -18,11 +21,12 @@ class LUTTexture:
     """Upload a LUTBuffer to read-only GPU texture(s) for hardware-interpolated inference.
 
     Texture topology per input_dim:
-      1 → Texture2D(width=res0, height=1)              hardware bilinear
-      2 → Texture2D(width=res0, height=res1)            hardware bilinear
-      3 → Texture3D(width=res0, height=res1, depth=res2) hardware trilinear
-      4 → Texture2DArray(w=res0, h=res1, layers=res2*res3) manual lerp dims 2-3
-      5 → Texture2DArray(w=res0, h=res1, layers=res2*res3*res4) manual lerp 2-4
+      1 → Texture2D(width=res0, height=1)                         hardware bilinear
+      2 → Texture2D(width=res0, height=res1)                      hardware bilinear
+      3 → Texture3D(width=res0, height=res1, depth=res2)          hardware trilinear
+      4 → Texture2DArray(w=res0, h=res1, layers=res2*res3)        manual lerp dims 2-3
+      5 → Texture2DArray(w=res0, h=res1, layers=res2*res3*res4)   manual lerp dims 2-4
+      6 → Texture2DArray(w=res0, h=res1, layers=res2*res3*res4*res5) manual lerp dims 2-5
 
     For output_dim > 4: ceil(output_dim/4) textures are created, each holding
     4 packed rgba16_float channels.  ``self.textures`` returns the full list.
@@ -32,8 +36,8 @@ class LUTTexture:
 
     def __init__(self, device: spy.Device, buf: LUTBuffer) -> None:
         cfg = buf.config
-        if cfg.input_dim not in (1, 2, 3, 4, 5):
-            raise ValueError(f"LUTTexture supports input_dim 1-5, got {cfg.input_dim}")
+        if cfg.input_dim not in (1, 2, 3, 4, 5, 6):
+            raise ValueError(f"LUTTexture supports input_dim 1-6, got {cfg.input_dim}")
 
         self.device = device
         self.config = cfg
@@ -81,9 +85,21 @@ class LUTTexture:
         resolutions: list[int],
     ) -> spy.Texture:
         n_ch = data.shape[-1]
-        # Pad to 4 channels, convert to float16
+        # Clamp to float16 range before conversion; NaN/inf from the fill shader
+        # would otherwise silently corrupt the texture and crash the GPU driver.
+        n_bad = int(np.sum(~np.isfinite(data)) + np.sum(np.abs(data) > _F16_MAX))
+        if n_bad:
+            warnings.warn(
+                f"LUTTexture: {n_bad} value(s) outside float16 range "
+                f"(nan/inf or |v| > {_F16_MAX}); clamping before upload. "
+                "Check your fill shader for out-of-domain outputs.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        safe = np.nan_to_num(data, nan=0.0, posinf=_F16_MAX, neginf=-_F16_MAX)
+        safe = np.clip(safe, -_F16_MAX, _F16_MAX)
         pad_width = [(0, 0)] * len(resolutions) + [(0, _CHANNELS - n_ch)]
-        padded = np.pad(data, pad_width, mode="constant").astype(np.float16)
+        padded = np.pad(safe, pad_width, mode="constant").astype(np.float16)
 
         if input_dim == 1:
             # Texture2D(width=res0, height=1) — layout: (1, res0, 4)
@@ -258,16 +274,31 @@ class LUTTexture:
                 _result=np.ndarray,
             )
 
-        # input_dim == 5
-        q = query.reshape(N, 5)
-        q_buf = spy.NDBuffer(self.device, module.Query5D.as_struct(), shape=(N,))
+        if input_dim == 5:
+            q = query.reshape(N, 5)
+            q_buf = spy.NDBuffer(self.device, module.Query5D.as_struct(), shape=(N,))
+            q_buf.copy_from_numpy(q)
+            return module["sample_lut_texture_5d"](
+                q_buf,
+                tex,
+                samp,
+                resolutions[2],
+                resolutions[3],
+                resolutions[4],
+                _result=np.ndarray,
+            )
+
+        # input_dim == 6
+        q = query.reshape(N, 6)
+        q_buf = spy.NDBuffer(self.device, module.Query6D.as_struct(), shape=(N,))
         q_buf.copy_from_numpy(q)
-        return module["sample_lut_texture_5d"](
+        return module["sample_lut_texture_6d"](
             q_buf,
             tex,
             samp,
             resolutions[2],
             resolutions[3],
             resolutions[4],
+            resolutions[5],
             _result=np.ndarray,
         )

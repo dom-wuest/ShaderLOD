@@ -89,7 +89,7 @@ def _emit_lookup_body(cfg: LUTBufferConfig, num_textures: int) -> list[str]:
                 f" float2(coords[0], coords[1]),"
                 f" _f2_{t}, _f3_{t}, {res[2]}, {res[3]});"
             )
-        else:  # 5D
+        elif cfg.input_dim == 5:
             lines.append(
                 f"    float _f2_{t} = max(coords[2] * (float){res[2]} - 0.5, 0.0);"
             )
@@ -103,6 +103,25 @@ def _emit_lookup_body(cfg: LUTBufferConfig, num_textures: int) -> list[str]:
                 f"    float4 _s{t} = _lut_lerp5d(lut_textures[{t}], lut_sampler,"
                 f" float2(coords[0], coords[1]),"
                 f" _f2_{t}, _f3_{t}, _f4_{t}, {res[2]}, {res[3]}, {res[4]});"
+            )
+        else:  # 6D
+            lines.append(
+                f"    float _f2_{t} = max(coords[2] * (float){res[2]} - 0.5, 0.0);"
+            )
+            lines.append(
+                f"    float _f3_{t} = max(coords[3] * (float){res[3]} - 0.5, 0.0);"
+            )
+            lines.append(
+                f"    float _f4_{t} = max(coords[4] * (float){res[4]} - 0.5, 0.0);"
+            )
+            lines.append(
+                f"    float _f5_{t} = max(coords[5] * (float){res[5]} - 0.5, 0.0);"
+            )
+            lines.append(
+                f"    float4 _s{t} = _lut_lerp6d(lut_textures[{t}], lut_sampler,"
+                f" float2(coords[0], coords[1]),"
+                f" _f2_{t}, _f3_{t}, _f4_{t}, _f5_{t},"
+                f" {res[2]}, {res[3]}, {res[4]}, {res[5]});"
             )
 
     # Extract channels into out result parameter

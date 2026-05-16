@@ -14,6 +14,7 @@ import lut;
 
 // Keep local so slangpy exposes it on this module's dispatch kernels.
 struct Query5D { float x0; float x1; float x2; float x3; float x4; };
+struct Query6D { float x0; float x1; float x2; float x3; float x4; float x5; };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1-D  (Texture2D, width=res0, height=1)
@@ -90,4 +91,26 @@ float4 sample_lut_texture_5d(
     float f3 = max(query.x3 * (float)res3 - 0.5, 0.0);
     float f4 = max(query.x4 * (float)res4 - 0.5, 0.0);
     return _lut_lerp5d(tex, samp, float2(query.x0, query.x1), f2, f3, f4, res2, res3, res4);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6-D  (Texture2DArray, width=res0, height=res1, array_size=res2*res3*res4*res5)
+//       Dims 0-1: hardware bilinear.  Dims 2-5: manual lerp via _lut_lerp6d.
+// ─────────────────────────────────────────────────────────────────────────────
+
+float4 sample_lut_texture_6d(
+    Query6D                 query,  // x0..x5 all in [0,1]
+    Texture2DArray<float4>  tex,
+    SamplerState            samp,
+    int                     res2,
+    int                     res3,
+    int                     res4,
+    int                     res5
+)
+{
+    float f2 = max(query.x2 * (float)res2 - 0.5, 0.0);
+    float f3 = max(query.x3 * (float)res3 - 0.5, 0.0);
+    float f4 = max(query.x4 * (float)res4 - 0.5, 0.0);
+    float f5 = max(query.x5 * (float)res5 - 0.5, 0.0);
+    return _lut_lerp6d(tex, samp, float2(query.x0, query.x1), f2, f3, f4, f5, res2, res3, res4, res5);
 }
