@@ -26,15 +26,87 @@ from loader import OutputIndexData, RunIndexData, load_output_index  # noqa: E40
 from loader import RunData, _run_index_from_summary  # noqa: E402
 from sweep_dashboard import (  # noqa: E402
     _build_table,
+    _compute_error_image,
+    _encode_image,
     _fmt_ratio,
     _fmt_sci,
     _get_run,
-    _image_panel_children,
     _make_eval_figure,
     _make_pareto_figure,
     _make_training_figure,
     _styles_with_selection,
 )
+
+# ── UI color palette — change these to retheme the entire dashboard ────────
+C_BG = "#f8f9fa"  # header / section chrome background
+C_BG_WHITE = "#ffffff"  # card / table backgrounds
+C_BG_SUBTLE = "#fafafa"  # accordion inner fill
+C_BORDER = "#dee2e6"  # primary border
+C_BORDER_LIGHT = "#e5e7eb"  # light card borders
+C_TEXT = "#1f2937"  # primary text
+C_TEXT_SEC = "#374151"  # secondary text
+C_TEXT_MUTED = "#555"  # tertiary text
+C_TEXT_FAINT = "#888"  # labels / hints
+C_ACCENT = "#2563eb"  # link / accent blue
+C_ACCENT_GREEN = "#16a34a"  # speedup / positive
+C_HIST_REF = "#a78bfa"  # reference histogram bar color
+C_HIST_OPT = "#60a5fa"  # optimized histogram bar color
+C_HIST_SPEEDUP = "#16a34a"  # speedup annotation color
+
+# ── Objective metadata — formula strings + optimize direction ───────────────
+_OBJECTIVE_META: dict[str, dict] = {
+    "mse_mean": {"formula": "MSE", "goal": "minimize", "uses_k": False},
+    "speedup_over_error": {
+        "formula": "speedup / MSE",
+        "goal": "maximize",
+        "uses_k": False,
+    },
+    "speedup_log_error": {
+        "formula": "speedup · −log₁₀(MSE)",
+        "goal": "maximize",
+        "uses_k": False,
+    },
+    "log_speedup_scaled": {
+        "formula": "log₁₀(speedup) / (1 + k·MSE)",
+        "goal": "maximize",
+        "uses_k": True,
+    },
+    "log_speedup_psnr": {
+        "formula": "log₁₀(speedup) · PSNR",
+        "goal": "maximize",
+        "uses_k": False,
+    },
+    "clamped_speedup_log_error": {
+        "formula": "max(speedup−1, 0) · −log₁₀(MSE)",
+        "goal": "maximize",
+        "uses_k": False,
+    },
+    "speedup_minus1_log_error": {
+        "formula": "(speedup−1) · −log₁₀(MSE)",
+        "goal": "maximize",
+        "uses_k": False,
+    },
+}
+
+
+def _fmt_objective(obj: Any) -> str:
+    if obj is None:
+        return "—"
+    if isinstance(obj, dict):
+        name = str(obj.get("name") or "")
+        k_val = obj.get("k")
+    else:
+        name = str(obj)
+        k_val = None
+    meta = _OBJECTIVE_META.get(name)
+    if meta is None:
+        return name or "—"
+    goal_symbol = "↓ min" if meta["goal"] == "minimize" else "↑ max"
+    formula = meta["formula"]
+    if meta["uses_k"] and k_val is not None:
+        formula = formula.replace("k", _fmt_scalar(k_val))
+    return f"{formula}  ({goal_symbol})"
+
 
 try:
     from sync.orchestrator import RunSyncOrchestrator, SyncError  # type: ignore[import]
@@ -428,7 +500,7 @@ def _dataset_stats_section(run: RunData, signature: dict[str, Any]) -> html.Deta
         [
             html.Summary(
                 "Dataset collection stats",
-                style={"fontWeight": "800", "cursor": "pointer"},
+                style={"fontWeight": "700", "cursor": "pointer", "fontSize": "12px"},
             ),
             html.Div(
                 [
@@ -470,11 +542,12 @@ def _dataset_stats_section(run: RunData, signature: dict[str, Any]) -> html.Deta
         ],
         open=False,
         style={
-            "padding": "10px 12px",
-            "margin": "0 20px 12px",
+            "padding": "6px 10px",
+            "margin": "0 16px 6px",
             "border": "1px solid #ddd",
-            "borderRadius": "8px",
+            "borderRadius": "6px",
             "background": "#fafafa",
+            "fontSize": "12px",
         },
     )
 
@@ -520,13 +593,13 @@ def _detail_header_children(run: RunData, signature: dict[str, Any]) -> list:
     return [
         html.Div(
             [
-                html.Span(run.run_id, style={"fontSize": "22px", "fontWeight": "800"}),
+                html.Span(run.run_id, style={"fontSize": "15px", "fontWeight": "800"}),
                 _backend_badge(run.backend),
             ],
             style={
                 "display": "flex",
                 "alignItems": "center",
-                "gap": "10px",
+                "gap": "8px",
                 "flexWrap": "wrap",
             },
         ),
@@ -534,7 +607,7 @@ def _detail_header_children(run: RunData, signature: dict[str, Any]) -> list:
             [
                 html.Span(
                     f"shader {run.shader_id} · target {run.target_function} · trials {len(run.trials)} · best {run.best_trial_id or '—'}",
-                    style={"color": "#555", "fontSize": "13px"},
+                    style={"color": "#555", "fontSize": "11px"},
                 )
             ]
         ),
@@ -542,44 +615,28 @@ def _detail_header_children(run: RunData, signature: dict[str, Any]) -> list:
             [
                 html.Span(
                     [
-                        html.Span("Signature: ", style={"color": "#666"}),
+                        html.Span("Sig: ", style={"color": "#888"}),
                         html.Span(signature["signature"], style={"fontWeight": "700"}),
+                        html.Span(
+                            f"  ·  in {signature['input_dims'] if signature['input_dims'] is not None else '—'}"
+                            f"  ·  out {signature['output_dims'] if signature['output_dims'] is not None else '—'}"
+                            f"  ·  src {signature['source'] or '—'}",
+                            style={"color": "#888"},
+                        ),
                     ],
-                    style={"fontSize": "13px"},
+                    style={"fontSize": "11px"},
                 ),
             ],
+            style={"display": "flex", "alignItems": "center", "flexWrap": "wrap"},
+        ),
+        html.Div(
+            header_links,
             style={
                 "display": "flex",
-                "alignItems": "center",
-                "gap": "12px",
+                "gap": "6px",
                 "flexWrap": "wrap",
+                "marginTop": "2px",
             },
-        ),
-        html.Div(
-            [
-                html.Span(
-                    f"Input dims: {signature['input_dims'] if signature['input_dims'] is not None else '—'}",
-                    style={"fontSize": "12px", "color": "#555"},
-                ),
-                html.Span(
-                    f"Output dims: {signature['output_dims'] if signature['output_dims'] is not None else '—'}",
-                    style={"fontSize": "12px", "color": "#555"},
-                ),
-                html.Span(
-                    f"Params: {', '.join(signature['param_names']) if signature['param_names'] else '—'}",
-                    style={"fontSize": "12px", "color": "#555"},
-                ),
-                html.Span(
-                    f"Source: {signature['source']}"
-                    if signature["source"]
-                    else "Source: —",
-                    style={"fontSize": "12px", "color": "#888"},
-                ),
-            ],
-            style={"display": "flex", "gap": "16px", "flexWrap": "wrap"},
-        ),
-        html.Div(
-            header_links, style={"display": "flex", "gap": "8px", "flexWrap": "wrap"}
         ),
     ]
 
@@ -651,7 +708,7 @@ def _config_sections(run: RunData) -> list:
         [
             html.Summary(
                 "Run config snapshot",
-                style={"fontWeight": "800", "cursor": "pointer"},
+                style={"fontWeight": "700", "cursor": "pointer", "fontSize": "12px"},
             ),
             html.Div(
                 [
@@ -661,19 +718,20 @@ def _config_sections(run: RunData) -> list:
                 ],
                 style={
                     "display": "flex",
-                    "gap": "12px",
+                    "gap": "10px",
                     "flexWrap": "wrap",
-                    "paddingTop": "10px",
+                    "paddingTop": "8px",
                 },
             ),
         ],
         open=False,
         style={
-            "padding": "10px 12px",
-            "margin": "0 20px 12px",
+            "padding": "6px 10px",
+            "margin": "0 16px 6px",
             "border": "1px solid #ddd",
-            "borderRadius": "8px",
+            "borderRadius": "6px",
             "background": "#fafafa",
+            "fontSize": "12px",
         },
     )
 
@@ -735,6 +793,279 @@ def _placeholder_figure(message: str) -> go.Figure:
         margin=dict(l=40, r=20, t=40, b=40),
     )
     return figure
+
+
+def _make_perf_histogram(run: RunData, trial_id: str | None) -> go.Figure:
+    """Histogram of reference vs inference render times for one trial."""
+    # Resolve trial — prefer explicit selection, fall back to best trial.
+    target_id = trial_id or run.best_trial_id
+    trial = next((t for t in run.trials if t.trial_id == target_id), None)
+    if trial is None and run.trials:
+        trial = run.trials[0]
+
+    fig = go.Figure()
+
+    if trial is None or not trial.performance_history:
+        fig.add_annotation(
+            text="No performance data",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=12, color=C_TEXT_FAINT),
+        )
+        fig.update_layout(
+            template="plotly_white",
+            height=200,
+            margin=dict(l=40, r=10, t=30, b=30),
+        )
+        return fig
+
+    ph = trial.performance_history
+    ref_vals = [
+        h["perf/reference/mean_ms"] for h in ph if "perf/reference/mean_ms" in h
+    ]
+    inf_vals = [
+        h["perf/inference/mean_ms"] for h in ph if "perf/inference/mean_ms" in h
+    ]
+
+    if not ref_vals or not inf_vals:
+        fig.add_annotation(
+            text="No timing data",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=12, color=C_TEXT_FAINT),
+        )
+        fig.update_layout(
+            template="plotly_white",
+            height=200,
+            margin=dict(l=40, r=10, t=30, b=30),
+        )
+        return fig
+
+    import numpy as np
+
+    ref_arr = np.array(ref_vals)
+    inf_arr = np.array(inf_vals)
+    speedup = (
+        float(np.mean(ref_arr) / np.mean(inf_arr)) if np.mean(inf_arr) > 0 else 0.0
+    )
+
+    all_vals = list(ref_vals) + list(inf_vals)
+    lo, hi = min(all_vals), max(all_vals)
+    span = hi - lo or 1.0
+    nbins = 20
+
+    fig.add_trace(
+        go.Histogram(
+            x=ref_vals,
+            name="Reference",
+            xbins=dict(
+                start=lo - span * 0.05, end=hi + span * 0.05, size=span * 1.1 / nbins
+            ),
+            marker=dict(
+                color=C_HIST_REF, opacity=0.45, line=dict(color=C_HIST_REF, width=1.5)
+            ),
+            histnorm="percent",
+        )
+    )
+    fig.add_trace(
+        go.Histogram(
+            x=inf_vals,
+            name="Optimized",
+            xbins=dict(
+                start=lo - span * 0.05, end=hi + span * 0.05, size=span * 1.1 / nbins
+            ),
+            marker=dict(
+                color=C_HIST_OPT, opacity=0.45, line=dict(color=C_HIST_OPT, width=1.5)
+            ),
+            histnorm="percent",
+        )
+    )
+
+    # Vertical mean lines
+    for val, color in [
+        (float(np.mean(ref_arr)), C_HIST_REF),
+        (float(np.mean(inf_arr)), C_HIST_OPT),
+    ]:
+        fig.add_vline(x=val, line_width=1.5, line_dash="dash", line_color=color)
+
+    label = trial.wandb_run_name or trial.trial_id
+    _axis = dict(
+        showline=True,
+        linewidth=1,
+        linecolor="#d1d5db",
+        mirror=True,
+        showgrid=True,
+        gridcolor="#f0f0f0",
+    )
+    fig.update_layout(
+        barmode="overlay",
+        xaxis_title="Render time (ms)",
+        yaxis_title="Frequency (%)",
+        xaxis=_axis,
+        yaxis=_axis,
+        legend=dict(orientation="h", y=1.12, x=0, font=dict(size=10)),
+        template="plotly_white",
+        height=220,
+        margin=dict(l=45, r=10, t=40, b=35),
+        title=dict(
+            text=f"{speedup:.2f}× speedup  ·  {label}",
+            font=dict(size=11, color=C_ACCENT_GREEN),
+            x=0,
+            xanchor="left",
+        ),
+        uirevision=run.run_id,
+    )
+    return fig
+
+
+def _overview_panel_children(run: RunData) -> list:
+    """Key run stats for the top-left overview panel."""
+    objective_raw = (run.config.get("optimization") or {}).get("objective")
+    signature = _signature_details(run)
+
+    # suite_id lives in summary.json but not on RunData
+    suite_id: str | None = None
+    try:
+        with open(run.run_dir / "summary.json") as _f:
+            suite_id = json.load(_f).get("suite_id")
+    except Exception:
+        pass
+
+    items: list[tuple[str, str]] = [
+        ("shader", _fmt_scalar(run.shader_id)),
+        ("target", signature["signature"]),
+        ("trials", str(len(run.trials))),
+        ("best", _fmt_scalar(run.best_trial_id) if run.best_trial_id else "—"),
+        ("objective", _fmt_objective(objective_raw)),
+    ]
+    if suite_id:
+        items.insert(1, ("suite", str(suite_id)))
+
+    rows = []
+    for label, value in items:
+        rows.append(
+            html.Div(
+                [
+                    html.Span(
+                        label,
+                        style={
+                            "color": C_TEXT_FAINT,
+                            "minWidth": "64px",
+                            "fontSize": "11px",
+                            "flexShrink": "0",
+                        },
+                    ),
+                    html.Span(
+                        str(value),
+                        style={
+                            "fontWeight": "700",
+                            "fontSize": "11px",
+                            "color": C_TEXT,
+                            "wordBreak": "break-all",
+                        },
+                    ),
+                ],
+                style={"display": "flex", "gap": "8px", "lineHeight": "1.6"},
+            )
+        )
+    return rows
+
+
+def _image_comparison_children(trial: Any) -> list:
+    """Three images side-by-side: Reference | Inference | Error (|ref−inf|)."""
+    if trial is None:
+        return [
+            html.Div(
+                "Select a run to view images",
+                style={
+                    "color": C_TEXT_FAINT,
+                    "fontStyle": "italic",
+                    "fontSize": "12px",
+                    "padding": "16px",
+                    "textAlign": "center",
+                },
+            )
+        ]
+
+    label = trial.wandb_run_name or trial.trial_id
+
+    def _img_col(title: str, src: str | None) -> html.Div:
+        return html.Div(
+            [
+                html.Div(
+                    title,
+                    style={
+                        "fontSize": "10px",
+                        "color": C_TEXT_FAINT,
+                        "fontWeight": "700",
+                        "marginBottom": "4px",
+                        "textAlign": "center",
+                    },
+                ),
+                html.Img(
+                    src=src,
+                    style={
+                        "width": "100%",
+                        "display": "block",
+                        "borderRadius": "3px",
+                        "border": f"1px solid {C_BORDER_LIGHT}",
+                    },
+                )
+                if src
+                else html.Div(
+                    "(not available)",
+                    style={
+                        "color": C_TEXT_FAINT,
+                        "fontSize": "11px",
+                        "fontStyle": "italic",
+                        "textAlign": "center",
+                    },
+                ),
+            ],
+            style={"flex": "1 1 0", "minWidth": "0"},
+        )
+
+    ref_src = (
+        _encode_image(trial.reference_image_path)
+        if trial.reference_image_path
+        else None
+    )
+    inf_src = (
+        _encode_image(trial.inference_image_path)
+        if trial.inference_image_path
+        else None
+    )
+    err_src = (
+        _compute_error_image(trial.reference_image_path, trial.inference_image_path)
+        if trial.reference_image_path and trial.inference_image_path
+        else None
+    )
+
+    return [
+        html.Div(
+            label,
+            style={
+                "fontSize": "10px",
+                "color": C_TEXT_MUTED,
+                "marginBottom": "4px",
+                "paddingLeft": "2px",
+            },
+        ),
+        html.Div(
+            [
+                _img_col("Reference", ref_src),
+                _img_col("Inference", inf_src),
+                _img_col("Error (|ref−inf|)", err_src),
+            ],
+            style={"display": "flex", "gap": "6px"},
+        ),
+    ]
 
 
 def _run_row(run: RunIndexData) -> dict:
@@ -1010,51 +1341,160 @@ def _remote_run_placeholder(run_path: str) -> list:
     ]
 
 
+_BACK_HIDDEN: dict = {
+    "display": "none",
+    "background": "none",
+    "border": "none",
+    "fontSize": "20px",
+    "cursor": "pointer",
+    "color": C_TEXT_SEC,
+    "padding": "0 10px 0 0",
+    "lineHeight": "1",
+    "flexShrink": "0",
+}
+_BACK_VISIBLE: dict = {
+    "display": "inline-flex",
+    "alignItems": "center",
+    "background": "none",
+    "border": "none",
+    "fontSize": "20px",
+    "cursor": "pointer",
+    "color": C_TEXT_SEC,
+    "padding": "0 10px 0 0",
+    "lineHeight": "1",
+    "flexShrink": "0",
+}
+_HDR_LIST_SHOW: dict = {"display": "flex", "alignItems": "center", "flex": "1"}
+_HDR_LIST_HIDE: dict = {"display": "none"}
+_HDR_RUN_SHOW: dict = {
+    "display": "flex",
+    "alignItems": "center",
+    "gap": "8px",
+    "flex": "1",
+    "minWidth": "0",
+}
+_HDR_RUN_HIDE: dict = {"display": "none"}
+_HDR_ACTIONS_SHOW: dict = {
+    "display": "flex",
+    "alignItems": "center",
+    "gap": "6px",
+    "flexShrink": "0",
+}
+
+
+def _header_actions_children(run: RunData) -> list:
+    """Action buttons placed in the right section of the main header."""
+    relative_run_path = _relative_run_path(run.run_dir)
+    is_local = (run.run_dir / "summary.json").exists()
+    children: list = [
+        dcc.Clipboard(
+            id="copy-run-path-clipboard",
+            content=relative_run_path,
+            children="Copy path",
+            title="Copy relative run-dir path",
+            style=_action_button_style(),
+        ),
+        html.A(
+            "Shadertoy",
+            href=f"https://www.shadertoy.com/view/{run.shader_id}",
+            target="_blank",
+            style=_action_button_style(),
+        ),
+    ]
+    if run.sweep_id and run.wandb_entity and run.wandb_project:
+        children.append(
+            html.A(
+                "W&B sweep ↗",
+                href=f"https://wandb.ai/{run.wandb_entity}/{run.wandb_project}/sweeps/{run.sweep_id}",
+                target="_blank",
+                style=_action_button_style(),
+            )
+        )
+    children.append(
+        html.Button(
+            "📂",
+            id="open-folder-btn",
+            n_clicks=0,
+            disabled=not is_local,
+            type="button",
+            title="Open run folder",
+            style={**_action_button_style(), "fontSize": "14px", "padding": "4px 8px"},
+        )
+    )
+    return children
+
+
 def _detail_layout(run_path: str | None):
+    """Return 17-tuple consumed by render_selected_run callback."""
+    _ph = _placeholder_figure
     if not run_path:
         return (
-            {"display": "block"},
-            {"display": "none"},
-            {"display": "none"},
-            [],
-            [],
-            [],
-            [],
-            [],
-            _placeholder_figure("Select a run to inspect it here"),
-            _placeholder_figure("Select a run to inspect it here"),
-            _placeholder_figure("Select a run to inspect it here"),
-            _image_panel_children(None),
+            {"display": "block"},  # run-index-view.style
+            {"display": "none"},  # run-detail-view.style
+            _BACK_HIDDEN,  # back-btn.style
+            _HDR_LIST_SHOW,  # header-list-info.style
+            _HDR_RUN_HIDE,  # header-run-info.style
+            [],  # header-run-info.children
+            [],  # header-actions.children
+            [],  # detail-overview-panel.children
+            _image_comparison_children(None),  # detail-image-comparison.children
+            _ph("Select a run to inspect it here"),  # detail-perf-histogram.figure
+            [],  # detail-config-panel.children
+            [],  # detail-trial-table.columns
+            [],  # detail-trial-table.data
+            [],  # detail-trial-table.style_data_conditional
+            _ph("Select a run to inspect it here"),  # detail-eval-chart.figure
+            _ph("Select a run to inspect it here"),  # detail-training-chart.figure
+            _ph("Select a run to inspect it here"),  # detail-pareto-chart.figure
         )
 
-    # Remote-only run: summary.json not present locally yet.
+    run_id = Path(run_path).name
+
+    # Remote-only run — summary.json not present locally yet.
     if not (Path(run_path) / "summary.json").exists():
         return (
             {"display": "none"},
             {"display": "block"},
-            {"display": "none"},
-            html.Div(_remote_run_placeholder(run_path), style={"alignSelf": "center"}),
+            _BACK_VISIBLE,
+            _HDR_LIST_HIDE,
+            _HDR_RUN_SHOW,
+            [
+                html.Span(run_id, style={"fontWeight": "800", "fontSize": "15px"}),
+                _remote_badge(),
+            ],
+            [],  # no actions for remote run
+            [],  # overview empty
+            [html.Div(_remote_run_placeholder(run_path), style={"padding": "16px"})],
+            _ph("Download run to inspect it"),
             [],
             [],
             [],
             [],
-            _placeholder_figure("Download run to inspect it"),
-            _placeholder_figure("Download run to inspect it"),
-            _placeholder_figure("Download run to inspect it"),
-            _image_panel_children(None),
+            _ph("Download run to inspect it"),
+            _ph("Download run to inspect it"),
+            _ph("Download run to inspect it"),
         )
 
     run = _get_run(run_path)
-    signature = _signature_details(run)
     columns, rows, base_styles = _build_table(run)
     styles = _styles_with_selection(base_styles, None)
+    best_trial = next((t for t in run.trials if t.trial_id == run.best_trial_id), None)
+    if best_trial is None and run.trials:
+        best_trial = run.trials[0]
     return (
         {"display": "none"},
         {"display": "block"},
-        {"display": "inline-block", "marginRight": "14px"},
-        html.Div(
-            _detail_header_children(run, signature), style={"alignSelf": "center"}
-        ),
+        _BACK_VISIBLE,
+        _HDR_LIST_HIDE,
+        _HDR_RUN_SHOW,
+        [
+            html.Span(run.run_id, style={"fontWeight": "800", "fontSize": "15px"}),
+            _backend_badge(run.backend),
+        ],
+        _header_actions_children(run),
+        _overview_panel_children(run),
+        _image_comparison_children(best_trial),
+        _make_perf_histogram(run, run.best_trial_id),
         _config_sections(run),
         columns,
         rows,
@@ -1062,7 +1502,6 @@ def _detail_layout(run_path: str | None):
         _make_eval_figure(run, None),
         _make_training_figure(run, None),
         _make_pareto_figure(run, None),
-        _image_panel_children(None),
     )
 
 
@@ -1076,209 +1515,226 @@ def build_app(
     index = load_output_index(output_dir, orchestrator=orchestrator)
     initial_run_path = str(initial_run_dir) if initial_run_dir is not None else None
 
-    app = Dash(__name__, title="Output run browser")
+    _ph = _placeholder_figure
+
+    app = Dash(__name__, title="Output run browser", suppress_callback_exceptions=True)
     app.layout = html.Div(
         [
             dcc.Store(id="selected-run-store", data=initial_run_path),
             dcc.Store(id="detail-selection-store", data=None),
             dcc.Store(id="detail-action-store", data=None),
             dcc.Store(id="download-complete-store", data=0),
+            # ── Global header ──────────────────────────────────────────────
             html.Div(
                 [
-                    html.H2(
-                        "Run browser",
-                        style={"margin": 0, "fontSize": "22px"},
+                    html.Button(
+                        "←",
+                        id="back-btn",
+                        n_clicks=0,
+                        title="Back to run list",
+                        style=_BACK_HIDDEN,
                     ),
+                    # List view title (static, hidden when a run is open)
                     html.Div(
-                        f"{len(index.runs)} runs discovered in {index.output_dir}",
-                        style={"color": "#666", "marginTop": "4px"},
+                        id="header-list-info",
+                        children=[
+                            html.Span(
+                                "Run browser",
+                                style={"fontWeight": "800", "fontSize": "15px"},
+                            ),
+                            html.Span(
+                                f"  ·  {len(index.runs)} runs  ·  {index.output_dir}",
+                                style={
+                                    "color": C_TEXT_FAINT,
+                                    "fontSize": "11px",
+                                    "marginLeft": "8px",
+                                },
+                            ),
+                        ],
+                        style=_HDR_LIST_SHOW,
                     ),
+                    # Detail view: run title + badge (dynamic)
+                    html.Div(id="header-run-info", children=[], style=_HDR_RUN_HIDE),
+                    # Detail view: action buttons (dynamic, contains open-folder-btn)
+                    html.Div(id="header-actions", children=[], style=_HDR_ACTIONS_SHOW),
                 ],
                 style={
-                    "padding": "14px 20px",
-                    "borderBottom": "1px solid #dee2e6",
-                    "background": "#f8f9fa",
+                    "display": "flex",
+                    "alignItems": "center",
+                    "padding": "7px 16px",
+                    "borderBottom": f"1px solid {C_BORDER}",
+                    "background": C_BG,
+                    "gap": "0",
                 },
             ),
-            html.Div(
-                html.Button(
-                    "Back to run list",
-                    id="back-btn",
-                    n_clicks=0,
-                    style={
-                        "margin": "10px 20px 0",
-                        "fontSize": "12px",
-                        "padding": "4px 10px",
-                        "cursor": "pointer",
-                        "border": "1px solid #ccc",
-                        "borderRadius": "4px",
-                        "background": "white",
-                        "display": "none",
-                    },
-                ),
-                style={"padding": "0 0 0"},
-            ),
+            # ── Run list view ──────────────────────────────────────────────
             html.Div(
                 id="run-index-view",
                 children=[
-                    html.Div(
-                        _build_run_sections(index),
-                        style={"padding": "16px 20px"},
-                    )
+                    html.Div(_build_run_sections(index), style={"padding": "16px 20px"})
                 ],
                 style={"display": "block"},
             ),
+            # ── Run detail view ────────────────────────────────────────────
             html.Div(
                 id="run-detail-view",
                 children=[
+                    # Top info: 3-column flex row
                     html.Div(
                         [
-                            html.Button(
-                                "Open run folder",
-                                id="open-folder-btn",
-                                n_clicks=0,
-                                disabled=True,
-                                type="button",
-                                style={**_action_button_style(), "flexShrink": "0"},
-                            ),
                             html.Div(
-                                id="detail-header-info",
+                                id="detail-overview-panel",
+                                className="detail-top-overview",
                                 style={
-                                    "alignSelf": "center",
-                                    "fontSize": "13px",
+                                    "padding": "10px 14px",
+                                    "borderRight": f"1px solid {C_BORDER}",
+                                    "fontSize": "12px",
                                 },
                             ),
-                        ],
-                        style={
-                            "display": "flex",
-                            "alignItems": "center",
-                            "gap": "10px",
-                            "padding": "10px 20px",
-                            "background": "#f8f9fa",
-                            "borderBottom": "1px solid #dee2e6",
-                        },
-                    ),
-                    html.Div(id="detail-config-panel", children=[]),
-                    html.Div(
-                        [
                             html.Div(
+                                id="detail-image-comparison",
+                                className="detail-top-images",
+                                style={
+                                    "padding": "8px 12px",
+                                    "borderRight": f"1px solid {C_BORDER}",
+                                },
+                            ),
+                            html.Div(
+                                dcc.Graph(
+                                    id="detail-perf-histogram",
+                                    figure=_ph("Select a run"),
+                                    config={"displayModeBar": False},
+                                    style={"height": "220px"},
+                                ),
+                                className="detail-top-perf",
+                            ),
+                        ],
+                        className="detail-top-section",
+                        style={"borderBottom": f"1px solid {C_BORDER}"},
+                    ),
+                    # Config accordions (injected by callback)
+                    html.Div(id="detail-config-panel", children=[]),
+                    # Trials (collapsible, closed by default)
+                    html.Details(
+                        [
+                            html.Summary(
                                 [
-                                    html.Span(
-                                        "Trials",
-                                        style={
-                                            "fontWeight": "bold",
-                                            "fontSize": "14px",
-                                        },
-                                    ),
+                                    html.Span("Trials", style={"fontWeight": "700"}),
                                     html.Button(
-                                        "Clear selection",
+                                        "Clear",
                                         id="detail-clear-btn",
                                         n_clicks=0,
                                         style={
-                                            "marginLeft": "14px",
-                                            "fontSize": "12px",
-                                            "padding": "3px 10px",
+                                            "marginLeft": "12px",
+                                            "fontSize": "11px",
+                                            "padding": "1px 8px",
                                             "cursor": "pointer",
-                                            "border": "1px solid #ccc",
+                                            "border": f"1px solid {C_BORDER}",
                                             "borderRadius": "4px",
-                                            "background": "white",
+                                            "background": C_BG_WHITE,
+                                            "verticalAlign": "middle",
                                         },
                                     ),
                                 ],
-                                style={"marginBottom": "8px"},
-                            ),
-                            dash_table.DataTable(
-                                id="detail-trial-table",
-                                columns=[],
-                                data=[],
-                                active_cell=None,
-                                style_table={
-                                    "overflowX": "auto",
-                                    "maxHeight": "220px",
-                                    "overflowY": "auto",
-                                },
-                                fixed_rows={"headers": True},
-                                style_header={
-                                    "backgroundColor": "#f1f3f4",
-                                    "fontWeight": "bold",
-                                    "fontSize": "12px",
-                                    "border": "1px solid #ddd",
-                                },
-                                style_cell={
-                                    "fontSize": "12px",
-                                    "padding": "1px 1px",
-                                    "border": "1px solid #eee",
-                                    "whiteSpace": "nowrap",
-                                    "cursor": "pointer",
-                                },
-                                style_data_conditional=[],
-                                markdown_options={"link_target": "_blank"},
-                            ),
-                        ],
-                        style={
-                            "padding": "12px 20px",
-                            "borderBottom": "1px solid #dee2e6",
-                        },
-                    ),
-                    html.Div(
-                        [
-                            html.Div(
-                                dcc.Tabs(
-                                    [
-                                        dcc.Tab(
-                                            label="Evaluation",
-                                            children=[
-                                                dcc.Graph(
-                                                    id="detail-eval-chart",
-                                                    figure=_placeholder_figure(
-                                                        "Select a run to inspect it here"
-                                                    ),
-                                                    config={"displayModeBar": True},
-                                                )
-                                            ],
-                                        ),
-                                        dcc.Tab(
-                                            label="Training",
-                                            children=[
-                                                dcc.Graph(
-                                                    id="detail-training-chart",
-                                                    figure=_placeholder_figure(
-                                                        "Select a run to inspect it here"
-                                                    ),
-                                                    config={"displayModeBar": True},
-                                                )
-                                            ],
-                                        ),
-                                        dcc.Tab(
-                                            label="Pareto",
-                                            children=[
-                                                dcc.Graph(
-                                                    id="detail-pareto-chart",
-                                                    figure=_placeholder_figure(
-                                                        "Select a run to inspect it here"
-                                                    ),
-                                                    config={"displayModeBar": True},
-                                                )
-                                            ],
-                                        ),
-                                    ]
-                                ),
-                                style={"flex": "1 1 0", "minWidth": 0},
-                            ),
-                            html.Div(
-                                id="detail-image-panel",
-                                children=_image_panel_children(None),
                                 style={
-                                    "width": "300px",
-                                    "flexShrink": "0",
-                                    "overflowY": "auto",
-                                    "padding": "16px",
-                                    "borderLeft": "1px solid #dee2e6",
-                                    "background": "#fafafa",
+                                    "fontWeight": "700",
+                                    "fontSize": "12px",
+                                    "cursor": "pointer",
+                                    "padding": "6px 16px",
+                                    "userSelect": "none",
                                 },
                             ),
+                            html.Div(
+                                dash_table.DataTable(
+                                    id="detail-trial-table",
+                                    columns=[],
+                                    data=[],
+                                    active_cell=None,
+                                    style_table={
+                                        "overflowX": "auto",
+                                        "maxHeight": "160px",
+                                        "overflowY": "auto",
+                                    },
+                                    fixed_rows={"headers": True},
+                                    style_header={
+                                        "backgroundColor": "#f1f3f4",
+                                        "fontWeight": "bold",
+                                        "fontSize": "12px",
+                                        "border": f"1px solid {C_BORDER}",
+                                    },
+                                    style_cell={
+                                        "fontSize": "12px",
+                                        "padding": "1px 4px",
+                                        "border": f"1px solid {C_BORDER_LIGHT}",
+                                        "whiteSpace": "nowrap",
+                                        "cursor": "pointer",
+                                    },
+                                    style_data_conditional=[],
+                                    markdown_options={"link_target": "_blank"},
+                                ),
+                                style={"padding": "0 16px 8px"},
+                            ),
                         ],
-                        style={"display": "flex"},
+                        open=False,
+                        style={"borderBottom": f"1px solid {C_BORDER}"},
+                    ),
+                    # Plots (collapsible, open by default)
+                    html.Details(
+                        [
+                            html.Summary(
+                                "Plots",
+                                style={
+                                    "fontWeight": "700",
+                                    "fontSize": "12px",
+                                    "cursor": "pointer",
+                                    "padding": "6px 16px",
+                                    "userSelect": "none",
+                                },
+                            ),
+                            dcc.Tabs(
+                                [
+                                    dcc.Tab(
+                                        label="Evaluation",
+                                        children=[
+                                            dcc.Graph(
+                                                id="detail-eval-chart",
+                                                figure=_ph(
+                                                    "Select a run to inspect it here"
+                                                ),
+                                                config={"displayModeBar": True},
+                                            )
+                                        ],
+                                    ),
+                                    dcc.Tab(
+                                        label="Training",
+                                        children=[
+                                            dcc.Graph(
+                                                id="detail-training-chart",
+                                                figure=_ph(
+                                                    "Select a run to inspect it here"
+                                                ),
+                                                config={"displayModeBar": True},
+                                            )
+                                        ],
+                                    ),
+                                    dcc.Tab(
+                                        label="Pareto",
+                                        children=[
+                                            dcc.Graph(
+                                                id="detail-pareto-chart",
+                                                figure=_ph(
+                                                    "Select a run to inspect it here"
+                                                ),
+                                                config={"displayModeBar": True},
+                                            )
+                                        ],
+                                    ),
+                                ],
+                                vertical=True,
+                                style={"height": "100%"},
+                            ),
+                        ],
+                        open=True,
                     ),
                 ],
                 style={"display": "none"},
@@ -1288,27 +1744,17 @@ def build_app(
     )
 
     @app.callback(
-        Output("open-folder-btn", "disabled"),
-        Input("selected-run-store", "data"),
-    )
-    def toggle_open_folder_btn(run_path):
-        if not run_path:
-            return True
-        return not (Path(run_path) / "summary.json").exists()
-
-    @app.callback(
         Output("detail-action-store", "data"),
         Input("open-folder-btn", "n_clicks"),
         State("selected-run-store", "data"),
         prevent_initial_call=True,
     )
     def open_selected_run_folder(_clicks, run_path):
-        if not run_path:
+        if not _clicks or not run_path:
             return None
-
         try:
             _open_run_folder(Path(run_path))
-        except Exception as exc:  # pragma: no cover - platform-specific fallback
+        except Exception as exc:  # pragma: no cover
             return {"status": "error", "message": str(exc)}
         return {"status": "opened", "path": run_path}
 
@@ -1326,21 +1772,25 @@ def build_app(
             return None
         if not isinstance(triggered, dict):
             return None
-
-        for index, table_id in enumerate(table_ids):
+        for idx, table_id in enumerate(table_ids):
             if table_id == triggered:
-                active_cell = active_cells[index]
+                active_cell = active_cells[idx]
                 if active_cell is None:
                     return None
-                row = all_data[index][active_cell["row"]]
-                return row["run_path"]
+                return all_data[idx][active_cell["row"]]["run_path"]
         return None
 
     @app.callback(
         Output("run-index-view", "style"),
         Output("run-detail-view", "style"),
         Output("back-btn", "style"),
-        Output("detail-header-info", "children"),
+        Output("header-list-info", "style"),
+        Output("header-run-info", "style"),
+        Output("header-run-info", "children"),
+        Output("header-actions", "children"),
+        Output("detail-overview-panel", "children"),
+        Output("detail-image-comparison", "children"),
+        Output("detail-perf-histogram", "figure"),
         Output("detail-config-panel", "children"),
         Output("detail-trial-table", "columns"),
         Output("detail-trial-table", "data"),
@@ -1348,7 +1798,6 @@ def build_app(
         Output("detail-eval-chart", "figure"),
         Output("detail-training-chart", "figure"),
         Output("detail-pareto-chart", "figure"),
-        Output("detail-image-panel", "children"),
         Input("selected-run-store", "data"),
     )
     def render_selected_run(run_path):
@@ -1377,7 +1826,6 @@ def build_app(
     def update_detail_selection(active_cell, _clear_clicks, selected_run, current_row):
         if not selected_run:
             return None
-
         triggered = ctx.triggered_id
         if triggered in (None, "detail-clear-btn", "selected-run-store"):
             return None
@@ -1386,49 +1834,58 @@ def build_app(
         return current_row
 
     @app.callback(
-        Output("detail-eval-chart", "figure"),
-        Output("detail-training-chart", "figure"),
-        Output("detail-pareto-chart", "figure"),
-        Output("detail-image-panel", "children"),
-        Output("detail-trial-table", "style_data_conditional"),
+        Output("detail-eval-chart", "figure", allow_duplicate=True),
+        Output("detail-training-chart", "figure", allow_duplicate=True),
+        Output("detail-pareto-chart", "figure", allow_duplicate=True),
+        Output("detail-image-comparison", "children", allow_duplicate=True),
+        Output("detail-perf-histogram", "figure", allow_duplicate=True),
+        Output("detail-trial-table", "style_data_conditional", allow_duplicate=True),
         Input("detail-selection-store", "data"),
         Input("selected-run-store", "data"),
         Input("download-complete-store", "data"),
+        prevent_initial_call=True,
     )
     def render_detail_selection(selected_row, run_path, _download_trigger):
         if not run_path:
             return (
-                _placeholder_figure("Select a run to inspect it here"),
-                _placeholder_figure("Select a run to inspect it here"),
-                _placeholder_figure("Select a run to inspect it here"),
-                _image_panel_children(None),
+                _ph("Select a run to inspect it here"),
+                _ph("Select a run to inspect it here"),
+                _ph("Select a run to inspect it here"),
+                _image_comparison_children(None),
+                _ph("Select a run"),
                 [],
             )
-
         if not (Path(run_path) / "summary.json").exists():
             return (
-                _placeholder_figure("Download run to inspect it"),
-                _placeholder_figure("Download run to inspect it"),
-                _placeholder_figure("Download run to inspect it"),
-                _image_panel_children(None),
+                _ph("Download run to inspect it"),
+                _ph("Download run to inspect it"),
+                _ph("Download run to inspect it"),
+                _image_comparison_children(None),
+                _ph("Download run to inspect it"),
                 [],
             )
-
         run = _get_run(run_path)
         selected_trial = None
         selected_id = None
         if selected_row is not None and 0 <= selected_row < len(run.trials):
             selected_trial = run.trials[selected_row]
             selected_id = selected_trial.trial_id
-
+        # Fall back to best trial for images/histogram when nothing is selected
+        display_trial = selected_trial
+        if display_trial is None:
+            display_trial = next(
+                (t for t in run.trials if t.trial_id == run.best_trial_id), None
+            )
+            if display_trial is None and run.trials:
+                display_trial = run.trials[0]
         _, _, base_styles = _build_table(run)
         styles = _styles_with_selection(base_styles, selected_row)
-
         return (
             _make_eval_figure(run, selected_id),
             _make_training_figure(run, selected_id),
             _make_pareto_figure(run, selected_id),
-            _image_panel_children(selected_trial),
+            _image_comparison_children(display_trial),
+            _make_perf_histogram(run, selected_id or run.best_trial_id),
             styles,
         )
 

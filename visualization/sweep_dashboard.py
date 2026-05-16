@@ -149,17 +149,18 @@ def _compute_error_image(ref_path: Path, inf_path: Path) -> str | None:
 
 
 def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
-    """Three tall stacked charts: reference time, inference time, correctness."""
+    """2×2 grid: inference time (top-left), reference time (top-right), MSE (bottom-left)."""
     fig = make_subplots(
-        rows=3,
-        cols=1,
-        shared_xaxes=True,
+        rows=2,
+        cols=2,
         subplot_titles=[
-            "Reference render time (ms)",
             "Inference time (ms)",
+            "Reference render time (ms)",
             "Correctness error (MSE)",
+            "",
         ],
-        vertical_spacing=0.06,
+        vertical_spacing=0.12,
+        horizontal_spacing=0.08,
     )
 
     for idx, trial in enumerate(run.trials):
@@ -173,18 +174,21 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
         ph = trial.performance_history
         if ph:
             steps = [h["perf/step"] for h in ph]
-            for row, mean_key, min_key, max_key in [
+            # (row, col) -> metric keys
+            for row, col, mean_key, min_key, max_key in [
                 (
                     1,
-                    "perf/reference/mean_ms",
-                    "perf/reference/min_ms",
-                    "perf/reference/max_ms",
-                ),
-                (
-                    2,
+                    1,
                     "perf/inference/mean_ms",
                     "perf/inference/min_ms",
                     "perf/inference/max_ms",
+                ),
+                (
+                    1,
+                    2,
+                    "perf/reference/mean_ms",
+                    "perf/reference/min_ms",
+                    "perf/reference/max_ms",
                 ),
             ]:
                 mean_v = [h[mean_key] for h in ph]
@@ -202,7 +206,7 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
                         legendgroup=group,
                     ),
                     row=row,
-                    col=1,
+                    col=col,
                 )
                 fig.add_trace(
                     go.Scatter(
@@ -217,7 +221,7 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
                         legendgroup=group,
                     ),
                     row=row,
-                    col=1,
+                    col=col,
                 )
                 fig.add_trace(
                     go.Scatter(
@@ -232,7 +236,7 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
                         hovertemplate=f"{label}<br>step=%{{x}}<br>%{{y:.4f}} ms<extra></extra>",
                     ),
                     row=row,
-                    col=1,
+                    col=col,
                 )
 
         ch = trial.correctness_history
@@ -251,26 +255,38 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
                     showlegend=False,
                     hovertemplate=f"{label}<br>step=%{{x}}<br>error=%{{y:.3e}}<extra></extra>",
                 ),
-                row=3,
+                row=2,
                 col=1,
             )
 
-    fig.update_yaxes(title_text="ms", row=1, col=1)
-    fig.update_yaxes(title_text="ms", row=2, col=1)
-    fig.update_yaxes(title_text="MSE", type="log", row=3, col=1)
-    fig.update_xaxes(title_text="Trajectory step", row=3, col=1)
+    _ax = dict(
+        showline=True,
+        linewidth=1,
+        linecolor="#d1d5db",
+        mirror=True,
+        showgrid=True,
+        gridcolor="#f0f0f0",
+    )
+    fig.update_yaxes(title_text="ms", row=1, col=1, **_ax)
+    fig.update_yaxes(title_text="ms", row=1, col=2, **_ax)
+    fig.update_yaxes(title_text="MSE", type="log", row=2, col=1, **_ax)
+    fig.update_xaxes(title_text="Trajectory step", row=2, col=1, **_ax)
+    fig.update_xaxes(title_text="Trajectory step", row=2, col=2, **_ax)
+    fig.update_xaxes(row=1, col=1, **_ax)
+    fig.update_xaxes(row=1, col=2, **_ax)
+    fig.update_yaxes(row=2, col=2, **_ax)
     fig.update_layout(
-        height=1500,
+        height=560,
         showlegend=False,
         template="plotly_white",
-        margin=dict(l=60, r=20, t=60, b=40),
+        margin=dict(l=50, r=10, t=40, b=30),
         uirevision=run.run_id,
     )
     return fig
 
 
 def _make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
-    """Two tall stacked charts: training loss and validation loss per epoch."""
+    """Side-by-side: training loss (left) and validation loss (right)."""
     loss_metric = next(
         (
             t.training_history.loss_metric
@@ -281,14 +297,14 @@ def _make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
     )
 
     fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
+        rows=1,
+        cols=2,
+        shared_yaxes=True,
         subplot_titles=[
             f"Training loss  ({loss_metric})",
             f"Validation loss  ({loss_metric})",
         ],
-        vertical_spacing=0.08,
+        horizontal_spacing=0.06,
     )
 
     any_data = False
@@ -312,7 +328,7 @@ def _make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
             go.Scatter(x=th.epochs, y=th.train_loss, name=label, **common), row=1, col=1
         )
         fig.add_trace(
-            go.Scatter(x=th.epochs, y=th.val_loss, name=label, **common), row=2, col=1
+            go.Scatter(x=th.epochs, y=th.val_loss, name=label, **common), row=1, col=2
         )
 
     if not any_data:
@@ -326,14 +342,23 @@ def _make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
             font=dict(size=14, color="#888"),
         )
 
-    fig.update_yaxes(title_text="Loss", type="log", row=1, col=1)
-    fig.update_yaxes(title_text="Loss", type="log", row=2, col=1)
-    fig.update_xaxes(title_text="Epoch", row=2, col=1)
+    _ax = dict(
+        showline=True,
+        linewidth=1,
+        linecolor="#d1d5db",
+        mirror=True,
+        showgrid=True,
+        gridcolor="#f0f0f0",
+    )
+    fig.update_yaxes(title_text="Loss", type="log", row=1, col=1, **_ax)
+    fig.update_yaxes(row=1, col=2, **_ax)
+    fig.update_xaxes(title_text="Epoch", row=1, col=1, **_ax)
+    fig.update_xaxes(title_text="Epoch", row=1, col=2, **_ax)
     fig.update_layout(
-        height=1050,
+        height=380,
         showlegend=False,
         template="plotly_white",
-        margin=dict(l=60, r=20, t=60, b=40),
+        margin=dict(l=50, r=10, t=40, b=30),
         uirevision=run.run_id,
     )
     return fig
@@ -421,14 +446,21 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
             )
         )
 
+    _ax = dict(
+        showline=True,
+        linewidth=1,
+        linecolor="#d1d5db",
+        mirror=True,
+        showgrid=True,
+        gridcolor="#f0f0f0",
+    )
     fig.update_layout(
-        xaxis_title="Speedup ratio",
-        yaxis_title="MSE",
-        yaxis_type="log",
+        xaxis={**_ax, "title": "Speedup ratio"},
+        yaxis={**_ax, "title": "MSE", "type": "log"},
         legend=dict(orientation="h", y=-0.15),
         template="plotly_white",
-        height=600,
-        margin=dict(l=60, r=20, t=40, b=60),
+        height=380,
+        margin=dict(l=50, r=10, t=30, b=50),
         uirevision=run.run_id,
     )
     return fig

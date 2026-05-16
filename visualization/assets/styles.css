@@ -1,0 +1,58 @@
+/* Run detail — top info section: 3 columns (overview | images | perf stats) */
+.detail-top-section {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0;
+}
+
+.detail-top-overview {
+    flex: 1 1 180px;
+    min-width: 160px;
+    max-width: 260px;
+}
+
+.detail-top-images {
+    flex: 2 1 380px;
+    min-width: 300px;
+}
+
+.detail-top-perf {
+    flex: 1 1 180px;
+    min-width: 160px;
+    max-width: 300px;
+}
+
+/* At half-screen width: overview + perf in row 1, images full-width in row 2 */
+@media (max-width: 960px) {
+    .detail-top-overview {
+        order: 1;
+        max-width: 50%;
+    }
+    .detail-top-perf {
+        order: 2;
+        max-width: 50%;
+    }
+    .detail-top-images {
+        order: 3;
+        flex: 1 1 100%;
+        max-width: 100%;
+    }
+}
+
+/* Plots grid: 2 columns inside each tab, collapses to 1 at narrow width */
+.plots-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+}
+
+@media (max-width: 960px) {
+    .plots-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Vertical tabs: move tab list to the left */
+.vertical-tabs .tab {
+    writing-mode: horizontal-tb;
+}
