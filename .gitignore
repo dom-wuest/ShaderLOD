@@ -81,6 +81,11 @@ media/
 shadertoy_browser.cfg.json
 samples/ShaderParsing/tmp/
 
+# Claude
+.mcp.json
+.playwright-mcp/
+.claude/settings.local.json
+
 # Allow specific files 
 !samples/SlangpyTraining/nvidia-logo.png
 !experiments/ContextReuseBenchmark/context_reuse_target.jpg
