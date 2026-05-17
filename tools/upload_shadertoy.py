@@ -121,6 +121,11 @@ def main() -> int:
         action="store_true",
         help="Skip uploading shadertoys/<id>/shader.json.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Upload all shaders, even those already present on the remote.",
+    )
     args = parser.parse_args()
 
     repo_root: Path = args.repo_root.resolve()
@@ -145,12 +150,19 @@ def main() -> int:
             return 1
         print(f"Found {len(shader_ids)} shader(s): {', '.join(shader_ids)}\n")
 
+    remote_ids: set[str] = set()
+    if not args.force:
+        print("Fetching remote shader list…")
+        remote_ids = set(orch.list_remote_shader_ids())
+        print()
+
     print(_header())
     print(_sep())
 
     reports = []
+    n_skipped = 0
     for shader_id in shader_ids:
-        # Warn + skip if neither shadertoy nor slangtoy dir exists.
+        # Warn + skip if neither shadertoy nor slangtoy dir exists locally.
         shadertoy_present = (
             repo_root / "shadertoys" / shader_id / "shader.json"
         ).exists()
@@ -165,21 +177,35 @@ def main() -> int:
             )
             continue
 
+        if shader_id in remote_ids:
+            print(
+                f"{shader_id:<{_COL_ID}} │ "
+                f"{'—':<{_COL_SHADERTOY}} │ "
+                f"{'—':<{_COL_SLANGTOY}} │ "
+                f"{'—':<{_COL_MEDIA}} │ "
+                f"SKIPPED"
+            )
+            n_skipped += 1
+            continue
+
         report = orch.upload_shader(shader_id, include_shadertoy=not args.no_shadertoy)
         reports.append(report)
         print(_format_row(report))
 
-    if reports:
-        n_ok = sum(1 for r in reports if r.success)
-        print()
-        print(f"{n_ok}/{len(reports)} shader(s) uploaded successfully.")
-        if any(not r.success for r in reports):
-            print("\nErrors:")
-            for r in reports:
-                if not r.success:
-                    for err in r.errors:
-                        print(f"  [{r.shader_id}] {err}")
-            return 1
+    n_ok = sum(1 for r in reports if r.success)
+    n_failed = sum(1 for r in reports if not r.success)
+    print()
+    print(
+        f"{n_ok} uploaded, {n_skipped} skipped (already on remote), {n_failed} failed"
+        f" — {len(shader_ids)} total."
+    )
+    if any(not r.success for r in reports):
+        print("\nErrors:")
+        for r in reports:
+            if not r.success:
+                for err in r.errors:
+                    print(f"  [{r.shader_id}] {err}")
+        return 1
 
     return 0
 
