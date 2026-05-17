@@ -177,14 +177,33 @@ class LUTStage:
         duration = time.time() - start
 
         succeeded = [o for o in outcomes if o.status == "succeeded"]
-        best = (
-            min(
-                succeeded,
-                key=lambda o: o.mse_mean if o.mse_mean is not None else float("inf"),
+        objective_name = ctx.config.optimization.objective.name
+        if objective_name == "mse_mean":
+            best = (
+                min(
+                    succeeded,
+                    key=lambda o: (
+                        o.objective_score
+                        if o.objective_score is not None
+                        else float("inf")
+                    ),
+                )
+                if succeeded
+                else None
             )
-            if succeeded
-            else None
-        )
+        else:
+            best = (
+                max(
+                    succeeded,
+                    key=lambda o: (
+                        o.objective_score
+                        if o.objective_score is not None
+                        else float("-inf")
+                    ),
+                )
+                if succeeded
+                else None
+            )
         logger.info(
             f"LUT {'fixed' if is_fixed_run else 'sweep'} complete: "
             f"{len(succeeded)}/{len(outcomes)} trials succeeded in {duration:.1f}s.",
@@ -408,6 +427,7 @@ def _run_lut_trial(
             status="succeeded",
             mse_mean=float(eval_result.mse_mean),
             speedup_ratio_mean=float(eval_result.speedup_ratio),
+            objective_score=efficiency_score,
             extra={"fill_duration_s": fill_duration},
         )
         logger.info(
