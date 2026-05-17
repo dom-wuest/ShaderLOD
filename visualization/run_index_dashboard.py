@@ -32,6 +32,7 @@ from sweep_dashboard import (  # noqa: E402
     _fmt_sci,
     _get_run,
     _make_eval_figure,
+    _make_objective_figure,
     _make_pareto_figure,
     _make_training_figure,
     _styles_with_selection,
@@ -496,6 +497,56 @@ def _dataset_stats_section(run: RunData, signature: dict[str, Any]) -> html.Deta
             _fmt_duration(stats.collection_duration_s) if stats is not None else None,
         ),
     ]
+
+    # Build iTime timeline source label.
+    timeline_source: str | None = None
+    if stats is not None and stats.frames_rendered:
+        if stats.itimes_per_frame:
+            timeline_source = "W&B"
+        else:
+            dataset_cfg = run.config.get("dataset", {}) or {}
+            if dataset_cfg.get("time_interval") is not None:
+                timeline_source = "reconstructed from seed"
+
+    timeline_section = html.Div(
+        [
+            html.Div(
+                [
+                    html.Span(
+                        "Frame timeline",
+                        style={"fontWeight": "700"},
+                    ),
+                    *(
+                        [
+                            html.Span(
+                                f"({timeline_source})",
+                                style={
+                                    "color": C_TEXT_FAINT,
+                                    "fontSize": "10px",
+                                    "marginLeft": "6px",
+                                },
+                            )
+                        ]
+                        if timeline_source
+                        else []
+                    ),
+                ],
+                style={
+                    "display": "flex",
+                    "alignItems": "baseline",
+                    "gap": "4px",
+                    "marginBottom": "4px",
+                },
+            ),
+            dcc.Graph(
+                figure=_make_frame_timeline_figure(run),
+                config={"displayModeBar": False},
+                style={"height": "110px"},
+            ),
+        ],
+        style={"paddingTop": "10px"},
+    )
+
     return html.Details(
         [
             html.Summary(
@@ -539,6 +590,7 @@ def _dataset_stats_section(run: RunData, signature: dict[str, Any]) -> html.Deta
                     "paddingTop": "10px",
                 },
             ),
+            timeline_section,
         ],
         open=False,
         style={
@@ -746,7 +798,7 @@ def _parse_sort_value(column_id: str, value: Any) -> Any:
         return value
     if column_id == "total_duration_s" and isinstance(value, str):
         return float(value.rstrip("s"))
-    if column_id in {"mse_mean", "speedup_mean"} and isinstance(value, str):
+    if column_id in {"best_mse", "best_speedup"} and isinstance(value, str):
         return float(value)
     return value
 
@@ -924,6 +976,135 @@ def _make_perf_histogram(run: RunData, trial_id: str | None) -> go.Figure:
     return fig
 
 
+def _reconstruct_itimes_from_config(run: RunData) -> list[float]:
+    """Replay TimeUniformSampler RNG to reconstruct per-frame iTime values."""
+    import numpy as np
+
+    dataset_cfg = run.config.get("dataset", {}) or {}
+    time_interval = dataset_cfg.get("time_interval")
+    seed = dataset_cfg.get("random_seed")
+    frames = (run.dataset_stats.frames_rendered or 0) if run.dataset_stats else 0
+    if not time_interval or len(time_interval) != 2 or frames <= 0:
+        return []
+    min_t, max_t = float(time_interval[0]), float(time_interval[1])
+    rng = np.random.default_rng(seed)
+    return [float(rng.uniform(min_t, max_t)) for _ in range(frames)]
+
+
+def _make_frame_timeline_figure(run: RunData) -> go.Figure:
+    """Spike chart of per-frame iTime values with sample-count heights."""
+    import numpy as np
+
+    stats = run.dataset_stats
+    dataset_cfg = run.config.get("dataset", {}) or {}
+    time_interval = dataset_cfg.get("time_interval")
+
+    itimes = stats.itimes_per_frame if stats else []
+    samples = stats.samples_per_frame if stats else []
+
+    # Fallback: reconstruct iTime from config seed if W&B data not available.
+    if not itimes and stats and stats.frames_rendered:
+        itimes = _reconstruct_itimes_from_config(run)
+
+    fig = go.Figure()
+
+    if not itimes:
+        fig.add_annotation(
+            text="No frame timing data available",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=11, color=C_TEXT_FAINT),
+        )
+        fig.update_layout(
+            template="plotly_white",
+            height=90,
+            margin=dict(l=45, r=10, t=6, b=30),
+        )
+        return fig
+
+    n = len(itimes)
+    # Normalise sample counts to [0, 1] for spike heights; fall back to equal heights.
+    if samples and len(samples) == n:
+        arr = np.array(samples, dtype=float)
+        max_s = arr.max()
+        heights = (arr / max_s).tolist() if max_s > 0 else [1.0] * n
+        hover = [f"iTime: {t:.3f}s<br>samples: {s:,}" for t, s in zip(itimes, samples)]
+        have_counts = True
+    else:
+        heights = [1.0] * n
+        hover = [f"iTime: {t:.3f}s" for t in itimes]
+        have_counts = False
+
+    # Draw spikes as individual shapes (lines from y=0 to y=height).
+    for t, h in zip(itimes, heights):
+        fig.add_shape(
+            type="line",
+            x0=t,
+            x1=t,
+            y0=0,
+            y1=h,
+            line=dict(color=C_ACCENT_GREEN, width=1.5),
+        )
+
+    # Invisible scatter for hover tooltips.
+    fig.add_trace(
+        go.Scatter(
+            x=itimes,
+            y=heights,
+            mode="markers",
+            marker=dict(size=5, color=C_ACCENT_GREEN, opacity=0.7),
+            hovertext=hover,
+            hoverinfo="text",
+            showlegend=False,
+        )
+    )
+
+    # Interval boundary lines from config.
+    if time_interval and len(time_interval) == 2:
+        for boundary in time_interval:
+            fig.add_vline(
+                x=float(boundary),
+                line_width=1.5,
+                line_dash="dash",
+                line_color="#94a3b8",
+            )
+
+    x_range_lo = float(time_interval[0]) if time_interval else min(itimes)
+    x_range_hi = float(time_interval[1]) if time_interval else max(itimes)
+    padding = (x_range_hi - x_range_lo) * 0.03 or 0.5
+
+    y_axis_title = "samples (norm.)" if have_counts else ""
+    fig.update_layout(
+        template="plotly_white",
+        height=110,
+        margin=dict(l=45 if have_counts else 10, r=10, t=6, b=28),
+        xaxis=dict(
+            title=dict(text="iTime (s)", font=dict(size=10)),
+            range=[x_range_lo - padding, x_range_hi + padding],
+            showgrid=True,
+            gridcolor="#f0f0f0",
+            showline=True,
+            linewidth=1,
+            linecolor="#d1d5db",
+            tickfont=dict(size=9),
+        ),
+        yaxis=dict(
+            title=dict(text=y_axis_title, font=dict(size=9)),
+            range=[0, 1.15],
+            showgrid=False,
+            showticklabels=have_counts,
+            tickvals=[0, 0.5, 1.0],
+            ticktext=["0", "50%", "100%"],
+            tickfont=dict(size=8),
+        ),
+        plot_bgcolor=C_BG_WHITE,
+    )
+    return fig
+
+
 def _overview_panel_children(run: RunData) -> list:
     """Key run stats for the top-left overview panel."""
     objective_raw = (run.config.get("optimization") or {}).get("objective")
@@ -1078,8 +1259,9 @@ def _run_row(run: RunIndexData) -> dict:
         "suite_id": run.suite_id or "—",
         "total_duration_s": _fmt_duration(run.total_duration_s),
         "status": _fmt_status(run.status),
-        "mse_mean": _fmt_sci(run.mse_mean) if is_success else "—",
-        "speedup_mean": _fmt_ratio(run.speedup_ratio_mean) if is_success else "—",
+        "best_mse": _fmt_sci(run.mse_mean) if is_success else "—",
+        "best_speedup": _fmt_ratio(run.speedup_ratio_mean) if is_success else "—",
+        "objective": _fmt_objective(run.objective_name) if is_success else "—",
         "backend": run.backend,
         "is_local": run.is_local,
     }
@@ -1095,8 +1277,9 @@ def _make_run_table(table_id: Any, rows: list[dict]) -> dash_table.DataTable:
             {"name": "suite-id", "id": "suite_id"},
             {"name": "total duration", "id": "total_duration_s"},
             {"name": "success / failure", "id": "status"},
-            {"name": "mse_mean", "id": "mse_mean"},
-            {"name": "speedup mean", "id": "speedup_mean"},
+            {"name": "best MSE", "id": "best_mse"},
+            {"name": "best speedup", "id": "best_speedup"},
+            {"name": "objective", "id": "objective"},
             {"name": "backend", "id": "backend"},
         ],
         data=rows,
@@ -1207,15 +1390,44 @@ def _build_run_sections(index: OutputIndexData) -> list:
     )
 
     for suite in index.suites:
-        suite_rows = [
-            _run_row(run) for run in index.runs if run.suite_id == suite.suite_id
-        ]
+        suite_runs = [run for run in index.runs if run.suite_id == suite.suite_id]
+        suite_rows = [_run_row(run) for run in suite_runs]
+        remote_count = sum(1 for r in suite_runs if not r.is_local)
+        suite_download_btn = (
+            html.Button(
+                f"☁ Download {remote_count} remote run{'s' if remote_count != 1 else ''}",
+                id={"type": "download-suite-btn", "suite": suite.suite_id},
+                n_clicks=0,
+                style={
+                    "marginLeft": "10px",
+                    "fontSize": "11px",
+                    "padding": "2px 8px",
+                    "cursor": "pointer",
+                    "border": "1px solid #7dd3fc",
+                    "borderRadius": "999px",
+                    "background": "#e0f2fe",
+                    "color": "#0369a1",
+                    "fontWeight": "600",
+                    "verticalAlign": "middle",
+                },
+            )
+            if _orchestrator is not None and remote_count > 0
+            else None
+        )
         children.append(
             html.Details(
                 [
                     html.Summary(
-                        f"{suite.suite_id} ({len(suite_rows)} runs)",
-                        style={"fontWeight": "bold", "cursor": "pointer"},
+                        [
+                            html.Span(f"{suite.suite_id} ({len(suite_rows)} runs)"),
+                            *([suite_download_btn] if suite_download_btn else []),
+                        ],
+                        style={
+                            "fontWeight": "bold",
+                            "cursor": "pointer",
+                            "display": "flex",
+                            "alignItems": "center",
+                        },
                     ),
                     html.Div(
                         [
@@ -1311,14 +1523,13 @@ def _remote_run_placeholder(run_path: str) -> list:
         "☁ Download & view",
         id="download-run-btn",
         n_clicks=0,
-        **{"data-run-path": run_path},
         style={
             **_action_button_style(accent="#e0f2fe"),
             "color": "#0369a1",
             "border": "1px solid #7dd3fc",
         },
     )
-    return [
+    children: list = [
         html.Div(
             [
                 html.Span(run_id, style={"fontSize": "22px", "fontWeight": "800"}),
@@ -1327,18 +1538,20 @@ def _remote_run_placeholder(run_path: str) -> list:
             style={"display": "flex", "alignItems": "center", "gap": "10px"},
         ),
         html.Div(
-            "This run is stored in B2 and has not been downloaded yet.",
+            "This run is stored remotely and has not been downloaded yet.",
             style={"color": "#555", "fontSize": "13px", "marginTop": "6px"},
         ),
-        html.Div(
-            [download_btn],
-            style={"display": "flex", "gap": "8px", "marginTop": "10px"},
-        ),
-        html.Div(
-            id="download-status-msg",
-            style={"color": "#b91c1c", "fontSize": "12px", "marginTop": "6px"},
-        ),
     ]
+    # Only include the inline download button when the header-actions download
+    # button is NOT shown (i.e. no orchestrator configured).
+    if _orchestrator is None:
+        children.append(
+            html.Div(
+                [download_btn],
+                style={"display": "flex", "gap": "8px", "marginTop": "10px"},
+            )
+        )
+    return children
 
 
 _BACK_HIDDEN: dict = {
@@ -1424,8 +1637,34 @@ def _header_actions_children(run: RunData) -> list:
     return children
 
 
+def _remote_header_actions() -> list:
+    """Download button for the header actions area when a remote run is selected."""
+    if _orchestrator is None:
+        return []
+    return [
+        html.Button(
+            "☁ Download & view",
+            id="download-run-btn",
+            n_clicks=0,
+            style={
+                **_action_button_style(accent="#e0f2fe"),
+                "color": "#0369a1",
+                "border": "1px solid #7dd3fc",
+            },
+        ),
+        dcc.Loading(
+            html.Div(
+                id="download-status-msg",
+                style={"fontSize": "12px", "color": "#b91c1c"},
+            ),
+            type="dot",
+            color=C_ACCENT,
+        ),
+    ]
+
+
 def _detail_layout(run_path: str | None):
-    """Return 17-tuple consumed by render_selected_run callback."""
+    """Return 18-tuple consumed by render_selected_run callback."""
     _ph = _placeholder_figure
     if not run_path:
         return (
@@ -1446,6 +1685,7 @@ def _detail_layout(run_path: str | None):
             _ph("Select a run to inspect it here"),  # detail-eval-chart.figure
             _ph("Select a run to inspect it here"),  # detail-training-chart.figure
             _ph("Select a run to inspect it here"),  # detail-pareto-chart.figure
+            _ph("Select a run to inspect it here"),  # detail-objective-chart.figure
         )
 
     run_id = Path(run_path).name
@@ -1462,14 +1702,15 @@ def _detail_layout(run_path: str | None):
                 html.Span(run_id, style={"fontWeight": "800", "fontSize": "15px"}),
                 _remote_badge(),
             ],
-            [],  # no actions for remote run
-            [],  # overview empty
+            _remote_header_actions(),
             [html.Div(_remote_run_placeholder(run_path), style={"padding": "16px"})],
+            [],  # image comparison empty for remote runs
             _ph("Download run to inspect it"),
             [],
             [],
             [],
             [],
+            _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
@@ -1502,6 +1743,7 @@ def _detail_layout(run_path: str | None):
         _make_eval_figure(run, None),
         _make_training_figure(run, None),
         _make_pareto_figure(run, None),
+        _make_objective_figure(run, None),
     )
 
 
@@ -1568,12 +1810,19 @@ def build_app(
                 },
             ),
             # ── Run list view ──────────────────────────────────────────────
-            html.Div(
-                id="run-index-view",
-                children=[
-                    html.Div(_build_run_sections(index), style={"padding": "16px 20px"})
-                ],
-                style={"display": "block"},
+            dcc.Loading(
+                html.Div(
+                    id="run-index-view",
+                    children=[
+                        html.Div(
+                            _build_run_sections(index), style={"padding": "16px 20px"}
+                        )
+                    ],
+                    style={"display": "block"},
+                ),
+                type="circle",
+                color=C_ACCENT,
+                style={"position": "relative"},
             ),
             # ── Run detail view ────────────────────────────────────────────
             html.Div(
@@ -1729,6 +1978,18 @@ def build_app(
                                             )
                                         ],
                                     ),
+                                    dcc.Tab(
+                                        label="Objective",
+                                        children=[
+                                            dcc.Graph(
+                                                id="detail-objective-chart",
+                                                figure=_ph(
+                                                    "Select a run to inspect it here"
+                                                ),
+                                                config={"displayModeBar": True},
+                                            )
+                                        ],
+                                    ),
                                 ],
                                 vertical=True,
                                 style={"height": "100%"},
@@ -1754,6 +2015,7 @@ def build_app(
             return None
         try:
             _open_run_folder(Path(run_path))
+            print(f"[dashboard] Opening folder: {run_path}")
         except Exception as exc:  # pragma: no cover
             return {"status": "error", "message": str(exc)}
         return {"status": "opened", "path": run_path}
@@ -1798,6 +2060,7 @@ def build_app(
         Output("detail-eval-chart", "figure"),
         Output("detail-training-chart", "figure"),
         Output("detail-pareto-chart", "figure"),
+        Output("detail-objective-chart", "figure"),
         Input("selected-run-store", "data"),
     )
     def render_selected_run(run_path):
@@ -1837,6 +2100,7 @@ def build_app(
         Output("detail-eval-chart", "figure", allow_duplicate=True),
         Output("detail-training-chart", "figure", allow_duplicate=True),
         Output("detail-pareto-chart", "figure", allow_duplicate=True),
+        Output("detail-objective-chart", "figure", allow_duplicate=True),
         Output("detail-image-comparison", "children", allow_duplicate=True),
         Output("detail-perf-histogram", "figure", allow_duplicate=True),
         Output("detail-trial-table", "style_data_conditional", allow_duplicate=True),
@@ -1851,12 +2115,14 @@ def build_app(
                 _ph("Select a run to inspect it here"),
                 _ph("Select a run to inspect it here"),
                 _ph("Select a run to inspect it here"),
+                _ph("Select a run to inspect it here"),
                 _image_comparison_children(None),
                 _ph("Select a run"),
                 [],
             )
         if not (Path(run_path) / "summary.json").exists():
             return (
+                _ph("Download run to inspect it"),
                 _ph("Download run to inspect it"),
                 _ph("Download run to inspect it"),
                 _ph("Download run to inspect it"),
@@ -1884,6 +2150,7 @@ def build_app(
             _make_eval_figure(run, selected_id),
             _make_training_figure(run, selected_id),
             _make_pareto_figure(run, selected_id),
+            _make_objective_figure(run, selected_id),
             _image_comparison_children(display_trial),
             _make_perf_histogram(run, selected_id or run.best_trial_id),
             styles,
@@ -1892,21 +2159,27 @@ def build_app(
     @app.callback(
         Output("download-complete-store", "data"),
         Output("selected-run-store", "data", allow_duplicate=True),
+        Output("download-status-msg", "children"),
         Input("download-run-btn", "n_clicks"),
         State("selected-run-store", "data"),
         State("download-complete-store", "data"),
         prevent_initial_call=True,
     )
     def download_remote_run(n_clicks, run_path, current_counter):
-        if not n_clicks or not run_path or _orchestrator is None:
-            return no_update, no_update
+        if not n_clicks or not run_path:
+            return no_update, no_update, no_update
+        if _orchestrator is None:
+            return no_update, no_update, "Sync not configured."
         run_id = Path(run_path).name
+        print(f"[download] Downloading run '{run_id}' …")
         try:
             _orchestrator.ensure_run_local(run_id)
-        except Exception:
-            return no_update, no_update
+        except Exception as exc:
+            print(f"[download] ✗ Failed: {exc}")
+            return no_update, no_update, f"Download failed: {exc}"
+        print(f"[download] ✓ Done: {run_id}")
         # Increment counter to trigger re-render, and re-set run_path to re-trigger detail.
-        return (current_counter or 0) + 1, run_path
+        return (current_counter or 0) + 1, run_path, ""
 
     @app.callback(
         Output({"type": "run-index-table", "suite": ALL}, "data", allow_duplicate=True),
@@ -1935,6 +2208,47 @@ def build_app(
                 [new_row if row.get("run_path") == run_path else row for row in rows]
             )
         return updated
+
+    @app.callback(
+        Output("run-index-view", "children"),
+        Input({"type": "download-suite-btn", "suite": ALL}, "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def download_suite_runs(_all_clicks):
+        triggered = ctx.triggered_id
+        if (
+            not isinstance(triggered, dict)
+            or triggered.get("type") != "download-suite-btn"
+        ):
+            return no_update
+        if _orchestrator is None:
+            print("[download] Suite download requested but sync is not configured.")
+            return no_update
+        suite_id = triggered["suite"]
+        fresh_index = load_output_index(output_dir, orchestrator=_orchestrator)
+        remote_run_ids = [
+            r.run_id
+            for r in fresh_index.runs
+            if r.suite_id == suite_id and not r.is_local
+        ]
+        if not remote_run_ids:
+            print(f"[download] Suite '{suite_id}': no remote runs to download.")
+            return no_update
+        print(
+            f"[download] Suite '{suite_id}': downloading {len(remote_run_ids)} run(s) …"
+        )
+        for run_id in remote_run_ids:
+            print(f"[download]   → {run_id}")
+            try:
+                _orchestrator.ensure_run_local(run_id)
+                print(f"[download]   ✓ {run_id}")
+            except Exception as exc:
+                print(f"[download]   ✗ {run_id}: {exc}")
+        print(f"[download] Suite '{suite_id}': done. Rebuilding run list …")
+        fresh_index = load_output_index(output_dir, orchestrator=_orchestrator)
+        return [
+            html.Div(_build_run_sections(fresh_index), style={"padding": "16px 20px"})
+        ]
 
     return app
 

@@ -8,12 +8,44 @@ Usage:
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+_EPS = 1e-10
+
+
+def _compute_efficiency_score(
+    mse_mean: float,
+    speedup_ratio: float,
+    objective_name: str,
+    k: float = 50.0,
+) -> float:
+    """Inline copy of pipeline.efficiency.compute_efficiency_score (no heavy imports)."""
+    s = speedup_ratio
+    e = max(mse_mean, _EPS)
+    if objective_name == "mse_mean":
+        return mse_mean
+    if objective_name == "speedup_over_error":
+        return s / e
+    if objective_name == "speedup_log_error":
+        return s * (-math.log10(e))
+    if objective_name == "log_speedup_scaled":
+        return math.log10(max(s, _EPS)) / (1.0 + k * e)
+    if objective_name == "log_speedup_psnr":
+        psnr = 10.0 * math.log10(1.0 / e)
+        return math.log10(max(s, _EPS)) * psnr
+    if objective_name == "clamped_speedup_log_error":
+        return max(s - 1.0, 0.0) * (-math.log10(e))
+    if objective_name == "speedup_minus1_log_error":
+        return (s - 1.0) * (-math.log10(e))
+    return mse_mean  # fallback: treat as minimize-mse
+
 
 # Optional sync support (zero mandatory dependency — module may not be installed)
 try:
@@ -52,6 +84,9 @@ class TrialData:
     mse_min: float | None
     mse_max: float | None
     speedup_ratio: float | None
+    objective_score: (
+        float | None
+    )  # computed from objective formula; None for failed trials
 
     # Per-trajectory-step histories from eval_report.json
     # Each entry: {"correctness/step": int, "correctness/mse": float}
@@ -80,6 +115,9 @@ class DatasetStats:
     train_max: list[float]
     validation_min: list[float]
     validation_max: list[float]
+    # Per-frame collection data (loaded from W&B logs; empty when not available)
+    itimes_per_frame: list[float] = field(default_factory=list)
+    samples_per_frame: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -132,6 +170,7 @@ class RunIndexData:
     best_trial_id: str | None
     suite_id: str | None
     is_local: bool = True  # False for remote-only runs not yet downloaded
+    objective_name: str | None = None
 
     @property
     def started_at_label(self) -> str:
@@ -318,6 +357,105 @@ def _parse_datetime(text: str | None) -> datetime | None:
     return None
 
 
+def _load_dataset_wandb_data(
+    wandb_dir: Path, wandb_run_id: str | None
+) -> tuple[list[float], list[int]]:
+    """Return (itimes_per_frame, samples_per_frame) from the dataset collection W&B run.
+
+    Tries the run ID from stats.json first; falls back to the earliest run folder
+    in wandb_dir (dataset collection is always the first run).
+    """
+    if not wandb_dir.exists():
+        return [], []
+
+    run_dir_path: Path | None = None
+
+    # Try the stored run ID first.
+    if wandb_run_id:
+        matches = list(wandb_dir.glob(f"run-*-{wandb_run_id}"))
+        if matches:
+            run_dir_path = matches[0]
+
+    # Fall back to the earliest folder by name (timestamp-sorted).
+    if run_dir_path is None:
+        candidates = sorted(
+            [p for p in wandb_dir.iterdir() if p.is_dir() and p.name.startswith("run-")]
+        )
+        if candidates:
+            run_dir_path = candidates[0]
+
+    if run_dir_path is None:
+        return [], []
+
+    wandb_files = list(run_dir_path.glob("*.wandb"))
+    if not wandb_files:
+        return [], []
+
+    try:
+        from wandb.proto import wandb_internal_pb2  # type: ignore[import]
+        from wandb.sdk.internal.datastore import DataStore  # type: ignore[import]
+    except ImportError:
+        return [], []
+
+    store = DataStore()
+    store.open_for_scan(str(wandb_files[0]))
+
+    itimes: list[float] = []
+    samples: list[int] = []
+
+    try:
+        while True:
+            try:
+                raw = store.scan_record()
+            except (IndexError, AssertionError):
+                break
+            if raw is None:
+                break
+            _, data = raw[0], raw[1]
+            from wandb.proto import wandb_internal_pb2 as _pb  # noqa: F811
+
+            rec = _pb.Record()
+            try:
+                rec.ParseFromString(data)
+            except Exception:
+                continue
+            if rec.WhichOneof("record_type") != "history":
+                continue
+            items = {
+                i.nested_key[0]: i.value_json for i in rec.history.item if i.nested_key
+            }
+            if "dataset/collection/uniforms_used" in items:
+                import json as _json
+
+                try:
+                    uniforms_used = _json.loads(
+                        items["dataset/collection/uniforms_used"]
+                    )
+                    itimes = [
+                        float(u["iTime"])
+                        for u in uniforms_used
+                        if isinstance(u, dict) and "iTime" in u
+                    ]
+                except Exception:
+                    pass
+            if "dataset/collection/samples_per_frame" in items:
+                import json as _json
+
+                try:
+                    samples = [
+                        int(v)
+                        for v in _json.loads(
+                            items["dataset/collection/samples_per_frame"]
+                        )
+                    ]
+                except Exception:
+                    pass
+    finally:
+        store.close()
+
+    return itimes, samples
+
+
 def _load_dataset_stats(run_dir: Path) -> DatasetStats | None:
     stats_path = run_dir / "dataset" / "stats.json"
     if not stats_path.exists():
@@ -344,6 +482,9 @@ def _load_dataset_stats(run_dir: Path) -> DatasetStats | None:
     if not isinstance(extra, dict):
         extra = {}
 
+    wandb_run_id: str | None = extra.get("wandb_run_id")
+    itimes, samples = _load_dataset_wandb_data(run_dir / "wandb", wandb_run_id)
+
     return DatasetStats(
         collection_duration_s=stats.get("collection_duration_s"),
         frames_rendered=extra.get("frames_rendered"),
@@ -353,6 +494,8 @@ def _load_dataset_stats(run_dir: Path) -> DatasetStats | None:
         train_max=_as_float_list(train_stats.get("max")),
         validation_min=_as_float_list(validation_stats.get("min")),
         validation_max=_as_float_list(validation_stats.get("max")),
+        itimes_per_frame=itimes,
+        samples_per_frame=samples,
     )
 
 
@@ -363,10 +506,61 @@ def _format_datetime(value: datetime | None) -> str:
 def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexData:
     sweep = summary.get("sweep", {}) or {}
     trials = sweep.get("trials", []) or []
-    best_trial_id = sweep.get("best_trial_id")
-    best_trial = next(
-        (trial for trial in trials if trial.get("trial_id") == best_trial_id), None
-    )
+
+    # Read objective from config file (needed to pick the correct best trial).
+    objective_name = "mse_mean"
+    objective_k = 50.0
+    for cfg_name in ("resolved_config.json", "config.json"):
+        cfg_path = run_dir / cfg_name
+        if cfg_path.exists():
+            try:
+                with open(cfg_path) as _f:
+                    cfg = json.load(_f)
+                objective_raw = (cfg.get("optimization") or {}).get("objective") or {}
+                if isinstance(objective_raw, dict):
+                    objective_name = str(objective_raw.get("name") or "mse_mean")
+                    objective_k = float(objective_raw.get("k") or 50.0)
+                elif objective_raw:
+                    objective_name = str(objective_raw)
+            except Exception:
+                pass
+            break
+
+    # Find best trial using objective scores (compute when not stored).
+    is_minimize = objective_name == "mse_mean"
+    best_trial: dict[str, Any] | None = None
+    best_score: float | None = None
+
+    for trial in trials:
+        if trial.get("status") != "succeeded":
+            continue
+        obj = trial.get("objective_score")
+        if obj is None:
+            mse = trial.get("mse_mean")
+            speedup = trial.get("speedup_ratio_mean")
+            if mse is not None and speedup is not None:
+                try:
+                    obj = _compute_efficiency_score(
+                        float(mse), float(speedup), objective_name, objective_k
+                    )
+                except Exception:
+                    pass
+        if obj is None:
+            continue
+        if (
+            best_score is None
+            or (is_minimize and obj < best_score)
+            or (not is_minimize and obj > best_score)
+        ):
+            best_score = obj
+            best_trial = trial
+
+    # Fall back to the stored best_trial_id if objective computation failed.
+    if best_trial is None:
+        stored_best_id = sweep.get("best_trial_id")
+        best_trial = next(
+            (t for t in trials if t.get("trial_id") == stored_best_id), None
+        )
 
     return RunIndexData(
         run_id=summary.get("run_id", run_dir.name),
@@ -379,9 +573,10 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         status="failure" if summary.get("error") else "success",
         mse_mean=best_trial.get("mse_mean") if best_trial else None,
         speedup_ratio_mean=best_trial.get("speedup_ratio_mean") if best_trial else None,
-        best_trial_id=best_trial_id,
+        best_trial_id=best_trial.get("trial_id") if best_trial else None,
         suite_id=summary.get("suite_id"),
         is_local=True,
+        objective_name=objective_name,
     )
 
 
@@ -463,6 +658,15 @@ def load_output_index(
                         orchestrator.ensure_suite_local(remote_suite.suite_id)
                     except Exception:
                         pass
+                elif remote_suite.last_modified is not None:
+                    local_mtime = datetime.fromtimestamp(
+                        local_manifest.stat().st_mtime, tz=timezone.utc
+                    )
+                    if remote_suite.last_modified > local_mtime:
+                        try:
+                            orchestrator.refresh_suite_local(remote_suite.suite_id)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -580,6 +784,16 @@ def load_run(run_dir: str | Path) -> RunData:
 
     wandb_dir = run_dir / "wandb"
 
+    # ── Objective config ──────────────────────────────────────────────────
+    opt_cfg = config.get("optimization", {}) or {}
+    objective_raw = opt_cfg.get("objective") or {}
+    if isinstance(objective_raw, dict):
+        objective_name: str = str(objective_raw.get("name") or "mse_mean")
+        objective_k: float = float(objective_raw.get("k") or 50.0)
+    else:
+        objective_name = str(objective_raw) if objective_raw else "mse_mean"
+        objective_k = 50.0
+
     # ── Per-trial data ────────────────────────────────────────────────────
     trials: list[TrialData] = []
     for ts in summary.get("sweep", {}).get("trials", []):
@@ -612,16 +826,30 @@ def load_run(run_dir: str | Path) -> RunData:
         ref_img = trial_dir / "reference.png"
         inf_img = trial_dir / "inference.png"
 
+        trial_mse = ts.get("mse_mean")
+        trial_speedup = ts.get("speedup_ratio_mean")
+
+        # Read stored objective_score; compute from metrics when absent (old runs).
+        obj_score: float | None = ts.get("objective_score")
+        if obj_score is None and trial_mse is not None and trial_speedup is not None:
+            try:
+                obj_score = _compute_efficiency_score(
+                    float(trial_mse), float(trial_speedup), objective_name, objective_k
+                )
+            except Exception:
+                obj_score = None
+
         trials.append(
             TrialData(
                 trial_id=trial_id,
                 status=ts.get("status", "unknown"),
                 hparams=hparams,
-                mse_mean=ts.get("mse_mean"),
+                mse_mean=trial_mse,
                 mse_std=mse_std,
                 mse_min=mse_min,
                 mse_max=mse_max,
-                speedup_ratio=ts.get("speedup_ratio_mean"),
+                speedup_ratio=trial_speedup,
+                objective_score=obj_score,
                 correctness_history=correctness_history,
                 performance_history=performance_history,
                 training_history=training_history,
@@ -650,6 +878,20 @@ def load_run(run_dir: str | Path) -> RunData:
         for trial in trials:
             trial.wandb_run_name = run_names.get(trial.trial_id)
 
+    # Recompute best_trial_id from objective scores (fixes old runs that used min-MSE).
+    scored = [
+        t for t in trials if t.objective_score is not None and t.status == "succeeded"
+    ]
+    if scored:
+        if objective_name == "mse_mean":
+            best_trial_id: str | None = min(
+                scored, key=lambda t: t.objective_score
+            ).trial_id  # type: ignore[arg-type]
+        else:
+            best_trial_id = max(scored, key=lambda t: t.objective_score).trial_id  # type: ignore[arg-type]
+    else:
+        best_trial_id = summary.get("sweep", {}).get("best_trial_id")
+
     return RunData(
         run_id=summary["run_id"],
         run_dir=run_dir,
@@ -658,7 +900,7 @@ def load_run(run_dir: str | Path) -> RunData:
         backend=summary.get("backend", "mlp"),
         config=config,
         dataset_stats=dataset_stats,
-        best_trial_id=summary.get("sweep", {}).get("best_trial_id"),
+        best_trial_id=best_trial_id,
         trials=trials,
         varied_hparam_keys=_detect_varied_keys(trials),
         sweep_id=sweep_id,

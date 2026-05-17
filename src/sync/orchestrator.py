@@ -527,3 +527,24 @@ class RunSyncOrchestrator:
                 f"rclone failed downloading suite '{suite_id}':\n{proc.stderr.strip()}"
             )
         return local_suite_dir
+
+    def refresh_suite_local(self, suite_id: str) -> Path:
+        """Re-download suite manifest files that are newer on the remote.
+
+        Unlike ``ensure_suite_local``, this always syncs — it is used to pick
+        up suite manifests that were updated while the suite is still running.
+        """
+        local_suite_dir = self._local_suites_dir / suite_id
+        local_suite_dir.mkdir(parents=True, exist_ok=True)
+        remote_src = f"{self._suites_remote}/{suite_id}/"
+        try:
+            proc = self._rclone(
+                "copy", remote_src, str(local_suite_dir), "--update", timeout=120
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SyncError(f"Timed out refreshing suite '{suite_id}'") from exc
+        if proc.returncode != 0:
+            raise SyncError(
+                f"rclone failed refreshing suite '{suite_id}':\n{proc.stderr.strip()}"
+            )
+        return local_suite_dir

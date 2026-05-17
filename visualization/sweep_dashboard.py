@@ -466,9 +466,127 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
     return fig
 
 
+def _make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
+    """Scatter of objective score per trial with best-so-far frontier line."""
+    fig = go.Figure()
+
+    objective_raw = (run.config.get("optimization") or {}).get("objective") or {}
+    if isinstance(objective_raw, dict):
+        objective_name = str(objective_raw.get("name") or "mse_mean")
+    else:
+        objective_name = str(objective_raw) if objective_raw else "mse_mean"
+
+    is_minimize = objective_name == "mse_mean"
+
+    scored_pairs = [
+        (idx, trial)
+        for idx, trial in enumerate(run.trials)
+        if trial.objective_score is not None
+    ]
+
+    if not scored_pairs:
+        fig.add_annotation(
+            text="No objective score data available",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=14, color="#888"),
+        )
+        fig.update_layout(
+            template="plotly_white", height=380, margin=dict(l=50, r=10, t=40, b=30)
+        )
+        return fig
+
+    # Build best-so-far line (running min or max over scored trials in index order).
+    bsf_x: list[int] = []
+    bsf_y: list[float] = []
+    running_best: float | None = None
+    for idx, trial in scored_pairs:
+        s = trial.objective_score
+        if (
+            running_best is None
+            or (is_minimize and s < running_best)
+            or (not is_minimize and s > running_best)
+        ):
+            running_best = s
+        bsf_x.append(idx)
+        bsf_y.append(running_best)
+
+    if len(bsf_x) >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=bsf_x,
+                y=bsf_y,
+                mode="lines",
+                line=dict(color="black", width=1.5, dash="dash"),
+                name="Best so far",
+                hoverinfo="skip",
+                showlegend=True,
+            )
+        )
+
+    # Scatter points — one per trial.
+    for idx, trial in scored_pairs:
+        color = COLORS[idx % len(COLORS)]
+        is_best = trial.trial_id == run.best_trial_id
+        is_selected = selected_id is not None and trial.trial_id == selected_id
+        opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
+        label = _trial_label(trial, run.varied_hparam_keys)
+        mse_str = f"{trial.mse_mean:.3e}" if trial.mse_mean is not None else "—"
+        fig.add_trace(
+            go.Scatter(
+                x=[idx],
+                y=[trial.objective_score],
+                mode="markers",
+                marker=dict(
+                    symbol="star" if is_best else "circle",
+                    size=16 if is_best else (11 if is_selected else 8),
+                    color=color,
+                    line=dict(
+                        color="gold" if is_best else color, width=2 if is_best else 0
+                    ),
+                ),
+                opacity=opacity,
+                name=label,
+                hovertemplate=(
+                    f"{label}<br>trial index={idx}"
+                    f"<br>objective={trial.objective_score:.4g}"
+                    f"<br>mse={mse_str}"
+                    f"<extra></extra>"
+                ),
+                showlegend=False,
+            )
+        )
+
+    _ax = dict(
+        showline=True,
+        linewidth=1,
+        linecolor="#d1d5db",
+        mirror=True,
+        showgrid=True,
+        gridcolor="#f0f0f0",
+    )
+    fig.update_layout(
+        xaxis={**_ax, "title": "Trial index", "tickmode": "linear", "dtick": 1},
+        yaxis={**_ax, "title": objective_name.replace("_", " ")},
+        legend=dict(orientation="h", y=-0.15),
+        template="plotly_white",
+        height=380,
+        margin=dict(l=60, r=10, t=30, b=50),
+        uirevision=run.run_id,
+    )
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # Table helpers
 # ---------------------------------------------------------------------------
+
+
+def _fmt_objective_score(val: float | None) -> str:
+    return "—" if val is None else f"{val:.4g}"
 
 
 def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
@@ -481,6 +599,7 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
     columns += [
         {"name": "mse_mean", "id": "mse_mean"},
         {"name": "speedup", "id": "speedup"},
+        {"name": "objective", "id": "objective"},
         {
             "name": "W&B run",
             "id": "wb_name",
@@ -503,6 +622,7 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
             row[key] = _fmt_val(trial.hparams.get(key))
         row["mse_mean"] = _fmt_sci(trial.mse_mean)
         row["speedup"] = _fmt_ratio(trial.speedup_ratio)
+        row["objective"] = _fmt_objective_score(trial.objective_score)
         if trial.wandb_run_name and wandb_run_url_base:
             row["wb_name"] = (
                 f"[↗ {trial.wandb_run_name}]({wandb_run_url_base}/{trial.trial_id})"
@@ -819,6 +939,18 @@ def build_app(output_dir: Path, default_run_dir: Path) -> Dash:
                                         )
                                     ],
                                 ),
+                                dcc.Tab(
+                                    label="Objective",
+                                    children=[
+                                        dcc.Graph(
+                                            id="objective-chart",
+                                            figure=_make_objective_figure(
+                                                default_run, None
+                                            ),
+                                            config={"displayModeBar": True},
+                                        )
+                                    ],
+                                ),
                             ]
                         ),
                         style={"flex": "1 1 0", "minWidth": 0},
@@ -881,6 +1013,7 @@ def build_app(output_dir: Path, default_run_dir: Path) -> Dash:
         Output("eval-chart", "figure"),
         Output("training-chart", "figure"),
         Output("pareto-chart", "figure"),
+        Output("objective-chart", "figure"),
         Output("image-panel", "children"),
         Output("trial-table", "style_data_conditional"),
         Input("selection-store", "data"),
@@ -902,6 +1035,7 @@ def build_app(output_dir: Path, default_run_dir: Path) -> Dash:
             _make_eval_figure(run, selected_id),
             _make_training_figure(run, selected_id),
             _make_pareto_figure(run, selected_id),
+            _make_objective_figure(run, selected_id),
             _image_panel_children(selected_trial),
             styles,
         )
