@@ -236,6 +236,7 @@ def _collect_fresh_dataset(
     )
 
     start = time.time()
+    wandb_run_id: str | None = None
     with wandb.init(
         project=wandb_cfg.project,
         entity=wandb_cfg.entity,
@@ -249,6 +250,7 @@ def _collect_fresh_dataset(
             "target_function": target.name,
         },
     ) as run:
+        wandb_run_id = run.id
         collected = collect_dataset(
             device=device,
             run=run,
@@ -265,6 +267,7 @@ def _collect_fresh_dataset(
     extra = {
         "frames_rendered": int(collected.frames_rendered),
         "samples_per_frame_first_10": collected.samples_per_frame[:10],
+        "wandb_run_id": wandb_run_id,
         "wandb_run_name": run_name,
     }
     return (
