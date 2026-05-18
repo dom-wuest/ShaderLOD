@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import slangpy as spy
@@ -116,22 +117,29 @@ def npz_save(
     path: str | Path,
     geom: LUTGeometry,
     data: np.ndarray,
+    mapping_scale: np.ndarray | list[float] | None = None,
+    mapping_offset: np.ndarray | list[float] | None = None,
+    mapping_clamp: bool | None = None,
 ) -> None:
-    """Persist a LUT array + geometry to a .npz file."""
+    """Persist a LUT array + geometry (and optional Mapping) to a .npz file."""
     path = Path(path)
     expected = geom.data_shape()
     if data.shape != expected:
         raise ValueError(f"Expected data shape {expected}, got {data.shape}")
-    np.savez_compressed(
-        path,
-        data=data.astype(geom.np_dtype),
-        resolutions=np.array(geom.resolutions, dtype=np.int64),
-        output_dim=np.array(geom.output_dim, dtype=np.int64),
-        dtype=np.array(geom.dtype_label),
-    )
+    payload: dict[str, np.ndarray] = {
+        "data": data.astype(geom.np_dtype),
+        "resolutions": np.array(geom.resolutions, dtype=np.int64),
+        "output_dim": np.array(geom.output_dim, dtype=np.int64),
+        "dtype": np.array(geom.dtype_label),
+    }
+    if mapping_scale is not None:
+        payload["mapping_scale"] = np.asarray(mapping_scale, dtype=np.float32)
+        payload["mapping_offset"] = np.asarray(mapping_offset, dtype=np.float32)
+        payload["mapping_clamp"] = np.array(1 if mapping_clamp else 0, dtype=np.int64)
+    np.savez_compressed(path, **payload)
 
 
-def npz_load(path: str | Path) -> tuple[LUTGeometry, np.ndarray]:
+def npz_load(path: str | Path) -> tuple[LUTGeometry, np.ndarray, dict[str, Any] | None]:
     npz = np.load(path, allow_pickle=False)
     geom = LUTGeometry(
         resolutions=list(int(r) for r in npz["resolutions"].tolist()),
@@ -144,4 +152,16 @@ def npz_load(path: str | Path) -> tuple[LUTGeometry, np.ndarray]:
     expected = geom.data_shape()
     if arr.shape != expected:
         raise ValueError(f"Stored data shape {arr.shape} != expected {expected}")
-    return geom, arr
+    mapping = None
+    if "mapping_scale" in npz.files:
+        mapping = {
+            "scale": npz["mapping_scale"].astype(np.float32).tolist(),
+            "offset": npz["mapping_offset"].astype(np.float32).tolist(),
+            "clamp": bool(int(npz["mapping_clamp"])),
+        }
+    return geom, arr, mapping
+
+
+def size_bytes(geom: LUTGeometry) -> int:
+    """LUT storage size in bytes (n_cells * output_dim * dtype_size)."""
+    return geom.n_elems * geom.dtype_size

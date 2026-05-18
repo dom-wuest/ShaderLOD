@@ -9,10 +9,10 @@ from typing import Callable, Protocol
 
 import slangpy as spy
 
-from adapter.LUTAttachment import LUTRenderAttachment
+from adapter.BufferLUTAttachment import BufferLUTAttachment
 from adapter.NeuralAttachment import NeuralAttachment
-from lut.buffer import LUTBuffer
-from lut.texture import LUTTexture
+from lut_buffer import FillableBufferLUT, Mapping
+from lut_buffer.buffer_lut import _BufferLUTBase
 from renderer.Renderer import FragmentRenderer
 from rtxns.NeuralModules import InferenceModule
 
@@ -40,12 +40,12 @@ class _MLPLoadedSurrogate:
 
 @dataclass
 class _LUTLoadedSurrogate:
-    lut_texture: LUTTexture
-    linear: bool
+    lut: _BufferLUTBase
+    mapping: Mapping
     backend: str = "lut"
 
     def attach(self, renderer: FragmentRenderer) -> None:
-        renderer.attach(LUTRenderAttachment(self.lut_texture, linear=self.linear))
+        renderer.attach(BufferLUTAttachment(self.lut, self.mapping))
 
 
 SurrogateLoader = Callable[[SurrogateLoadContext], LoadedSurrogate]
@@ -77,9 +77,14 @@ def _load_lut(ctx: SurrogateLoadContext) -> LoadedSurrogate:
         hparams = json.loads(hparams_path.read_text(encoding="utf-8"))
         linear = str(hparams.get("sampling", "linear")).strip().lower() == "linear"
 
-    lut = LUTBuffer.load(lut_path)
-    lut_texture = LUTTexture(ctx.device, lut)
-    return _LUTLoadedSurrogate(lut_texture=lut_texture, linear=linear)
+    fillable, mapping = FillableBufferLUT.load(ctx.device, lut_path)
+    if mapping is None:
+        raise ValueError(
+            f"LUT artifact {lut_path} is missing the persisted Mapping; "
+            "regenerate the trial with the buffer-based LUT backend."
+        )
+    ro_lut = fillable.to_lerp_buffer_lut() if linear else fillable.to_buffer_lut()
+    return _LUTLoadedSurrogate(lut=ro_lut, mapping=mapping)
 
 
 def load_surrogate(

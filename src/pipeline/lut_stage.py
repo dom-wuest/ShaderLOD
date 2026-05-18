@@ -1,32 +1,37 @@
 """LUT surrogate backend.
 
-Fills a multi-dimensional lookup table (either from the training dataset via
-nearest-neighbour search, or by GPU-evaluating the target function on a
-regular grid), uploads it as GPU texture(s), and evaluates it against the
-canonical shader.
+Fills a multi-dimensional lookup table on the GPU by evaluating the target
+function on a regular grid (one cell per thread, dispatched in batches via
+a uniform offset), uploads the resulting buffer as a ``BufferLUT`` /
+``LerpBufferLUT``, and evaluates it against the canonical shader.
 
-Like the MLP backend, W&B is used to log each trial.  No training loop runs;
+Like the MLP backend, W&B is used to log each trial. No training loop runs;
 a "trial" is one combination of (resolution, sampling, filling_strategy).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import slangpy as spy
 import wandb
+from slangpy.experimental.gridarg import grid
 
-from adapter.LUTAttachment import LUTRenderAttachment
+from adapter.BufferLUTAttachment import BufferLUTAttachment
 from common.Logger import LogCategory
-from lut.autogen import LUTAutoGen
-from lut.buffer import LUTBufferConfig
-from lut.fill_cpu import fill_from_dataset
-from lut.fill_gpu import fill_from_target_buffered
-from lut.texture import LUTTexture
+from lut_buffer import (
+    FillableBufferLUT,
+    LUTGeometry,
+    Mapping,
+    SHADER_DIR as LUT_SHADER_DIR,
+    size_bytes,
+)
 from renderer.Renderer import FragmentRenderer
 from shader_parsing.generator import ShaderVariantGenerator
 
@@ -64,7 +69,7 @@ class _LUTHParams:
             filling_strategy=str(
                 sweep.get("filling_strategy", defaults.filling_strategy)
             ),
-            domain=defaults.domain,  # domain override is not swept; comes from config
+            domain=defaults.domain,
         )
 
     def resolve_resolutions(self, input_dim: int) -> list[int]:
@@ -77,6 +82,49 @@ class _LUTHParams:
                 )
             return self.resolution
         return [self.resolution] * input_dim
+
+
+# ---------------------------------------------------------------------------
+# Batched GPU fill
+# ---------------------------------------------------------------------------
+
+
+def _dispatch_batched_fill(
+    device: spy.Device,
+    fill_fn,
+    lut: FillableBufferLUT,
+    mapping: Mapping,
+    *,
+    n_cells: int,
+    batch_size: int,
+    logger,
+    trial_id: str,
+) -> None:
+    """Dispatch the auto-generated fill function in batches.
+
+    The shader takes ``(lut, mapping, thread_id, offset)`` where the effective
+    cell index is ``thread_id + offset``. Threads with ``idx >= n_cells``
+    early-exit, so the final batch may over-dispatch safely.
+    """
+    batch = max(1, min(int(batch_size), n_cells))
+    n_batches = math.ceil(n_cells / batch)
+    cmd = device.create_command_encoder()
+    for b in range(n_batches):
+        offset = b * batch
+        fill_fn.append_to(
+            cmd,
+            lut=lut,
+            mapping=mapping,
+            thread_id=grid((batch,)),
+            offset=offset,
+        )
+    device.submit_command_buffer(cmd.finish())
+    device.wait()
+    logger.info(
+        f"[trial {trial_id}] LUT fill dispatched in {n_batches} batch(es) "
+        f"of up to {batch} cells.",
+        category=LogCategory.TRAINING,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -96,15 +144,16 @@ class LUTStage:
         ctx.paths.sweep.mkdir(exist_ok=True)
         ctx.paths.trials.mkdir(exist_ok=True)
 
-        # Generate the LUT inference shader once for this run.
-        # (The autogen header written per-trial is what actually varies.)
+        # The fill shader only depends on the target function signature, so we
+        # generate it once per run. Inference variants are per-trial because
+        # sampling mode may be swept.
         generator = ShaderVariantGenerator()
-        lut_infer_path = ctx.paths.shaders / f"{ctx.config.shader_id}_lut_infer.slang"
-        generator.generate_lut_inference(
-            ctx.canonical_shader_path, ctx.target_info, lut_infer_path
+        fill_shader_path = ctx.paths.shaders / f"{ctx.config.shader_id}_lut_fill.slang"
+        generator.generate_lut_fill(
+            ctx.canonical_shader_path, ctx.target_info, fill_shader_path
         )
         logger.info(
-            f"Generated LUT inference shader: {lut_infer_path}",
+            f"Generated LUT fill shader: {fill_shader_path}",
             category=LogCategory.COMPILATION,
         )
 
@@ -123,7 +172,8 @@ class LUTStage:
             for _ in range(sweep_cfg.count):
                 outcome = _run_lut_trial(
                     ctx,
-                    lut_infer_path=lut_infer_path,
+                    fill_shader_path=fill_shader_path,
+                    generator=generator,
                     wandb_cfg=wandb_cfg,
                     extra_tags=["fixed-trial"],
                     group=group,
@@ -164,7 +214,8 @@ class LUTStage:
             def _trial_entry() -> None:
                 outcome = _run_lut_trial(
                     ctx,
-                    lut_infer_path=lut_infer_path,
+                    fill_shader_path=fill_shader_path,
+                    generator=generator,
                     wandb_cfg=wandb_cfg,
                 )
                 outcomes.append(outcome)
@@ -246,7 +297,8 @@ def _derive_domain(
 def _run_lut_trial(
     ctx: SurrogateContext,
     *,
-    lut_infer_path: Path,
+    fill_shader_path: Path,
+    generator: ShaderVariantGenerator,
     wandb_cfg,
     extra_tags: list[str] | None = None,
     group: str | None = None,
@@ -273,11 +325,36 @@ def _run_lut_trial(
         sweep_sample = dict(run.config) if run.config else {}
         hp = _LUTHParams.merge(defaults, sweep_sample)
 
+        if hp.sampling not in ("nn", "linear"):
+            raise TrialFailure(
+                f"Unknown sampling '{hp.sampling}'. Use 'nn' or 'linear'."
+            )
+
+        fan_in = payload.fan_in
+        fan_out = payload.fan_out
+        resolutions = hp.resolve_resolutions(fan_in)
+
+        X = payload.train_array[:, :fan_in].astype(np.float32)
+        domain = _derive_domain(X, hp, fan_in)
+
+        # Build geometry early so we can report size before any allocation.
+        geom = LUTGeometry(
+            resolutions=resolutions,
+            output_dim=fan_out,
+            dtype=spy.DataType.float32,
+        )
+        lut_bytes = size_bytes(geom)
+        lut_mib = lut_bytes / (1024**2)
+
         hparams_dict = {
             "resolution": hp.resolution,
+            "resolutions": resolutions,
             "sampling": hp.sampling,
             "filling_strategy": hp.filling_strategy,
-            "domain": hp.domain,
+            "domain": domain,
+            "size_bytes": lut_bytes,
+            "max_size_bytes": defaults.max_size_bytes,
+            "fill_batch_size": defaults.fill_batch_size,
         }
         (trial_dir / "hparams.json").write_text(
             json.dumps(hparams_dict, indent=2), encoding="utf-8"
@@ -286,54 +363,56 @@ def _run_lut_trial(
         run.summary["trial/dir"] = str(trial_dir)
         run.summary["trial/shader_id"] = pipeline_cfg.shader_id
         run.summary["trial/target_function"] = pipeline_cfg.target_function
-
-        fan_in = payload.fan_in
-        fan_out = payload.fan_out
-
-        resolutions = hp.resolve_resolutions(fan_in)
-
-        X = payload.train_array[:, :fan_in].astype(np.float32)
-        Y = payload.train_array[:, fan_in:].astype(np.float32)
-
-        domain = _derive_domain(X, hp, fan_in)
+        run.summary["lut/n_cells"] = geom.n_cells
+        run.summary["lut/size_bytes"] = lut_bytes
+        run.summary["lut/size_mib"] = lut_mib
+        run.summary["lut/sampling"] = hp.sampling
+        run.summary["lut/resolutions"] = resolutions
+        run.summary["lut/dtype"] = geom.dtype_label
 
         logger.info(
             f"[trial {run.id}] LUT: res={resolutions} sampling={hp.sampling} "
-            f"strategy={hp.filling_strategy} fan_in={fan_in} fan_out={fan_out}",
+            f"strategy={hp.filling_strategy} fan_in={fan_in} fan_out={fan_out} "
+            f"n_cells={geom.n_cells} size={lut_mib:.2f} MiB",
             category=LogCategory.TRAINING,
         )
 
-        cfg = LUTBufferConfig(
-            input_dim=fan_in,
-            output_dim=fan_out,
-            resolutions=resolutions,
-            in_domain=domain,
-        )
+        if lut_bytes > defaults.max_size_bytes:
+            raise TrialFailure(
+                f"LUT size {lut_mib:.2f} MiB exceeds max_size_bytes "
+                f"({defaults.max_size_bytes / (1024**2):.2f} MiB). "
+                "Lower the resolution or raise lut_defaults.max_size_bytes."
+            )
+
+        mapping = Mapping.from_domain(domain, clamp=True)
 
         # --- Fill LUT ---
-        fill_start = time.time()
         if hp.filling_strategy == "nn_dataset":
-            lut_buf = fill_from_dataset(cfg, X, Y)
-        elif hp.filling_strategy == "grid":
-            import slangpy as spy
-
-            generator = ShaderVariantGenerator()
-            fill_shader_path = (
-                ctx.paths.shaders / f"{pipeline_cfg.shader_id}_lut_fill.slang"
-            )
-            generator.generate_lut_fill(
-                ctx.canonical_shader_path, ctx.target_info, fill_shader_path
-            )
-            fill_module = spy.Module.load_from_file(
-                ctx.device, fill_shader_path.as_posix()
-            )
-            fn_name = f"fill_lut_{ctx.target_info.name}"
-            lut_buf = fill_from_target_buffered(cfg, ctx.device, fill_module, fn_name)
-        else:
             raise TrialFailure(
-                f"Unknown filling_strategy '{hp.filling_strategy}'. "
-                "Use 'grid' or 'nn_dataset'."
+                "filling_strategy='nn_dataset' is temporarily unavailable on the "
+                "buffer-based LUT backend. Use 'grid' for now."
             )
+        if hp.filling_strategy != "grid":
+            raise TrialFailure(
+                f"Unknown filling_strategy '{hp.filling_strategy}'. Use 'grid'."
+            )
+
+        fill_module = spy.Module.load_from_file(ctx.device, fill_shader_path.as_posix())
+        fill_fn_name = f"fill_lut_{ctx.target_info.name}"
+
+        fill_lut = FillableBufferLUT(ctx.device, geom)
+
+        fill_start = time.time()
+        _dispatch_batched_fill(
+            ctx.device,
+            fill_module[fill_fn_name],
+            fill_lut,
+            mapping,
+            n_cells=geom.n_cells,
+            batch_size=defaults.fill_batch_size,
+            logger=logger,
+            trial_id=run.id,
+        )
         fill_duration = time.time() - fill_start
         run.summary["lut/fill_duration_s"] = fill_duration
         logger.info(
@@ -341,45 +420,38 @@ def _run_lut_trial(
             category=LogCategory.TRAINING,
         )
 
-        # --- Persist LUT ---
+        # --- Persist LUT (data + geometry + mapping) ---
         lut_path = trial_dir / "lut.npz"
-        lut_buf.save(lut_path)
+        fill_lut.save(lut_path, mapping=mapping)
         run.summary["lut/npz_path"] = str(lut_path)
-        run.summary["lut/n_cells"] = cfg.n_cells
 
-        # --- Upload to GPU texture ---
-        lut_tex = LUTTexture(ctx.device, lut_buf)
-
-        # Write per-trial header copy for debugging / reproducibility.
-        autogen = LUTAutoGen()
-        lut_header_text = autogen.header_text(cfg)
-        (trial_dir / "lut_initializer_autogen.h").write_text(
-            lut_header_text, encoding="utf-8"
+        # --- Generate per-trial inference shader ---
+        inf_shader_path = (
+            ctx.paths.shaders
+            / f"{pipeline_cfg.shader_id}_lut_infer_{hp.sampling}_{run.id}.slang"
         )
-
-        # Produce a per-trial LUT inference shader with the header inlined so
-        # that device.load_program sees a unique path for each trial's LUT
-        # configuration, defeating the program cache.
-        base_lut_source = lut_infer_path.read_text(encoding="utf-8")
-        trial_lut_source = base_lut_source.replace(
-            '#include "lut_initializer_autogen.h"', lut_header_text.rstrip("\n"), 1
+        generator.generate_lut_inference(
+            ctx.canonical_shader_path,
+            ctx.target_info,
+            inf_shader_path,
+            sampling=hp.sampling,
         )
-        trial_lut_infer_path = (
-            ctx.paths.shaders / f"{lut_infer_path.stem}_{run.id}{lut_infer_path.suffix}"
-        )
-        trial_lut_infer_path.write_text(trial_lut_source, encoding="utf-8")
 
         # --- Inference attachment ---
-        linear = hp.sampling == "linear"
+        ro_lut = (
+            fill_lut.to_lerp_buffer_lut()
+            if hp.sampling == "linear"
+            else fill_lut.to_buffer_lut()
+        )
 
         def _attach(renderer: FragmentRenderer) -> None:
-            renderer.attach(LUTRenderAttachment(lut_tex, linear=linear))
+            renderer.attach(BufferLUTAttachment(ro_lut, mapping))
 
         eval_result = run_evaluation(
             device=ctx.device,
             shader_config=ctx.shader_config,
             canonical_shader_path=ctx.canonical_shader_path,
-            inference_shader_path=trial_lut_infer_path,
+            inference_shader_path=inf_shader_path,
             render=pipeline_cfg.render,
             eval_config=pipeline_cfg.evaluation,
             trajectory=ctx.evaluation_trajectory,
@@ -412,7 +484,11 @@ def _run_lut_trial(
             mse_mean=float(eval_result.mse_mean),
             speedup_ratio_mean=float(eval_result.speedup_ratio),
             objective_score=objective_score,
-            extra={"fill_duration_s": fill_duration},
+            extra={
+                "fill_duration_s": fill_duration,
+                "size_bytes": lut_bytes,
+                "n_cells": geom.n_cells,
+            },
         )
         logger.info(
             f"[trial {run.id}] succeeded — mse_mean={outcome.mse_mean:.6g}",

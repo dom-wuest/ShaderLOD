@@ -126,8 +126,10 @@ class LUTDefaults:
 
     resolution: list[int] | int = 16
     sampling: str = "linear"  # "nn" | "linear"
-    filling_strategy: str = "grid"  # "grid" | "nn_dataset"
+    filling_strategy: str = "grid"  # currently only "grid"
     domain: list[tuple[float, float]] | None = None  # override dataset domain
+    max_size_bytes: int = 2 * 1024**3  # safety guard against giant LUT allocations
+    fill_batch_size: int = 1 << 20  # cells dispatched per fill command
 
 
 @dataclass
@@ -309,6 +311,8 @@ def _build_lut_defaults(d: dict[str, Any]) -> LUTDefaults:
         sampling=str(d.get("sampling", "linear")),
         filling_strategy=str(d.get("filling_strategy", "grid")),
         domain=domain,
+        max_size_bytes=int(d.get("max_size_bytes", 2 * 1024**3)),
+        fill_batch_size=int(d.get("fill_batch_size", 1 << 20)),
     )
 
 

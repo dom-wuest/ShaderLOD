@@ -4,7 +4,7 @@ from .buffer_lut import (
     LerpBufferLUT,
     cell_centers_normalized,
 )
-from .config import LUTGeometry, SHADER_DIR, npz_load, npz_save
+from .config import LUTGeometry, SHADER_DIR, npz_load, npz_save, size_bytes
 from .mapping import Mapping
 
 __all__ = [
@@ -16,5 +16,6 @@ __all__ = [
     "SHADER_DIR",
     "npz_load",
     "npz_save",
+    "size_bytes",
     "cell_centers_normalized",
 ]

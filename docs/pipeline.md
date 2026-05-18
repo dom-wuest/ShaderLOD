@@ -143,12 +143,14 @@ Used when `backend` is `"lut"`.  Like `model_defaults`, any key can also
 appear in `sweep.parameters` to search over it (e.g. sweep over
 `resolution`).
 
-| Key                 | Type              | Default    | Notes                                                                 |
-|---------------------|-------------------|------------|-----------------------------------------------------------------------|
-| `resolution`        | int \| int[]      | `16`       | Grid resolution per dimension. A single int is broadcast to all dims. A list must have one entry per input dimension. |
-| `sampling`          | string            | `"linear"` | Texture sampler used at inference time. `"linear"` (bilinear/trilinear hardware interpolation) or `"nn"` (nearest neighbour). |
-| `filling_strategy`  | string            | `"grid"`   | How to populate the LUT cells. `"grid"` evaluates the target function on a regular grid via a GPU dispatch (accurate, fast). `"nn_dataset"` assigns each cell the dataset sample whose input is closest (nearest-neighbour lookup via KD-tree, CPU). |
-| `domain`            | `[[lo,hi],…]`     | `null`     | Optional per-dimension domain override. When absent the domain is computed as the per-dimension min/max of the training data. A list of `[lo, hi]` pairs, one per input dimension. |
+| Key                 | Type              | Default       | Notes                                                                 |
+|---------------------|-------------------|---------------|-----------------------------------------------------------------------|
+| `resolution`        | int \| int[]      | `16`          | Grid resolution per dimension. A single int is broadcast to all dims. A list must have one entry per input dimension. |
+| `sampling`          | string            | `"linear"`    | Lookup mode at inference time. `"linear"` selects `LerpBufferLUT` (multilinear interpolation, 2^IN buffer reads, clamp-to-edge). `"nn"` selects `BufferLUT` (single nearest-cell read). |
+| `filling_strategy`  | string            | `"grid"`      | How to populate the LUT cells. Currently only `"grid"` is supported — it dispatches the auto-generated fill shader on the GPU in batches, one thread per cell. `"nn_dataset"` is reserved but temporarily unavailable; setting it fails the trial with a clean error. |
+| `domain`            | `[[lo,hi],…]`     | `null`        | Optional per-dimension domain override. When absent the domain is computed as the per-dimension min/max of the training data. A list of `[lo, hi]` pairs, one per input dimension. |
+| `max_size_bytes`    | int               | `2147483648`  | Hard upper bound (in bytes) on `n_cells * output_dim * 4`. A trial whose LUT would exceed this is failed **before** any GPU allocation and the offending size is logged. Default is 2 GiB; raise it if you know what you're doing. |
+| `fill_batch_size`   | int               | `1048576`     | Number of cells dispatched per fill command. The shader runs `thread_id + offset` indexing so multiple batches are recorded into a single command encoder. Lower this if very high-dimensional LUTs cause GPU TDR / timeouts. |
 
 **Example — sweep over resolution:**
 
@@ -171,13 +173,14 @@ appear in `sweep.parameters` to search over it (e.g. sweep over
 
 **Output artefacts** (per trial, inside `sweep/trials/<trial_id>/`):
 
-| File                          | Contents                                               |
-|-------------------------------|--------------------------------------------------------|
-| `hparams.json`                | Resolved resolution, sampling, filling_strategy, domain |
-| `lut.npz`                     | Serialised `LUTBuffer` (data + config)                 |
-| `lut_initializer_autogen.h`   | Per-trial copy of the generated Slang header (for debugging / reproducibility) |
-| `reference.png` / `inference.png` | Still-frame renders (if enabled in `evaluation`)   |
-| `eval_report.json`            | Full evaluation metrics                                |
+| File                              | Contents                                               |
+|-----------------------------------|--------------------------------------------------------|
+| `hparams.json`                    | Resolved `resolution`, `resolutions`, `sampling`, `filling_strategy`, `domain`, `size_bytes`, `max_size_bytes`, `fill_batch_size` |
+| `lut.npz`                         | `FillableBufferLUT` payload: cell data + geometry (`resolutions`, `output_dim`, `dtype`) + the per-dim `Mapping` (`scale`, `offset`, `clamp_enabled`) used to convert world coords to `[0,1]^IN`. Loaded by `FillableBufferLUT.load(device, path)`. |
+| `reference.png` / `inference.png` | Still-frame renders (if enabled in `evaluation`)       |
+| `eval_report.json`                | Full evaluation metrics                                |
+
+**LUT-specific W&B summary keys** (in addition to the usual `eval/…` and `perf/…` keys): `lut/n_cells`, `lut/size_bytes`, `lut/size_mib`, `lut/sampling`, `lut/resolutions`, `lut/dtype`, `lut/fill_duration_s`, `lut/npz_path`. The size keys are logged **before** the buffer is allocated, so failed-due-to-`max_size_bytes` trials still record what was attempted.
 
 #### objective
 
@@ -186,21 +189,20 @@ the sweep metric from `name` — no need to set `sweep.metric` manually.
 
 | Key    | Type   | Default        | Notes |
 |--------|--------|----------------|-------|
-| `name` | string | `"mse_mean"`   | Objective identifier (see table below) |
+| `name` | string | `"neg_mean"`   | Objective identifier (see table below) |
 | `k`    | float  | `50.0`         | Scale factor used only by `log_speedup_scaled` |
 
-All log-based formulas use **log₁₀**. Everything except `mse_mean` is
-**maximised**; `mse_mean` is minimised.
+All log-based formulas use **log₁₀**. Everything is **maximised**.
 
 | `name`                       | Formula                                    | W&B metric logged |
 |------------------------------|--------------------------------------------|-------------------|
-| `mse_mean`                   | MSE (default)                              | `eval/mse_mean` ↓ |
-| `speedup_over_error`         | speedup / mse                              | `eval/efficiency/speedup_over_error` ↑ |
-| `speedup_log_error`          | speedup · (−log₁₀ mse)                    | `eval/efficiency/speedup_log_error` ↑ |
-| `log_speedup_scaled`         | log₁₀(speedup) / (1 + k · mse)            | `eval/efficiency/log_speedup_scaled` ↑ |
-| `log_speedup_psnr`           | log₁₀(speedup) · PSNR                     | `eval/efficiency/log_speedup_psnr` ↑ |
-| `clamped_speedup_log_error`  | max(speedup − 1, 0) · (−log₁₀ mse)        | `eval/efficiency/clamped_speedup_log_error` ↑ |
-| `speedup_minus1_log_error`   | (speedup − 1) · (−log₁₀ mse)              | `eval/efficiency/speedup_minus1_log_error` ↑ |
+| `neg_mean`                   | -MSE (default)                             | `eval/objective/neg_mean` |
+| `speedup_over_error`         | speedup / mse                              | `eval/objective/speedup_over_error` |
+| `speedup_log_error`          | speedup · (−log₁₀ mse)                    | `eval/objective/speedup_log_error` |
+| `log_speedup_scaled`         | log₁₀(speedup) / (1 + k · mse)            | `eval/objective/log_speedup_scaled` |
+| `log_speedup_psnr`           | log₁₀(speedup) · PSNR                     | `eval/objective/log_speedup_psnr` |
+| `clamped_speedup_log_error`  | max(speedup − 1, 0) · (−log₁₀ mse)        | `eval/objective/clamped_speedup_log_error` |
+| `speedup_minus1_log_error`   | (speedup − 1) · (−log₁₀ mse)              | `eval/objective/speedup_minus1_log_error` |
 
 The following metrics are always logged to W&B regardless of objective:
 `eval/mse_mean`, `eval/mse_std`, `eval/mse_min`, `eval/mse_max`,
@@ -260,9 +262,8 @@ output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 │   ├── <id>_collect.slang                    # data-collection variant (used by stage 5)
 │   ├── <id>_infer.slang                      # MLP base inference template
 │   ├── <id>_infer_<trial_id>.slang           # MLP per-trial shader (defines inlined)
-│   ├── <id>_lut_infer.slang                  # LUT base inference template (lut backend only)
-│   ├── <id>_lut_infer_<trial_id>.slang       # LUT per-trial shader (header inlined)
-│   └── <id>_lut_fill.slang                   # LUT GPU-fill shader (lut+grid strategy only)
+│   ├── <id>_lut_fill.slang                                  # LUT GPU-fill shader (one per run; uses FillableBufferLUT + Mapping; lut backend only)
+│   └── <id>_lut_infer_<sampling>_<trial_id>.slang           # LUT per-trial inference shader (concrete BufferLUT or LerpBufferLUT baked in)
 ├── dataset/
 │   ├── dataset.npz             # train + validation as float arrays
 │   └── stats.json              # per-column min/mean/max + collection stats
@@ -273,8 +274,7 @@ output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
 │           ├── hparams.json
 │           ├── weights.json                    # MLP: serialised weights
 │           ├── model_initializer_autogen.h     # MLP: defines for this trial (debugging)
-│           ├── lut.npz                         # LUT: serialised LUTBuffer
-│           ├── lut_initializer_autogen.h       # LUT: header for this trial (debugging)
+│           ├── lut.npz                         # LUT: data + geometry + Mapping (load with FillableBufferLUT.load)
 │           ├── reference.png   # if eval.save_reference_image
 │           ├── inference.png   # if eval.save_inference_image
 │           ├── eval_report.json

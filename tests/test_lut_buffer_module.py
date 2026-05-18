@@ -69,7 +69,8 @@ def test_npz_roundtrip(tmp_path: Path):
     data = np.arange(24, dtype=np.float32).reshape(3, 4, 2)
     path = tmp_path / "x.npz"
     npz_save(path, g, data)
-    g2, data2 = npz_load(path)
+    g2, data2, m = npz_load(path)
+    assert m is None
     assert g2.resolutions == g.resolutions
     assert g2.output_dim == g.output_dim
     assert g2.dtype == g.dtype
@@ -132,7 +133,7 @@ def test_save_load_roundtrip_through_gpu(device, tmp_path: Path):
     src = LerpBufferLUT(device, g, data)
     path = tmp_path / "lut.npz"
     src.save(path)
-    dst = LerpBufferLUT.load(device, path)
+    dst, _ = LerpBufferLUT.load(device, path)
     np.testing.assert_allclose(dst.download(), data, atol=0)
 
 

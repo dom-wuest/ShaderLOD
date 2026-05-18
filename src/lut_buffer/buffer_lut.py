@@ -20,6 +20,7 @@ import numpy as np
 import slangpy as spy
 
 from .config import LUTGeometry, npz_load, npz_save
+from .mapping import Mapping
 
 
 # ---------------------------------------------------------------------------
@@ -103,8 +104,18 @@ class _BufferLUTBase:
     def download(self) -> np.ndarray:
         return _download(self.data, self.geom)
 
-    def save(self, path: str | Path) -> None:
-        npz_save(path, self.geom, self.download())
+    def save(self, path: str | Path, mapping: Mapping | None = None) -> None:
+        if mapping is None:
+            npz_save(path, self.geom, self.download())
+        else:
+            npz_save(
+                path,
+                self.geom,
+                self.download(),
+                mapping_scale=mapping.scale,
+                mapping_offset=mapping.offset,
+                mapping_clamp=mapping.clamp,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -135,9 +146,12 @@ class BufferLUT(_BufferLUTBase):
         _upload(self.data, data, self.geom)
 
     @classmethod
-    def load(cls, device: spy.Device, path: str | Path) -> "BufferLUT":
-        geom, arr = npz_load(path)
-        return cls(device, geom, arr)
+    def load(
+        cls, device: spy.Device, path: str | Path
+    ) -> tuple["BufferLUT", Mapping | None]:
+        geom, arr, m = npz_load(path)
+        mapping = _mapping_from_payload(m)
+        return cls(device, geom, arr), mapping
 
 
 class LerpBufferLUT(_BufferLUTBase):
@@ -165,9 +179,12 @@ class LerpBufferLUT(_BufferLUTBase):
         _upload(self.data, data, self.geom)
 
     @classmethod
-    def load(cls, device: spy.Device, path: str | Path) -> "LerpBufferLUT":
-        geom, arr = npz_load(path)
-        return cls(device, geom, arr)
+    def load(
+        cls, device: spy.Device, path: str | Path
+    ) -> tuple["LerpBufferLUT", Mapping | None]:
+        geom, arr, m = npz_load(path)
+        mapping = _mapping_from_payload(m)
+        return cls(device, geom, arr), mapping
 
     # CPU reference (used by tests). Mirrors the Slang implementation.
     def sample_cpu(self, coords: np.ndarray) -> np.ndarray:
@@ -205,11 +222,13 @@ class FillableBufferLUT(_BufferLUTBase):
         return LerpBufferLUT(self.device, self.geom, buffer=self.data)
 
     @classmethod
-    def load(cls, device: spy.Device, path: str | Path) -> "FillableBufferLUT":
-        geom, arr = npz_load(path)
+    def load(
+        cls, device: spy.Device, path: str | Path
+    ) -> tuple["FillableBufferLUT", Mapping | None]:
+        geom, arr, m = npz_load(path)
         obj = cls(device, geom)
         _upload(obj.data, arr, geom)
-        return obj
+        return obj, _mapping_from_payload(m)
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +272,12 @@ def _lerp_cpu(data: np.ndarray, geom: LUTGeometry, coords: np.ndarray) -> np.nda
         idx_tuple = tuple(idx[:, d] for d in range(IN))
         out += w[:, None] * data[idx_tuple]
     return out
+
+
+def _mapping_from_payload(m: dict[str, Any] | None) -> Mapping | None:
+    if m is None:
+        return None
+    return Mapping(scale=m["scale"], offset=m["offset"], clamp=m["clamp"])
 
 
 def cell_centers_normalized(geom: LUTGeometry) -> np.ndarray:

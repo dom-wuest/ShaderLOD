@@ -38,6 +38,13 @@ def create_spy_device(
         if TRAINING_BUFFER_SHADER_PATH not in auto_include_paths:
             auto_include_paths.append(TRAINING_BUFFER_SHADER_PATH)
 
+    # lut_buffer shaders are always discoverable; the module is small and the
+    # generated LUT fill/inference shaders need ilut.slang etc. on the path.
+    from lut_buffer import SHADER_DIR as LUT_BUFFER_SHADER_DIR
+
+    if LUT_BUFFER_SHADER_DIR not in auto_include_paths:
+        auto_include_paths.append(LUT_BUFFER_SHADER_DIR)
+
     if "training_buffer.TrainingSampleBuffer" in sys.modules:
         from training_buffer.TrainingSampleBuffer import (
             TRAINING_SAMPLE_BUFFER_SHADER_PATH,

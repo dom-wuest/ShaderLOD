@@ -52,7 +52,6 @@ from .types import (
 
 if TYPE_CHECKING:
     from .types import CallGraph
-    from lut.buffer import LUTBufferConfig
 
 
 # ---------------------------------------------------------------------------
@@ -1056,25 +1055,24 @@ class ShaderVariantGenerator:
         func_info: FunctionInfo,
         output_path: Path | str,
     ) -> Path:
-        """Write a buffered LUT-fill shader for *func_info*.
+        """Write a GPU LUT-fill shader using ``FillableBufferLUT`` + ``Mapping``.
 
         Strategy
         --------
         Copy the original shader source verbatim (so the target function is
-        available) and append a ``void fill_lut_<name>(int idx,
-        StructuredBuffer<float> in_coords, RWStructuredBuffer<float> out_data)``
-        wrapper that:
+        available) and append a ``void fill_lut_<name>(FillableBufferLUT<...>
+        lut, Mapping<IN> mapping, uint thread_id, uint offset)`` wrapper that:
 
-        1. Reads ``n_in`` floats from ``in_coords[idx * n_in + d]`` and
-           reconstructs the typed parameter(s) expected by the target function.
-        2. Calls the target function (capturing any return value and ``out``
-           parameters).
-        3. Writes all output floats to ``out_data[idx * n_out + k]``.
+        1. Computes ``idx = thread_id + offset`` and early-exits if out-of-range.
+        2. ``lut.to_coord(idx)`` returns the cell-center in ``[0,1]^IN``,
+           which is converted to world coords by ``mapping.reverse``.
+        3. The world coords are unpacked into the target function's typed
+           parameters, the target is called, and outputs are written via
+           ``lut.fill(idx, ...)``.
 
-        The resulting shader is designed to be dispatched via
-        :func:`fill_from_target_buffered` using ``idx=grid((N_cells,))``.
-        The caller is responsible for precomputing ``in_coords`` (cell-centre
-        coordinates in the original domain) and constructing ``out_data``.
+        The resulting shader is meant to be dispatched in batches with
+        ``thread_id=grid((batch,))`` and a varying ``offset`` uniform — see
+        ``pipeline.lut_stage._dispatch_batched_fill``.
         """
         source_path = Path(source_path)
         output_path = Path(output_path)
@@ -1091,8 +1089,7 @@ class ShaderVariantGenerator:
             raise ValueError(
                 f"Target function '{func_info.name}' has no float outputs."
             )
-
-        # 1. Declare / read all parameters in original order
+        # 1. Declare / read all parameters from the world-space coord array
         param_decls: list[str] = []
         in_offset = 0
         for p in func_info.params:
@@ -1100,20 +1097,15 @@ class ShaderVariantGenerator:
                 count = p.float_count
                 if count == 1:
                     param_decls.append(
-                        f"    {p.type_name} {p.name} = "
-                        f"in_coords[idx * {n_in} + {in_offset}];"
+                        f"    {p.type_name} {p.name} = _world[{in_offset}];"
                     )
                 else:
-                    comps = ", ".join(
-                        f"in_coords[idx * {n_in} + {in_offset + i}]"
-                        for i in range(count)
-                    )
+                    comps = ", ".join(f"_world[{in_offset + i}]" for i in range(count))
                     param_decls.append(
                         f"    {p.type_name} {p.name} = {p.type_name}({comps});"
                     )
                 in_offset += count
             else:
-                # pure-out: declare uninitialised, written by the call
                 param_decls.append(f"    {p.type_name} {p.name};")
 
         # 2. Call the target function
@@ -1125,27 +1117,33 @@ class ShaderVariantGenerator:
         else:
             call_line = f"    {func_info.name}({all_names});"
 
-        # 3. Write outputs (expand_outputs returns component expressions)
-        output_writes: list[str] = []
-        for out_offset, expr in enumerate(func_info.expand_outputs()):
-            output_writes.append(
-                f"    out_data[idx * {n_out} + {out_offset}] = {expr};"
-            )
+        # 3. Pack outputs into a flat float[OUT] array for FillableBufferLUT.fill
+        out_components = func_info.expand_outputs()
+        out_init = ", ".join(out_components)
 
         fn_name = f"fill_lut_{func_info.name}"
         fill_fn = (
             "\n// --- LUT fill wrapper (auto-generated) ---\n"
+            "__exported import ilut;\n"
+            "__exported import fillable_buffer_lut;\n"
+            "\n"
             f"void {fn_name}(\n"
-            "    int                        idx,\n"
-            "    StructuredBuffer<float>    in_coords,\n"
-            "    RWStructuredBuffer<float>  out_data\n"
+            f"    FillableBufferLUT<float, {n_out}, {n_in}> lut,\n"
+            f"    Mapping<{n_in}> mapping,\n"
+            "    uint thread_id,\n"
+            "    uint offset\n"
             ") {\n"
+            "    uint idx = thread_id + offset;\n"
+            "    if (idx >= uint(lut.n_cells)) return;\n"
+            "    let _norm = lut.to_coord(idx);\n"
+            "    let _world = mapping.reverse(_norm);\n"
             + "\n".join(param_decls)
             + "\n"
             + call_line
             + "\n"
-            + "\n".join(output_writes)
-            + "\n}\n"
+            f"    float _out[{n_out}] = {{ {out_init} }};\n"
+            "    lut.fill(idx, _out);\n"
+            "}\n"
         )
 
         result = source + fill_fn
@@ -1162,24 +1160,17 @@ class ShaderVariantGenerator:
         source_path: Path | str,
         func_info: FunctionInfo,
         output_path: Path | str,
+        sampling: str = "linear",
     ) -> Path:
-        """Write a LUT-inference shader that replaces the target function body.
+        """Write a LUT-inference shader for the buffer-backed LUT family.
 
-        Strategy
-        --------
-        1. Prepend ``import lut;`` and ``#include "lut_initializer_autogen.h"``
-           (the autogen header must be on the shader compiler's include path).
-        2. Replace the target function's body with:
+        The original target function body is replaced by a lookup against a
+        ``BufferLUT`` (nearest) or ``LerpBufferLUT`` (multilinear), both backed
+        by shader globals that ``BufferLUTAttachment`` populates at runtime.
 
-           a. Pack explicit ``in``/``inout`` parameters into ``float _in[N_in]``.
-           b. Normalise with ``NORM(_in)`` (domain → [0, 1]).
-           c. Instantiate ``LUT_TYPE _lut = LUT_INITIALIZER`` and call
-              ``_lut.lookup(_in, _out)`` to fill ``float _out[N_out]``.
-           d. Unpack ``_out`` into the return value and any ``out``/``inout``
-              parameters.
-
-        Note: PC / ConstantBuffer extra inputs are *not* packed into the LUT
-        query — the LUT is a static table and cannot capture time-varying state.
+        ``sampling`` selects the concrete struct:
+            "nn"     -> BufferLUT
+            "linear" -> LerpBufferLUT
         """
         source_path = Path(source_path)
         output_path = Path(output_path)
@@ -1187,26 +1178,42 @@ class ShaderVariantGenerator:
 
         n_in = sum(p.float_count for p in func_info.input_params)
         n_out = func_info.total_output_floats
-
         if n_in == 0:
             raise ValueError(
                 f"Target function '{func_info.name}' has no float input parameters."
             )
+        if n_out == 0:
+            raise ValueError(
+                f"Target function '{func_info.name}' has no float outputs."
+            )
 
-        # Pack input components from explicit in/inout params only
+        if sampling == "nn":
+            lut_struct = f"BufferLUT<float, {n_out}, {n_in}>"
+        elif sampling == "linear":
+            lut_struct = f"LerpBufferLUT<float, {n_out}, {n_in}>"
+        else:
+            raise ValueError(
+                f"Unknown LUT sampling '{sampling}'. Use 'nn' or 'linear'."
+            )
+
         input_comps: list[str] = []
         for p in func_info.input_params:
             input_comps.extend(p.expand_components())
         comp_str = ", ".join(input_comps)
 
         body_lines: list[str] = ["{"]
-        body_lines.append(f"    float _in[{n_in}] = {{ {comp_str} }};")
-        body_lines.append("    NORM(_in);")
-        body_lines.append("    LUT_TYPE _lut = LUT_INITIALIZER;")
-        body_lines.append(f"    float _out[{n_out}];")
-        body_lines.append(f"    _lut.lookup(_in, _out);")
+        body_lines.append(f"    float _world[{n_in}] = {{ {comp_str} }};")
+        body_lines.append(
+            f"    Mapping<{n_in}> _map = Mapping<{n_in}>("
+            "g_map_scale, g_map_offset, g_map_clamp);"
+        )
+        body_lines.append("    let _norm = _map.map(_world);")
+        body_lines.append(
+            f"    {lut_struct} _lut = {lut_struct}("
+            "g_lut_data, g_lut_resolutions, g_lut_strides, g_lut_n_cells);"
+        )
+        body_lines.append("    let _out = _lut.lookup(_norm);")
 
-        # Unpack outputs
         offset = 0
         ret_count = _FLOAT_WIDTHS.get(func_info.return_type, 0)
         if ret_count == 1:
@@ -1215,7 +1222,8 @@ class ShaderVariantGenerator:
         elif ret_count > 1:
             comps = ", ".join(f"_out[{offset + i}]" for i in range(ret_count))
             body_lines.append(
-                f"    {func_info.return_type} _result = {func_info.return_type}({comps});"
+                f"    {func_info.return_type} _result = "
+                f"{func_info.return_type}({comps});"
             )
             offset += ret_count
 
@@ -1233,7 +1241,6 @@ class ShaderVariantGenerator:
         body_lines.append("}")
         new_body = "\n".join(body_lines)
 
-        # Rebuild the function signature
         param_str = ", ".join(str(p) for p in func_info.params)
         new_func = (
             f"{func_info.return_type} {func_info.name}({param_str})\n" + new_body + "\n"
@@ -1248,8 +1255,17 @@ class ShaderVariantGenerator:
 
         lut_header = (
             "import slangpy;\n"
-            "import lut;\n"
-            '#include "lut_initializer_autogen.h"\n'
+            "__exported import ilut;\n"
+            "__exported import buffer_lut;\n"
+            "\n"
+            "// --- LUT inference globals (bound by BufferLUTAttachment) ---\n"
+            "StructuredBuffer<float> g_lut_data;\n"
+            f"int g_lut_resolutions[{n_in}];\n"
+            f"int g_lut_strides[{n_in}];\n"
+            "int g_lut_n_cells;\n"
+            f"float g_map_scale[{n_in}];\n"
+            f"float g_map_offset[{n_in}];\n"
+            "int g_map_clamp;\n"
             "\n"
             "// --- LUT inference variant (auto-generated) ---\n\n"
         )
