@@ -197,6 +197,7 @@ All log-based formulas use **log₁₀**. Everything is **maximised**.
 | `name`                       | Formula                                    | W&B metric logged |
 |------------------------------|--------------------------------------------|-------------------|
 | `neg_mean`                   | -MSE (default)                             | `eval/objective/neg_mean` |
+| `speedup_only`               | speedup                                    | `eval/objective/speedup_only` |
 | `speedup_over_error`         | speedup / mse                              | `eval/objective/speedup_over_error` |
 | `speedup_log_error`          | speedup · (−log₁₀ mse)                    | `eval/objective/speedup_log_error` |
 | `log_speedup_scaled`         | log₁₀(speedup) / (1 + k · mse)            | `eval/objective/log_speedup_scaled` |

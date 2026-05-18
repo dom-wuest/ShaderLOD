@@ -18,9 +18,9 @@
       "tags": ["pipeline", "mlp", "fixed"],
       "mode": "online"
     },
+    "objective": { "name": "neg_mse" },
     "sweep": {
       "method": "grid",
-      "metric": { "goal": "minimize", "name": "eval/error_mean" },
       "parameters": {},
       "count": 2
     },

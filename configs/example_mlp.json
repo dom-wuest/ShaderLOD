@@ -18,9 +18,9 @@
       "tags": ["pipeline", "mlp"],
       "mode": "online"
     },
+    "objective": { "name": "neg_mse" },
     "sweep": {
       "method": "bayes",
-      "metric": { "goal": "minimize", "name": "eval/error_mean" },
       "parameters": {
         "hidden_layers": { "values": [1, 2, 3] },
         "hidden_width":  { "values": [16, 32, 64] },

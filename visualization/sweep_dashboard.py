@@ -391,6 +391,27 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
         )
         return fig
 
+    y_values = [speedup for _, _, speedup in valid]
+    y_min = min(y_values)
+    y_max = max(y_values)
+    y_span = y_max - y_min
+    y_pad = max(y_span * 0.05, y_max * 0.03, 0.05)
+    y_lower = max(y_min - y_pad, 0.0)
+    y_upper = y_max + y_pad
+
+    fig.add_shape(
+        type="rect",
+        xref="paper",
+        yref="y",
+        x0=0,
+        x1=1,
+        y0=y_lower,
+        y1=1.0,
+        fillcolor="rgba(239, 68, 68, 0.08)",
+        line=dict(width=0),
+        layer="below",
+    )
+
     for idx, trial in enumerate(run.trials):
         if trial.mse_mean is None or trial.speedup_ratio is None:
             continue
@@ -401,8 +422,8 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
         label = _trial_label(trial, run.varied_hparam_keys)
         fig.add_trace(
             go.Scatter(
-                x=[trial.speedup_ratio],
-                y=[trial.mse_mean],
+                x=[trial.mse_mean],
+                y=[trial.speedup_ratio],
                 mode="markers",
                 marker=dict(
                     symbol="star" if is_best else "circle",
@@ -415,23 +436,23 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
                 opacity=opacity,
                 name=label,
                 hovertemplate=(
-                    f"{label}<br>speedup={trial.speedup_ratio:.3f}×"
-                    f"<br>MSE={trial.mse_mean:.3e}<extra></extra>"
+                    f"{label}<br>MSE={trial.mse_mean:.3e}"
+                    f"<br>speedup={trial.speedup_ratio:.3f}×<extra></extra>"
                 ),
                 showlegend=False,
             )
         )
 
-    # Pareto frontier: maximize speedup, minimize MSE
-    sorted_by_speedup = sorted(valid, key=lambda x: x[2], reverse=True)
+    # Pareto frontier: minimize MSE, maximize speedup.
+    sorted_by_mse = sorted(valid, key=lambda x: x[1])
     pareto_x: list[float] = []
     pareto_y: list[float] = []
-    min_mse: float = float("inf")
-    for _, mse, speedup in sorted_by_speedup:
-        if mse <= min_mse:
-            pareto_x.append(speedup)
-            pareto_y.append(mse)
-            min_mse = mse
+    max_speedup: float = float("-inf")
+    for _, mse, speedup in sorted_by_mse:
+        if speedup >= max_speedup:
+            pareto_x.append(mse)
+            pareto_y.append(speedup)
+            max_speedup = speedup
 
     if len(pareto_x) >= 2:
         fig.add_trace(
@@ -446,6 +467,14 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
             )
         )
 
+    fig.add_hline(
+        y=1.0,
+        line_width=1.2,
+        line_dash="dash",
+        line_color="#ef4444",
+        opacity=0.7,
+    )
+
     _ax = dict(
         showline=True,
         linewidth=1,
@@ -455,8 +484,8 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
         gridcolor="#f0f0f0",
     )
     fig.update_layout(
-        xaxis={**_ax, "title": "Speedup ratio"},
-        yaxis={**_ax, "title": "MSE", "type": "log"},
+        xaxis={**_ax, "title": "MSE", "type": "log"},
+        yaxis={**_ax, "title": "Speedup ratio", "range": [y_lower, y_upper]},
         legend=dict(orientation="h", y=-0.15),
         template="plotly_white",
         height=380,
