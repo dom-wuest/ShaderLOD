@@ -31,7 +31,7 @@ from renderer.Renderer import FragmentRenderer
 from shader_parsing.generator import ShaderVariantGenerator
 
 from .config import LUTDefaults, PipelineConfig
-from .efficiency import compute_efficiency_score, sweep_metric_for_objective
+from .objectives import build_objective, sweep_metric_for_objective
 from .dataset_stage import DatasetPayload
 from .errors import TrialFailure
 from .evaluation_stage import run_evaluation
@@ -140,7 +140,10 @@ class LUTStage:
                 sweep_definition: dict[str, Any] = {
                     "method": sweep_cfg.method,
                     "metric": sweep_metric_for_objective(
-                        ctx.config.optimization.objective.name
+                        build_objective(
+                            ctx.config.optimization.objective.name,
+                            {"k": ctx.config.optimization.objective.k},
+                        )
                     ),
                     "parameters": dict(sweep_cfg.parameters),
                 }
@@ -177,33 +180,18 @@ class LUTStage:
         duration = time.time() - start
 
         succeeded = [o for o in outcomes if o.status == "succeeded"]
-        objective_name = ctx.config.optimization.objective.name
-        if objective_name == "mse_mean":
-            best = (
-                min(
-                    succeeded,
-                    key=lambda o: (
-                        o.objective_score
-                        if o.objective_score is not None
-                        else float("inf")
-                    ),
-                )
-                if succeeded
-                else None
+        best = (
+            max(
+                succeeded,
+                key=lambda o: (
+                    o.objective_score
+                    if o.objective_score is not None
+                    else float("-inf")
+                ),
             )
-        else:
-            best = (
-                max(
-                    succeeded,
-                    key=lambda o: (
-                        o.objective_score
-                        if o.objective_score is not None
-                        else float("-inf")
-                    ),
-                )
-                if succeeded
-                else None
-            )
+            if succeeded
+            else None
+        )
         logger.info(
             f"LUT {'fixed' if is_fixed_run else 'sweep'} complete: "
             f"{len(succeeded)}/{len(outcomes)} trials succeeded in {duration:.1f}s.",
@@ -401,16 +389,12 @@ def _run_lut_trial(
             eval_run_name=run.id,
         )
 
-        objective = pipeline_cfg.optimization.objective
-        efficiency_score = compute_efficiency_score(
-            mse_mean=float(eval_result.mse_mean),
-            speedup_ratio=float(eval_result.speedup_ratio),
-            objective_name=objective.name,
-            k=objective.k,
+        objective_cfg = pipeline_cfg.optimization.objective
+        objective = build_objective(objective_cfg.name, {"k": objective_cfg.k})
+        objective_score = objective.evaluate(
+            float(eval_result.mse_mean), float(eval_result.speedup_ratio)
         )
-        if objective.name != "mse_mean":
-            run.summary[f"eval/efficiency/{objective.name}"] = efficiency_score
-
+        run.summary[f"eval/objectives/{objective.name}"] = objective_score
         run.summary["eval/mse_mean"] = float(eval_result.mse_mean)
         run.summary["eval/mse_std"] = float(eval_result.mse_std)
         run.summary["eval/speedup_ratio"] = float(eval_result.speedup_ratio)
@@ -427,7 +411,7 @@ def _run_lut_trial(
             status="succeeded",
             mse_mean=float(eval_result.mse_mean),
             speedup_ratio_mean=float(eval_result.speedup_ratio),
-            objective_score=efficiency_score,
+            objective_score=objective_score,
             extra={"fill_duration_s": fill_duration},
         )
         logger.info(

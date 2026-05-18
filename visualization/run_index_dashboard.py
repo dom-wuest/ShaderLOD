@@ -22,6 +22,7 @@ from dash import ALL, Dash, Input, Output, State, ctx, dash_table, dcc, html, no
 
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+from pipeline.objectives import build_objective  # noqa: E402
 from loader import OutputIndexData, RunIndexData, load_output_index  # noqa: E402
 from loader import RunData, _run_index_from_summary  # noqa: E402
 from sweep_dashboard import (  # noqa: E402
@@ -54,59 +55,23 @@ C_HIST_REF = "#a78bfa"  # reference histogram bar color
 C_HIST_OPT = "#60a5fa"  # optimized histogram bar color
 C_HIST_SPEEDUP = "#16a34a"  # speedup annotation color
 
-# ── Objective metadata — formula strings + optimize direction ───────────────
-_OBJECTIVE_META: dict[str, dict] = {
-    "mse_mean": {"formula": "MSE", "goal": "minimize", "uses_k": False},
-    "speedup_over_error": {
-        "formula": "speedup / MSE",
-        "goal": "maximize",
-        "uses_k": False,
-    },
-    "speedup_log_error": {
-        "formula": "speedup · −log₁₀(MSE)",
-        "goal": "maximize",
-        "uses_k": False,
-    },
-    "log_speedup_scaled": {
-        "formula": "log₁₀(speedup) / (1 + k·MSE)",
-        "goal": "maximize",
-        "uses_k": True,
-    },
-    "log_speedup_psnr": {
-        "formula": "log₁₀(speedup) · PSNR",
-        "goal": "maximize",
-        "uses_k": False,
-    },
-    "clamped_speedup_log_error": {
-        "formula": "max(speedup−1, 0) · −log₁₀(MSE)",
-        "goal": "maximize",
-        "uses_k": False,
-    },
-    "speedup_minus1_log_error": {
-        "formula": "(speedup−1) · −log₁₀(MSE)",
-        "goal": "maximize",
-        "uses_k": False,
-    },
-}
-
 
 def _fmt_objective(obj: Any) -> str:
     if obj is None:
         return "—"
     if isinstance(obj, dict):
         name = str(obj.get("name") or "")
-        k_val = obj.get("k")
+        k_val = float(obj.get("k") or 50.0)
     else:
-        name = str(obj)
-        k_val = None
-    meta = _OBJECTIVE_META.get(name)
-    if meta is None:
-        return name or "—"
-    goal_symbol = "↓ min" if meta["goal"] == "minimize" else "↑ max"
-    formula = meta["formula"]
-    if meta["uses_k"] and k_val is not None:
-        formula = formula.replace("k", _fmt_scalar(k_val))
-    return f"{formula}  ({goal_symbol})"
+        name = str(obj) if obj else ""
+        k_val = 50.0
+    if not name:
+        return "—"
+    try:
+        objective = build_objective(name, {"k": k_val})
+    except ValueError:
+        return name
+    return f"{objective.equation}  (↑ max)"
 
 
 try:

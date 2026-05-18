@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .errors import PipelineError
+from .objectives import VALID_OBJECTIVE_NAMES
 
 
 # ---------------------------------------------------------------------------
@@ -21,18 +22,6 @@ from .errors import PipelineError
 
 VALID_LOSS_NAMES: frozenset[str] = frozenset(
     ["L1", "L1Relative", "MAPE", "SMAPE", "L2", "L2Relative"]
-)
-
-VALID_OBJECTIVE_NAMES: frozenset[str] = frozenset(
-    [
-        "mse_mean",
-        "speedup_over_error",
-        "speedup_log_error",
-        "log_speedup_scaled",
-        "log_speedup_psnr",
-        "clamped_speedup_log_error",
-        "speedup_minus1_log_error",
-    ]
 )
 
 
@@ -112,24 +101,17 @@ class SweepConfig:
 
 
 @dataclass
-class EfficiencyObjectiveConfig:
+class ObjectiveConfig:
     """Sweep optimisation objective combining quality (MSE) and speed (speedup).
 
-    ``name`` selects the formula; ``k`` is the scale factor used only by
-    ``log_speedup_scaled``.  All log-based formulas use log10.
+    ``name`` selects the formula (see :mod:`pipeline.objectives`); ``k`` is the
+    scale factor used only by ``log_speedup_scaled``.  All objectives are
+    maximised — ``neg_mse`` returns ``-MSE``, effectively minimising MSE.
 
-    Valid names and their formulas (all maximised except ``mse_mean``):
-
-    * ``mse_mean``              — minimise MSE directly (default)
-    * ``speedup_over_error``    — speedup / mse
-    * ``speedup_log_error``     — speedup * −log10(mse)
-    * ``log_speedup_scaled``    — log10(speedup) / (1 + k·mse)
-    * ``log_speedup_psnr``      — log10(speedup) · PSNR
-    * ``clamped_speedup_log_error`` — max(speedup−1, 0) · −log10(mse)
-    * ``speedup_minus1_log_error``  — (speedup−1) · −log10(mse)
+    Valid names: see ``pipeline.objectives.VALID_OBJECTIVE_NAMES``.
     """
 
-    name: str = "mse_mean"
+    name: str = "neg_mse"
     k: float = 50.0
 
 
@@ -155,9 +137,7 @@ class OptimizationConfig:
     sweep: SweepConfig = field(default_factory=SweepConfig)
     model_defaults: ModelDefaults = field(default_factory=ModelDefaults)
     lut_defaults: LUTDefaults = field(default_factory=LUTDefaults)
-    objective: EfficiencyObjectiveConfig = field(
-        default_factory=EfficiencyObjectiveConfig
-    )
+    objective: ObjectiveConfig = field(default_factory=ObjectiveConfig)
 
 
 @dataclass
@@ -264,16 +244,13 @@ def _validate_loss(name: str) -> str:
     return name
 
 
-def _build_objective(d: dict[str, Any]) -> EfficiencyObjectiveConfig:
-    name = str(d.get("name", "mse_mean"))
+def _build_objective(d: dict[str, Any]) -> ObjectiveConfig:
+    name = str(d.get("name", "neg_mse"))
     if name not in VALID_OBJECTIVE_NAMES:
         raise PipelineError(
             f"Unknown objective '{name}'. Valid values: {sorted(VALID_OBJECTIVE_NAMES)}"
         )
-    return EfficiencyObjectiveConfig(
-        name=name,
-        k=float(d.get("k", 50.0)),
-    )
+    return ObjectiveConfig(name=name, k=float(d.get("k", 50.0)))
 
 
 def _build_defaults(d: dict[str, Any]) -> ModelDefaults:

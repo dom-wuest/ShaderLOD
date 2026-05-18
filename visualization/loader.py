@@ -8,7 +8,6 @@ Usage:
 from __future__ import annotations
 
 import json
-import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -16,40 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-
-_EPS = 1e-10
-
-
-def _compute_efficiency_score(
-    mse_mean: float,
-    speedup_ratio: float,
-    objective_name: str,
-    k: float = 50.0,
-) -> float:
-    """Inline copy of pipeline.efficiency.compute_efficiency_score (no heavy imports)."""
-    s = speedup_ratio
-    e = max(mse_mean, _EPS)
-    if objective_name == "mse_mean":
-        return mse_mean
-    if objective_name == "speedup_over_error":
-        return s / e
-    if objective_name == "speedup_log_error":
-        return s * (-math.log10(e))
-    if objective_name == "log_speedup_scaled":
-        return math.log10(max(s, _EPS)) / (1.0 + k * e)
-    if objective_name == "log_speedup_psnr":
-        psnr = 10.0 * math.log10(1.0 / e)
-        return math.log10(max(s, _EPS)) * psnr
-    if objective_name == "clamped_speedup_log_error":
-        return max(s - 1.0, 0.0) * (-math.log10(e))
-    if objective_name == "speedup_minus1_log_error":
-        return (s - 1.0) * (-math.log10(e))
-    return mse_mean  # fallback: treat as minimize-mse
-
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+from pipeline.objectives import build_objective  # noqa: E402
 
 # Optional sync support (zero mandatory dependency — module may not be installed)
 try:
-    sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
     from sync.orchestrator import RunSyncOrchestrator  # type: ignore[import]
 
     _SYNC_AVAILABLE = True
@@ -508,7 +478,7 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
     trials = sweep.get("trials", []) or []
 
     # Read objective from config file (needed to pick the correct best trial).
-    objective_name = "mse_mean"
+    objective_name = "neg_mse"
     objective_k = 50.0
     for cfg_name in ("resolved_config.json", "config.json"):
         cfg_path = run_dir / cfg_name
@@ -518,7 +488,7 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
                     cfg = json.load(_f)
                 objective_raw = (cfg.get("optimization") or {}).get("objective") or {}
                 if isinstance(objective_raw, dict):
-                    objective_name = str(objective_raw.get("name") or "mse_mean")
+                    objective_name = str(objective_raw.get("name") or "neg_mse")
                     objective_k = float(objective_raw.get("k") or 50.0)
                 elif objective_raw:
                     objective_name = str(objective_raw)
@@ -527,7 +497,6 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
             break
 
     # Find best trial using objective scores (compute when not stored).
-    is_minimize = objective_name == "mse_mean"
     best_trial: dict[str, Any] | None = None
     best_score: float | None = None
 
@@ -540,18 +509,14 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
             speedup = trial.get("speedup_ratio_mean")
             if mse is not None and speedup is not None:
                 try:
-                    obj = _compute_efficiency_score(
-                        float(mse), float(speedup), objective_name, objective_k
+                    obj = build_objective(objective_name, {"k": objective_k}).evaluate(
+                        float(mse), float(speedup)
                     )
                 except Exception:
                     pass
         if obj is None:
             continue
-        if (
-            best_score is None
-            or (is_minimize and obj < best_score)
-            or (not is_minimize and obj > best_score)
-        ):
+        if best_score is None or obj > best_score:
             best_score = obj
             best_trial = trial
 
@@ -788,10 +753,10 @@ def load_run(run_dir: str | Path) -> RunData:
     opt_cfg = config.get("optimization", {}) or {}
     objective_raw = opt_cfg.get("objective") or {}
     if isinstance(objective_raw, dict):
-        objective_name: str = str(objective_raw.get("name") or "mse_mean")
+        objective_name: str = str(objective_raw.get("name") or "neg_mse")
         objective_k: float = float(objective_raw.get("k") or 50.0)
     else:
-        objective_name = str(objective_raw) if objective_raw else "mse_mean"
+        objective_name = str(objective_raw) if objective_raw else "neg_mse"
         objective_k = 50.0
 
     # ── Per-trial data ────────────────────────────────────────────────────
@@ -833,9 +798,9 @@ def load_run(run_dir: str | Path) -> RunData:
         obj_score: float | None = ts.get("objective_score")
         if obj_score is None and trial_mse is not None and trial_speedup is not None:
             try:
-                obj_score = _compute_efficiency_score(
-                    float(trial_mse), float(trial_speedup), objective_name, objective_k
-                )
+                obj_score = build_objective(
+                    objective_name, {"k": objective_k}
+                ).evaluate(float(trial_mse), float(trial_speedup))
             except Exception:
                 obj_score = None
 
@@ -878,17 +843,15 @@ def load_run(run_dir: str | Path) -> RunData:
         for trial in trials:
             trial.wandb_run_name = run_names.get(trial.trial_id)
 
-    # Recompute best_trial_id from objective scores (fixes old runs that used min-MSE).
+    # Recompute best_trial_id from objective scores (all objectives are maximised).
     scored = [
         t for t in trials if t.objective_score is not None and t.status == "succeeded"
     ]
     if scored:
-        if objective_name == "mse_mean":
-            best_trial_id: str | None = min(
-                scored, key=lambda t: t.objective_score
-            ).trial_id  # type: ignore[arg-type]
-        else:
-            best_trial_id = max(scored, key=lambda t: t.objective_score).trial_id  # type: ignore[arg-type]
+        best_trial_id: str | None = max(
+            scored,
+            key=lambda t: t.objective_score,  # type: ignore[arg-type]
+        ).trial_id
     else:
         best_trial_id = summary.get("sweep", {}).get("best_trial_id")
 
