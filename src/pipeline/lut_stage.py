@@ -337,25 +337,36 @@ def _run_lut_trial(
         X = payload.train_array[:, :fan_in].astype(np.float32)
         domain = _derive_domain(X, hp, fan_in)
 
-        # Build geometry early so we can report size before any allocation.
-        geom = LUTGeometry(
-            resolutions=resolutions,
-            output_dim=fan_out,
-            dtype=spy.DataType.float32,
-        )
-        lut_bytes = size_bytes(geom)
-        lut_mib = lut_bytes / (1024**2)
-
-        hparams_dict = {
+        # Write hparams before any fallible geometry/GPU operations so failed
+        # trials always have a readable hparams.json.
+        hparams_dict: dict[str, Any] = {
             "resolution": hp.resolution,
             "resolutions": resolutions,
             "sampling": hp.sampling,
             "filling_strategy": hp.filling_strategy,
             "domain": domain,
-            "size_bytes": lut_bytes,
             "max_size_bytes": defaults.max_size_bytes,
             "fill_batch_size": defaults.fill_batch_size,
         }
+        (trial_dir / "hparams.json").write_text(
+            json.dumps(hparams_dict, indent=2), encoding="utf-8"
+        )
+
+        # Convert uint32 overflow in LUTGeometry to a consistent TrialFailure.
+        try:
+            geom = LUTGeometry(
+                resolutions=resolutions,
+                output_dim=fan_out,
+                dtype=spy.DataType.float32,
+            )
+        except ValueError as exc:
+            raise TrialFailure(str(exc)) from exc
+
+        lut_bytes = size_bytes(geom)
+        lut_mib = lut_bytes / (1024**2)
+
+        # Amend hparams with size info now that geometry is available.
+        hparams_dict["size_bytes"] = lut_bytes
         (trial_dir / "hparams.json").write_text(
             json.dumps(hparams_dict, indent=2), encoding="utf-8"
         )

@@ -18,14 +18,14 @@
       "tags": ["pipeline", "lut", "fixed"],
       "mode": "online"
     },
+    "objective": { "name": "neg_mse" },
     "sweep": {
       "method": "grid",
-      "metric": { "goal": "minimize", "name": "eval/error_mean" },
       "parameters": {},
       "count": 1
     },
     "lut_defaults": {
-      "resolution": 32,
+      "resolution": 64,
       "sampling": "linear",
       "filling_strategy": "grid"
     }
