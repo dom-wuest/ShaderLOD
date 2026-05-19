@@ -141,6 +141,7 @@ class RunIndexData:
     suite_id: str | None
     is_local: bool = True  # False for remote-only runs not yet downloaded
     objective_name: str | None = None
+    objective_k: float = 50.0
 
     @property
     def started_at_label(self) -> str:
@@ -542,6 +543,7 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         suite_id=summary.get("suite_id"),
         is_local=True,
         objective_name=objective_name,
+        objective_k=objective_k,
     )
 
 

@@ -1070,6 +1070,122 @@ def _make_frame_timeline_figure(run: RunData) -> go.Figure:
     return fig
 
 
+def _load_trial_wandb_summaries(run: RunData) -> dict[str, dict]:
+    """Read wandb-summary.json per trial. Returns {trial_id: summary_dict}."""
+    wandb_dir = run.run_dir / "wandb"
+    result: dict[str, dict] = {}
+    if not wandb_dir.exists():
+        return result
+    for trial in run.trials:
+        for match in wandb_dir.glob(f"run-*-{trial.trial_id}"):
+            summary_path = match / "files" / "wandb-summary.json"
+            if summary_path.exists():
+                try:
+                    with open(summary_path) as f:
+                        result[trial.trial_id] = json.load(f)
+                except Exception:
+                    pass
+            break
+    return result
+
+
+def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
+    """Horizontal stacked bar: collection | training | evaluation | other."""
+    total = None
+    try:
+        with open(run.run_dir / "summary.json") as f:
+            _s = json.load(f)
+            total = _s.get("total_duration_s")
+    except Exception:
+        pass
+
+    collection = (
+        (run.dataset_stats.collection_duration_s or 0.0) if run.dataset_stats else 0.0
+    )
+
+    wandb_summaries = _load_trial_wandb_summaries(run)
+    training_total = 0.0
+    eval_total = 0.0
+    for tid, ws in wandb_summaries.items():
+        training_total += float(
+            ws.get("train/total_duration_s") or ws.get("train/duration_s") or 0.0
+        )
+        eval_total += float(ws.get("eval/total_duration_s") or 0.0)
+
+    known = collection + training_total + eval_total
+    other = max(0.0, (total or known) - known) if total is not None else 0.0
+    grand = collection + training_total + eval_total + other or 1.0
+
+    def _pct(v: float) -> str:
+        return f"{v / grand * 100:.1f}%"
+
+    def _hms(v: float) -> str:
+        h = int(v // 3600)
+        m = int((v % 3600) // 60)
+        s = v % 60
+        if h:
+            return f"{h}h {m}m {s:.0f}s"
+        if m:
+            return f"{m}m {s:.0f}s"
+        return f"{s:.1f}s"
+
+    segments = [
+        ("Collection", collection, "#16a34a"),
+        ("Training", training_total, "#2563eb"),
+        ("Evaluation", eval_total, "#f59e0b"),
+        ("Other", other, "#9ca3af"),
+    ]
+
+    fig = go.Figure()
+    for label, value, color in segments:
+        if value <= 0:
+            continue
+        fig.add_trace(
+            go.Bar(
+                name=label,
+                x=[value],
+                y=["Run duration"],
+                orientation="h",
+                marker_color=color,
+                hovertemplate=(
+                    f"<b>{label}</b><br>{_hms(value)}<br>{_pct(value)}<extra></extra>"
+                ),
+                text=f"{label}<br>{_hms(value)} ({_pct(value)})",
+                textposition="inside",
+                insidetextanchor="middle",
+                textfont=dict(size=11, color="#fff"),
+            )
+        )
+
+    n_trials = len(run.trials)
+    subtitle = f"total {_hms(total or grand)}  ·  {n_trials} trial{'s' if n_trials != 1 else ''}"
+    if not wandb_summaries:
+        subtitle += (
+            "  ·  (W&B summaries not found — training/eval durations unavailable)"
+        )
+
+    fig.update_layout(
+        barmode="stack",
+        template="plotly_white",
+        height=160,
+        margin=dict(l=10, r=10, t=36, b=10),
+        title=dict(
+            text=subtitle, font=dict(size=11, color=C_TEXT_MUTED), x=0, xanchor="left"
+        ),
+        xaxis=dict(
+            title="seconds",
+            tickfont=dict(size=10),
+            showgrid=True,
+            gridcolor="#f0f0f0",
+        ),
+        yaxis=dict(showticklabels=False),
+        legend=dict(orientation="h", y=-0.25, font=dict(size=11)),
+        showlegend=True,
+        uirevision=run.run_id,
+    )
+    return fig
+
+
 def _overview_panel_children(run: RunData) -> list:
     """Key run stats for the top-left overview panel."""
     objective_raw = (run.config.get("optimization") or {}).get("objective")
@@ -1226,7 +1342,9 @@ def _run_row(run: RunIndexData) -> dict:
         "status": _fmt_status(run.status),
         "best_mse": _fmt_sci(run.mse_mean) if is_success else "—",
         "best_speedup": _fmt_ratio(run.speedup_ratio_mean) if is_success else "—",
-        "objective": _fmt_objective(run.objective_name) if is_success else "—",
+        "objective": _fmt_objective({"name": run.objective_name, "k": run.objective_k})
+        if is_success
+        else "—",
         "backend": run.backend,
         "is_local": run.is_local,
     }
@@ -1635,7 +1753,13 @@ def _remote_header_actions() -> list:
 # ───────────────────────────────────────────────────────────────────────────
 
 # Config keys/prefixes to ignore when computing a config diff for the compare view.
-_COMPARE_IGNORE_KEYS = ("run_id", "started_at", "output_dir", "_meta")
+_COMPARE_IGNORE_KEYS = (
+    "run_id",
+    "started_at",
+    "output_dir",
+    "_meta",
+    "optimization.wandb.tags",
+)
 
 
 def _is_ignored_config_key(key: str) -> bool:
@@ -1643,6 +1767,28 @@ def _is_ignored_config_key(key: str) -> bool:
         if key == p or key.startswith(p + ".") or key.endswith("." + p):
             return True
     return False
+
+
+# Key prefixes that should only be compared within a subset of runs (by backend).
+# For each prefix, runs whose backend isn't in the allowed set are excluded
+# from the equality check; if the remaining values are all identical, the key
+# is dropped from the diff entirely.
+_BACKEND_SCOPED_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("optimization.model_defaults.", ("mlp",)),
+    ("optimization.lut_defaults.", ("lut",)),
+)
+
+# Prefixes that should be compared *within each backend group separately* — the
+# key is included if it differs within at least one group.
+_PER_BACKEND_PREFIXES: tuple[str, ...] = ("optimization.sweep.parameters.",)
+
+
+def _key_backend_scope(key: str) -> tuple[str, ...] | None:
+    """Return the set of backends a key applies to, or None if globally scoped."""
+    for prefix, backends in _BACKEND_SCOPED_PREFIXES:
+        if key.startswith(prefix):
+            return backends
+    return None
 
 
 def _flatten_config(cfg: Any, prefix: str = "") -> dict[str, Any]:
@@ -1672,18 +1818,54 @@ def _hashable(v: Any) -> Any:
 
 
 def _diff_run_configs(runs: list[RunData]) -> list[tuple[str, list[Any]]]:
-    """Return [(key, [values_per_run])] for keys whose values differ across runs."""
+    """Return [(key, [values_per_run])] for keys whose values differ across runs.
+
+    Special scoping:
+    * Keys under ``optimization.model_defaults.*`` are only meaningful for mlp
+      runs; we drop them unless they differ within the mlp subset.
+      ``optimization.lut_defaults.*`` is symmetric for lut runs.
+    * Keys under ``optimization.sweep.parameters.*`` are compared within each
+      backend group separately — included if they differ within any group.
+    """
     flats = [_flatten_config(r.config) for r in runs]
+    backends = [(r.backend or "").lower() for r in runs]
     keys: set[str] = set()
     for f in flats:
         keys.update(f.keys())
+
     differing: list[tuple[str, list[Any]]] = []
     for key in sorted(keys):
         if _is_ignored_config_key(key):
             continue
+
         values = [f.get(key, _MISSING) for f in flats]
-        hashed = {_hashable(v) for v in values}
-        if len(hashed) > 1:
+
+        # Per-backend split (sweep.parameters): include if differs within any group.
+        if any(key.startswith(p) for p in _PER_BACKEND_PREFIXES):
+            unique_backends = {b for b in backends if b}
+            include = False
+            for b in unique_backends:
+                group = [v for v, rb in zip(values, backends) if rb == b]
+                if len({_hashable(v) for v in group}) > 1:
+                    include = True
+                    break
+            if include:
+                differing.append((key, values))
+            continue
+
+        # Single-backend scope (model_defaults / lut_defaults): compare only
+        # within that backend subset.
+        scope = _key_backend_scope(key)
+        if scope is not None:
+            scoped_values = [v for v, rb in zip(values, backends) if rb in scope]
+            if not scoped_values:
+                continue
+            if len({_hashable(v) for v in scoped_values}) > 1:
+                differing.append((key, values))
+            continue
+
+        # Default: global comparison.
+        if len({_hashable(v) for v in values}) > 1:
             differing.append((key, values))
     return differing
 
@@ -1784,53 +1966,231 @@ def _run_color_chip(color: str) -> html.Span:
     )
 
 
+# Shared grid template & helpers — used by config diff, metric grid, and image grid
+# to keep their N+1 columns visually aligned.
+_COMPARE_GRID_GAP = "8px"
+
+
+def _compare_grid_columns(n_runs: int) -> str:
+    return f"repeat({n_runs + 1}, minmax(0, 1fr))"
+
+
+def _compare_grid_row(children: list, *, margin_bottom: str = "6px") -> html.Div:
+    return html.Div(
+        children,
+        style={
+            "display": "grid",
+            "gridTemplateColumns": _compare_grid_columns(
+                len(children) - 1 if children else 0
+            ),
+            "gap": _COMPARE_GRID_GAP,
+            "marginBottom": margin_bottom,
+        },
+    )
+
+
+def _compare_label_cell(text: str) -> html.Div:
+    return html.Div(
+        text,
+        style={
+            "fontSize": "11px",
+            "color": C_TEXT_FAINT,
+            "fontWeight": "700",
+            "padding": "6px 4px",
+            "display": "flex",
+            "alignItems": "center",
+        },
+    )
+
+
 def _compare_config_diff_table(runs: list[RunData]) -> html.Div:
     diffs = _diff_run_configs(runs)
+    n = len(runs)
+
+    # Header row: "key" + per-run id with color chip.
+    header_cells = [_compare_label_cell("key")]
+    for i, r in enumerate(runs):
+        header_cells.append(
+            html.Div(
+                [_run_color_chip(_compare_run_color(i)), r.run_id],
+                style={
+                    "fontSize": "11px",
+                    "color": C_TEXT_SEC,
+                    "fontWeight": "700",
+                    "padding": "6px 4px",
+                    "borderBottom": f"1px solid {C_BORDER}",
+                    "overflow": "hidden",
+                    "textOverflow": "ellipsis",
+                    "whiteSpace": "nowrap",
+                },
+            )
+        )
+
+    rows: list[html.Div] = [_compare_grid_row(header_cells, margin_bottom="4px")]
+
     if not diffs:
-        return html.Div(
-            "All compared run configs are identical (after ignoring metadata).",
+        rows.append(
+            html.Div(
+                "All compared run configs are identical (after ignoring metadata).",
+                style={
+                    "color": C_TEXT_FAINT,
+                    "fontStyle": "italic",
+                    "fontSize": "11px",
+                    "padding": "6px 4px",
+                    "gridColumn": f"1 / span {n + 1}",
+                },
+            )
+        )
+        return html.Div(rows)
+
+    for key, values in diffs:
+        cells = [
+            html.Div(
+                key,
+                style={
+                    "fontSize": "11px",
+                    "color": "#374151",
+                    "padding": "3px 4px",
+                    "borderBottom": f"1px solid #f1f5f9",
+                    "overflow": "hidden",
+                    "textOverflow": "ellipsis",
+                    "whiteSpace": "nowrap",
+                },
+            )
+        ]
+        for v in values:
+            cells.append(
+                html.Div(
+                    _fmt_config_diff_value(v),
+                    style={
+                        "fontSize": "11px",
+                        "color": C_TEXT,
+                        "fontWeight": "600",
+                        "padding": "3px 4px",
+                        "borderBottom": f"1px solid #f1f5f9",
+                        "overflow": "hidden",
+                        "textOverflow": "ellipsis",
+                        "whiteSpace": "nowrap",
+                    },
+                )
+            )
+        rows.append(_compare_grid_row(cells, margin_bottom="0"))
+
+    return html.Div(rows)
+
+
+def _fmt_freq_count(v: Any) -> str:
+    """`frequency_encoding_freqs == 0` means disabled — render as em-dash."""
+    if v in (0, "0", None):
+        return "—"
+    if isinstance(v, (list, tuple)):
+        return str(len(v)) if v else "—"
+    return _fmt_scalar(v)
+
+
+def _compare_metric_grid_children(
+    runs: list[RunData], selected_idx: int | None = None
+) -> list:
+    """Grid of per-run metrics (best trial). Click a cell to highlight that run.
+
+    Always shows Speedup and Error rows. Additionally shows backend-specific
+    rows when at least one compared run uses that backend:
+    * mlp → hidden width, hidden layers, number of frequencies
+    * lut → resolution, sampling
+    Cells for runs whose backend doesn't apply render as ``—`` and remain
+    clickable.
+    """
+    backends = [(r.backend or "").lower() for r in runs]
+    has_mlp = any(b == "mlp" for b in backends)
+    has_lut = any(b == "lut" for b in backends)
+
+    def _cell(i: int, text: str, metric: str) -> html.Button:
+        color = _compare_run_color(i)
+        is_sel = selected_idx == i
+        return html.Button(
+            text,
+            id={"type": "compare-run-cell", "idx": i, "metric": metric},
+            n_clicks=0,
             style={
-                "color": C_TEXT_FAINT,
-                "fontStyle": "italic",
+                "padding": "6px 8px",
+                "border": f"1px solid {C_BORDER_LIGHT}",
+                "borderLeft": f"{'6px' if is_sel else '4px'} solid {color}",
+                "borderRadius": "4px",
+                "background": "#eff6ff" if is_sel else C_BG_WHITE,
                 "fontSize": "12px",
-                "padding": "8px 0",
+                "fontWeight": "700",
+                "color": C_TEXT,
+                "cursor": "pointer",
+                "textAlign": "center",
+                "width": "100%",
+                "boxShadow": ("0 0 0 2px #93c5fd" if is_sel else "none"),
             },
         )
 
-    header = html.Tr(
-        [html.Th("key", style=_dataset_table_header_style())]
-        + [
-            html.Th(
-                html.Span(
-                    [_run_color_chip(_compare_run_color(i)), r.run_id],
-                ),
-                style=_dataset_table_header_style(),
-            )
-            for i, r in enumerate(runs)
-        ]
-    )
-    rows = [header]
-    for key, values in diffs:
+    def _row(label: str, metric: str, value_fn: Any) -> html.Div:
+        cells: list = [_compare_label_cell(label)]
+        for i, r in enumerate(runs):
+            cells.append(_cell(i, value_fn(r), metric))
+        return _compare_grid_row(cells, margin_bottom="6px")
+
+    def _best_speedup(r: RunData) -> str:
+        bt = _best_trial_of(r)
+        return _fmt_ratio(bt.speedup_ratio) if bt else "—"
+
+    def _best_error(r: RunData) -> str:
+        bt = _best_trial_of(r)
+        return _fmt_sci(bt.mse_mean) if bt else "—"
+
+    def _best_hparam(backend: str, defaults_key: str, field: str, fmt: Any):
+        """Return the best trial's value for ``field`` — hparams override defaults."""
+
+        def _read(r: RunData) -> str:
+            if (r.backend or "").lower() != backend:
+                return "—"
+            bt = _best_trial_of(r)
+            if bt is not None and field in bt.hparams:
+                return fmt(bt.hparams.get(field))
+            defaults = (r.config.get("optimization") or {}).get(defaults_key) or {}
+            return fmt(defaults.get(field))
+
+        return _read
+
+    def _model_default(field: str, *, fmt: Any = _fmt_scalar):
+        return _best_hparam("mlp", "model_defaults", field, fmt)
+
+    def _lut_default(field: str, *, fmt: Any = _fmt_scalar):
+        return _best_hparam("lut", "lut_defaults", field, fmt)
+
+    rows: list[html.Div] = [
+        _row("Speedup", "speedup", _best_speedup),
+        _row("Error", "error", _best_error),
+    ]
+
+    if has_mlp:
         rows.append(
-            html.Tr(
-                [html.Td(key, style=_dataset_table_cell_style("#374151"))]
-                + [
-                    html.Td(
-                        _fmt_config_diff_value(v),
-                        style=_dataset_table_cell_style(),
-                    )
-                    for v in values
-                ]
+            _row("Hidden width", "hidden_width", _model_default("hidden_width"))
+        )
+        rows.append(
+            _row("Hidden layers", "hidden_layers", _model_default("hidden_layers"))
+        )
+        rows.append(
+            _row(
+                "Num frequencies",
+                "freq_count",
+                _model_default("frequency_encoding_freqs", fmt=_fmt_freq_count),
             )
         )
-    return html.Table(
-        rows,
-        style={
-            "width": "100%",
-            "borderCollapse": "collapse",
-            "fontSize": "11px",
-        },
-    )
+
+    if has_lut:
+        rows.append(_row("Resolution", "resolution", _lut_default("resolution")))
+        rows.append(_row("Sampling", "sampling", _lut_default("sampling")))
+
+    # Drop trailing margin on the very last row.
+    if rows:
+        last = rows[-1]
+        last.style = {**(last.style or {}), "marginBottom": "0"}
+
+    return rows
 
 
 def _compare_image_grid(runs: list[RunData]) -> Any:
@@ -1840,9 +2200,6 @@ def _compare_image_grid(runs: list[RunData]) -> Any:
             "Reference images differ between runs — cannot show image comparison.",
             "Runs that diverge from the first run's reference: " + ", ".join(differing),
         )
-
-    cols = len(runs) + 1
-    grid_template = f"repeat({cols}, minmax(0, 1fr))"
 
     def _img_cell(src: str | None, *, placeholder: str = "—") -> Any:
         if src is None:
@@ -1866,21 +2223,6 @@ def _compare_image_grid(runs: list[RunData]) -> Any:
             },
         )
 
-    def _hdr(text: str, color: str | None = None) -> html.Div:
-        return html.Div(
-            [_run_color_chip(color), text] if color else [text],
-            style={
-                "fontSize": "10px",
-                "fontWeight": "700",
-                "color": C_TEXT_SEC,
-                "textAlign": "center",
-                "marginBottom": "4px",
-                "whiteSpace": "nowrap",
-                "overflow": "hidden",
-                "textOverflow": "ellipsis",
-            },
-        )
-
     # Row 1: reference (run 0), then inference image per run.
     base_bt = _best_trial_of(runs[0])
     ref_src = (
@@ -1889,17 +2231,10 @@ def _compare_image_grid(runs: list[RunData]) -> Any:
         else None
     )
 
-    header_cells = [_hdr("Reference")]
     inf_cells = [_img_cell(ref_src)]
-    err_cells = [
-        html.Div(
-            "",
-            style={"opacity": "0"},
-        )
-    ]
+    err_cells = [_compare_label_cell("Error (|ref − inf|)")]
 
-    for i, r in enumerate(runs):
-        color = _compare_run_color(i)
+    for r in runs:
         bt = _best_trial_of(r)
         inf_src = (
             _encode_image(bt.inference_image_path)
@@ -1911,100 +2246,19 @@ def _compare_image_grid(runs: list[RunData]) -> Any:
             err_src = _compute_error_image(
                 bt.reference_image_path, bt.inference_image_path
             )
-        header_cells.append(_hdr(r.run_id, color=color))
         inf_cells.append(_img_cell(inf_src))
         err_cells.append(_img_cell(err_src))
 
-    def _row(children: list, label: str | None = None) -> html.Div:
-        return html.Div(
-            children,
-            style={
-                "display": "grid",
-                "gridTemplateColumns": grid_template,
-                "gap": "8px",
-                "marginBottom": "6px",
-            },
-        )
+    # Reference label aligned with the first column.
+    ref_label = [_compare_label_cell("Reference / inference")]
+    ref_label += [html.Div() for _ in runs]  # filler cells to keep grid alignment
 
     return html.Div(
         [
-            _row(header_cells),
-            _row(inf_cells),
-            html.Div(
-                "Error (|ref − inf|)",
-                style={
-                    "fontSize": "10px",
-                    "fontWeight": "700",
-                    "color": C_TEXT_FAINT,
-                    "margin": "10px 0 4px",
-                },
-            ),
-            _row(err_cells),
+            _compare_grid_row(ref_label, margin_bottom="4px"),
+            _compare_grid_row(inf_cells, margin_bottom="6px"),
+            _compare_grid_row(err_cells, margin_bottom="0"),
         ]
-    )
-
-
-def _compare_runs_table(runs: list[RunData]) -> Any:
-    """Per-run summary table: best trial's mse/speedup/objective + W&B link + colored border."""
-    columns = [
-        {"name": "run_id", "id": "run_id"},
-        {"name": "backend", "id": "backend"},
-        {"name": "best trial", "id": "best_trial"},
-        {"name": "best mse", "id": "best_mse"},
-        {"name": "best speedup", "id": "best_speedup"},
-        {"name": "objective", "id": "objective"},
-        {
-            "name": "W&B run",
-            "id": "wb_name",
-            "type": "text",
-            "presentation": "markdown",
-        },
-    ]
-    rows: list[dict] = []
-    styles: list[dict] = []
-    for i, r in enumerate(runs):
-        color = _compare_run_color(i)
-        bt = _best_trial_of(r)
-        wb_link = "—"
-        if bt and bt.wandb_run_name and r.wandb_entity and r.wandb_project:
-            url = f"https://wandb.ai/{r.wandb_entity}/{r.wandb_project}/runs/{bt.trial_id}"
-            wb_link = f"[↗ {bt.wandb_run_name}]({url})"
-        elif bt and bt.wandb_run_name:
-            wb_link = bt.wandb_run_name
-        rows.append(
-            {
-                "run_id": r.run_id,
-                "backend": r.backend,
-                "best_trial": (bt.trial_id if bt else "—"),
-                "best_mse": _fmt_sci(bt.mse_mean) if bt else "—",
-                "best_speedup": _fmt_ratio(bt.speedup_ratio) if bt else "—",
-                "objective": (
-                    f"{bt.objective_score:g}"
-                    if bt and bt.objective_score is not None
-                    else "—"
-                ),
-                "wb_name": wb_link,
-            }
-        )
-        styles.append({"if": {"row_index": i}, "borderLeft": f"5px solid {color}"})
-    return dash_table.DataTable(
-        columns=columns,
-        data=rows,
-        style_table={"overflowX": "auto"},
-        style_header={
-            "backgroundColor": "#f1f3f4",
-            "fontWeight": "bold",
-            "fontSize": "12px",
-            "border": f"1px solid {C_BORDER}",
-        },
-        style_cell={
-            "fontSize": "12px",
-            "padding": "4px 6px",
-            "border": f"1px solid {C_BORDER_LIGHT}",
-            "whiteSpace": "nowrap",
-        },
-        style_data_conditional=cast(Any, styles),
-        markdown_options={"link_target": "_blank"},
     )
 
 
@@ -2021,10 +2275,24 @@ def _eval_intervals(runs: list[RunData]) -> list[tuple[Any, Any] | None]:
     return out
 
 
-def _make_compare_eval_figure(runs: list[RunData]) -> go.Figure:
-    """Correctness + perf of each run's best trial, colored by run."""
+def _make_compare_eval_figure(
+    runs: list[RunData], selected_idx: int | None = None
+) -> go.Figure:
+    """Correctness + perf of each run's best trial, colored by run. Dims non-selected."""
     from plotly.subplots import make_subplots as _msp
     from sweep_dashboard import _rgba  # noqa: E402
+
+    # Interval consistency check moves here so the figure component stays stable.
+    intervals = _eval_intervals(runs)
+    interval_keys = {tuple(iv) if iv is not None else None for iv in intervals}
+    if len(interval_keys) > 1:
+        interval_detail = "; ".join(
+            f"{r.run_id}: {iv}" for r, iv in zip(runs, intervals)
+        )
+        return _placeholder_figure(
+            "Evaluation intervals differ — cannot plot correctness / performance."
+            f"<br><span style='font-size:11px'>{interval_detail}</span>"
+        )
 
     fig = _msp(
         rows=2,
@@ -2044,6 +2312,9 @@ def _make_compare_eval_figure(runs: list[RunData]) -> go.Figure:
         bt = _best_trial_of(r)
         if bt is None:
             continue
+        is_selected = selected_idx is None or selected_idx == idx
+        line_opacity = 1.0 if is_selected else 0.12
+        band_alpha = 0.15 if is_selected else 0.03
         ph = bt.performance_history
         if ph:
             steps = [h["perf/step"] for h in ph]
@@ -2086,7 +2357,7 @@ def _make_compare_eval_figure(runs: list[RunData]) -> go.Figure:
                         mode="lines",
                         line=dict(width=0),
                         fill="tonexty",
-                        fillcolor=_rgba(color, 0.15),
+                        fillcolor=_rgba(color, band_alpha),
                         showlegend=False,
                         hoverinfo="skip",
                         legendgroup=r.run_id,
@@ -2101,6 +2372,7 @@ def _make_compare_eval_figure(runs: list[RunData]) -> go.Figure:
                         mode="lines",
                         name=r.run_id,
                         line=dict(color=color, width=2),
+                        opacity=line_opacity,
                         legendgroup=r.run_id,
                         showlegend=(row == 1 and col == 1),
                         hovertemplate=f"{r.run_id}<br>step=%{{x}}<br>%{{y:.4f}} ms<extra></extra>",
@@ -2119,6 +2391,7 @@ def _make_compare_eval_figure(runs: list[RunData]) -> go.Figure:
                     mode="lines",
                     name=r.run_id,
                     line=dict(color=color, width=2),
+                    opacity=line_opacity,
                     legendgroup=r.run_id,
                     showlegend=False,
                     hovertemplate=f"{r.run_id}<br>step=%{{x}}<br>error=%{{y:.3e}}<extra></extra>",
@@ -2153,8 +2426,13 @@ def _make_compare_eval_figure(runs: list[RunData]) -> go.Figure:
     return fig
 
 
-def _make_compare_pareto_figure(runs: list[RunData]) -> go.Figure:
-    """Pareto plot across all trials of all runs; color by run; star = each run's best."""
+def _make_compare_pareto_figure(
+    runs: list[RunData], selected_idx: int | None = None
+) -> go.Figure:
+    """Pareto plot across all trials of all runs; color by run; star = each run's best.
+
+    Non-selected runs are dimmed (opacity 0.2) when a selection is active.
+    """
     fig = go.Figure()
 
     all_points: list[tuple[float, float]] = []
@@ -2162,6 +2440,9 @@ def _make_compare_pareto_figure(runs: list[RunData]) -> go.Figure:
 
     for idx, r in enumerate(runs):
         color = _compare_run_color(idx)
+        is_selected = selected_idx is None or selected_idx == idx
+        circle_opacity = 0.6 if is_selected else 0.2
+        star_opacity = 1.0 if is_selected else 0.2
         valid_trials = [
             t
             for t in r.trials
@@ -2190,7 +2471,7 @@ def _make_compare_pareto_figure(runs: list[RunData]) -> go.Figure:
                         color=color,
                         line=dict(color=color, width=0),
                     ),
-                    opacity=0.6,
+                    opacity=circle_opacity,
                     name=r.run_id,
                     legendgroup=r.run_id,
                     hovertext=hovers_circle,
@@ -2212,6 +2493,7 @@ def _make_compare_pareto_figure(runs: list[RunData]) -> go.Figure:
                         color=color,
                         line=dict(color="gold", width=2),
                     ),
+                    opacity=star_opacity,
                     name=r.run_id + " (best)",
                     legendgroup=r.run_id,
                     showlegend=not xs_circle,  # avoid duplicate legend
@@ -2335,13 +2617,7 @@ def _build_compare_view(run_paths: list[str]) -> list:
             )
         ]
 
-    # Eval interval check (only blocks the eval plot, not the rest).
-    intervals = _eval_intervals(runs)
-    interval_keys = {tuple(iv) if iv is not None else None for iv in intervals}
-    eval_intervals_consistent = len(interval_keys) <= 1
-
-    # Objective consistency check (only blocks the objective plot — we skip that
-    # plot entirely if objectives differ, per spec).
+    # Objective consistency check — pareto still renders, but with a warning note.
     objectives = []
     for r in runs:
         obj = (r.config.get("optimization") or {}).get("objective")
@@ -2360,7 +2636,7 @@ def _build_compare_view(run_paths: list[str]) -> list:
     config_section = html.Div(
         [
             html.Div(
-                "Differing config",
+                "Config diff",
                 style={
                     "fontWeight": "700",
                     "fontSize": "13px",
@@ -2368,6 +2644,40 @@ def _build_compare_view(run_paths: list[str]) -> list:
                 },
             ),
             _compare_config_diff_table(runs),
+        ],
+        style=section_style,
+    )
+
+    metrics_section = html.Div(
+        [
+            html.Div(
+                [
+                    html.Span(
+                        "Per-run metrics (best trial)",
+                        style={"fontWeight": "700", "fontSize": "13px"},
+                    ),
+                    html.Button(
+                        "Clear",
+                        id="compare-clear-btn",
+                        n_clicks=0,
+                        style={
+                            "marginLeft": "12px",
+                            "fontSize": "11px",
+                            "padding": "1px 8px",
+                            "cursor": "pointer",
+                            "border": f"1px solid {C_BORDER}",
+                            "borderRadius": "4px",
+                            "background": C_BG_WHITE,
+                            "verticalAlign": "middle",
+                        },
+                    ),
+                ],
+                style={"marginBottom": "8px"},
+            ),
+            html.Div(
+                id="compare-metric-grid",
+                children=_compare_metric_grid_children(runs, None),
+            ),
         ],
         style=section_style,
     )
@@ -2387,52 +2697,18 @@ def _build_compare_view(run_paths: list[str]) -> list:
         style=section_style,
     )
 
-    runs_table_section = html.Div(
-        [
-            html.Div(
-                "Per-run summary (best trial)",
-                style={
-                    "fontWeight": "700",
-                    "fontSize": "13px",
-                    "marginBottom": "8px",
-                },
-            ),
-            _compare_runs_table(runs),
-        ],
-        style=section_style,
-    )
-
-    # Eval tab content
-    if eval_intervals_consistent:
-        eval_tab_children = [
-            dcc.Graph(
-                figure=_make_compare_eval_figure(runs),
-                config={"displayModeBar": True},
-            )
-        ]
-    else:
-        interval_detail = "; ".join(
-            f"{r.run_id}: {iv}" for r, iv in zip(runs, intervals)
-        )
-        eval_tab_children = [
-            _compare_error_block(
-                "Evaluation intervals differ — cannot plot correctness / performance.",
-                interval_detail,
-            )
-        ]
-
-    pareto_tab_children = [
+    eval_tab_children = [
         dcc.Graph(
-            figure=_make_compare_pareto_figure(runs),
+            id="compare-eval-chart",
+            figure=_make_compare_eval_figure(runs, None),
             config={"displayModeBar": True},
         )
     ]
 
-    # Note about objectives in the pareto tab when they differ — still plot it.
+    pareto_tab_children: list = []
     if not objectives_consistent:
         obj_detail = "; ".join(f"{r.run_id}: {obj}" for r, obj in zip(runs, objectives))
-        pareto_tab_children.insert(
-            0,
+        pareto_tab_children.append(
             html.Div(
                 "Objectives differ across runs — the 'best' marker per run uses each run's own objective. "
                 + obj_detail,
@@ -2446,8 +2722,15 @@ def _build_compare_view(run_paths: list[str]) -> list:
                     "borderRadius": "6px",
                     "margin": "8px 12px 0",
                 },
-            ),
+            )
         )
+    pareto_tab_children.append(
+        dcc.Graph(
+            id="compare-pareto-chart",
+            figure=_make_compare_pareto_figure(runs, None),
+            config={"displayModeBar": True},
+        )
+    )
 
     plots_section = html.Div(
         [
@@ -2470,11 +2753,11 @@ def _build_compare_view(run_paths: list[str]) -> list:
         ]
     )
 
-    return [config_section, image_section, runs_table_section, plots_section]
+    return [config_section, metrics_section, image_section, plots_section]
 
 
 def _detail_layout(run_path: str | None):
-    """Return 18-tuple consumed by render_selected_run callback."""
+    """Return 19-tuple consumed by render_selected_run callback."""
     _ph = _placeholder_figure
     if not run_path:
         return (
@@ -2496,6 +2779,7 @@ def _detail_layout(run_path: str | None):
             _ph("Select a run to inspect it here"),  # detail-training-chart.figure
             _ph("Select a run to inspect it here"),  # detail-pareto-chart.figure
             _ph("Select a run to inspect it here"),  # detail-objective-chart.figure
+            _ph("Select a run to inspect it here"),  # detail-duration-chart.figure
         )
 
     run_id = Path(run_path).name
@@ -2520,6 +2804,7 @@ def _detail_layout(run_path: str | None):
             [],
             [],
             [],
+            _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
@@ -2554,6 +2839,7 @@ def _detail_layout(run_path: str | None):
         _make_training_figure(run, None),
         _make_pareto_figure(run, None),
         _make_objective_figure(run, None),
+        _make_duration_breakdown_figure(run),
     )
 
 
@@ -2581,6 +2867,7 @@ def build_app(
                 id="view-mode-store",
                 data=("detail" if initial_run_path else "list"),
             ),
+            dcc.Store(id="compare-selection-store", data=None),
             # ── Global header ──────────────────────────────────────────────
             html.Div(
                 [
@@ -2658,10 +2945,15 @@ def build_app(
                 style={"position": "relative"},
             ),
             # ── Run compare view ───────────────────────────────────────────
-            html.Div(
-                id="run-compare-view",
-                children=[],
-                style={"display": "none"},
+            dcc.Loading(
+                html.Div(
+                    id="run-compare-view",
+                    children=[],
+                    style={"display": "none"},
+                ),
+                type="circle",
+                color=C_ACCENT,
+                style={"position": "relative"},
             ),
             # ── Run detail view ────────────────────────────────────────────
             html.Div(
@@ -2826,6 +3118,19 @@ def build_app(
                                                     "Select a run to inspect it here"
                                                 ),
                                                 config={"displayModeBar": True},
+                                            )
+                                        ],
+                                    ),
+                                    dcc.Tab(
+                                        label="Duration",
+                                        children=[
+                                            dcc.Graph(
+                                                id="detail-duration-chart",
+                                                figure=_ph(
+                                                    "Select a run to inspect it here"
+                                                ),
+                                                config={"displayModeBar": False},
+                                                style={"height": "160px"},
                                             )
                                         ],
                                     ),
@@ -3004,6 +3309,53 @@ def build_app(
         return _build_compare_view(list(selected_runs))
 
     @app.callback(
+        Output("compare-selection-store", "data"),
+        Input({"type": "compare-run-cell", "idx": ALL, "metric": ALL}, "n_clicks"),
+        Input("compare-clear-btn", "n_clicks"),
+        Input("view-mode-store", "data"),
+        Input("selected-runs-store", "data"),
+        State("compare-selection-store", "data"),
+        prevent_initial_call=True,
+    )
+    def update_compare_selection(
+        cell_clicks, _clear_clicks, mode, _selected_runs, current
+    ):
+        triggered = ctx.triggered_id
+        # Reset selection whenever we (re)enter compare mode or the run set changes.
+        if triggered in ("view-mode-store", "selected-runs-store", "compare-clear-btn"):
+            return None
+        if isinstance(triggered, dict) and triggered.get("type") == "compare-run-cell":
+            # Ignore the initial "click=0" pulse that fires when buttons first mount.
+            if not cell_clicks or not any(c for c in cell_clicks if c):
+                return no_update
+            idx = triggered.get("idx")
+            if current == idx:
+                return None
+            return idx
+        return no_update
+
+    @app.callback(
+        Output("compare-eval-chart", "figure"),
+        Output("compare-pareto-chart", "figure"),
+        Output("compare-metric-grid", "children"),
+        Input("compare-selection-store", "data"),
+        State("selected-runs-store", "data"),
+        State("view-mode-store", "data"),
+        prevent_initial_call=True,
+    )
+    def render_compare_selection(selected_idx, run_paths, mode):
+        if mode != "compare" or not run_paths or len(run_paths) < 2:
+            return no_update, no_update, no_update
+        runs = [_get_run(p) for p in run_paths if (Path(p) / "summary.json").exists()]
+        if len(runs) < 2:
+            return no_update, no_update, no_update
+        return (
+            _make_compare_eval_figure(runs, selected_idx),
+            _make_compare_pareto_figure(runs, selected_idx),
+            _compare_metric_grid_children(runs, selected_idx),
+        )
+
+    @app.callback(
         Output("run-index-view", "style"),
         Output("run-detail-view", "style"),
         Output("back-btn", "style"),
@@ -3022,6 +3374,7 @@ def build_app(
         Output("detail-training-chart", "figure"),
         Output("detail-pareto-chart", "figure"),
         Output("detail-objective-chart", "figure"),
+        Output("detail-duration-chart", "figure"),
         Input("selected-run-store", "data"),
     )
     def render_selected_run(run_path):
