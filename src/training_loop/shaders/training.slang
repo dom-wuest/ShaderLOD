@@ -92,11 +92,12 @@ void TrainBatch<
     Loss : rtxns::mlp::ILoss<float, NumOutputs>>(
     Model model,
     TrainingSampleBuffer<float, NumInputs + NumOutputs> dataset,
-    RWNDBuffer<uint, 1> sampleIndices,
+    NDBuffer<uint, 1> epochIndices,
+    uint batchOffset,
     uint sampleSlot,
     float lossScale)
 {
-    uint sampleIndex = sampleIndices[sampleSlot];
+    uint sampleIndex = epochIndices[batchOffset + sampleSlot];
     float[NumInputs + NumOutputs] packed = dataset.get(sampleIndex);
 
     float input[NumInputs];

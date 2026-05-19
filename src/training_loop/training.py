@@ -365,11 +365,12 @@ def train_model(
         batches_run = 0
         last_learning_rate = 0.0
 
+        cmd = device.create_command_encoder()
         for batch_idx in range(num_batches_per_epoch):
             if optimizer_step > config.max_iterations:
                 break
 
-            train_dataset, batch_index_buffer, batch_count = (
+            train_dataset, epoch_index_buffer, batch_offset, batch_count = (
                 batch_provider.get_training_batch(
                     batch_index=batch_idx,
                     batch_size=config.batch_size,
@@ -381,12 +382,12 @@ def train_model(
             )
             last_learning_rate = learning_rate
 
-            cmd = device.create_command_encoder()
             train_batch_fn.append_to(
                 cmd,
                 model,
                 train_dataset,
-                batch_index_buffer,
+                epoch_index_buffer,
+                batchOffset=batch_offset,
                 lossScale=loss_scale,
                 sampleSlot=grid((batch_count,)),
             )
@@ -405,11 +406,11 @@ def train_model(
                     idx=grid((state.num_params,)),
                 )
 
-            device.submit_command_buffer(cmd.finish())
-            device.wait()
-
             optimizer_step += 1
             batches_run += 1
+
+        device.submit_command_buffer(cmd.finish())
+        device.wait()
 
         train_duration_s = time.time() - train_start
 

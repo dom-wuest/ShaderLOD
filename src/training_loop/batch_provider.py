@@ -65,7 +65,12 @@ class DatasetBatchProvider(Protocol):
         *,
         batch_index: int,
         batch_size: int,
-    ) -> tuple[TrainingSampleBuffer, spy.NDBuffer, int]:
+    ) -> tuple[TrainingSampleBuffer, spy.NDBuffer, int, int]:
+        """Return (dataset, epoch_index_buffer, batch_offset, batch_count).
+
+        The epoch_index_buffer holds all shuffled indices for the epoch; batch_offset
+        is the start of this batch's slice within that buffer.
+        """
         raise NotImplementedError
 
     def get_training_eval_dataset(self) -> tuple[TrainingSampleBuffer, int]:
@@ -95,10 +100,9 @@ class InMemoryDatasetBatchProvider:
         if self._validation_sample_count <= 0:
             raise ValueError("validation_buffer must contain at least one sample")
 
-        self._epoch_indices: np.ndarray | None = None
         self._epoch_batch_size: int | None = None
         self._num_batches_per_epoch: int = 0
-        self._batch_index_buffer: spy.NDBuffer | None = None
+        self._epoch_index_buffer: spy.NDBuffer | None = None
 
     @property
     def training_sample_count(self) -> int:
@@ -125,19 +129,20 @@ class InMemoryDatasetBatchProvider:
             self._training_sample_count / batch_size
         )
         required_count = self._num_batches_per_epoch * batch_size
-        self._epoch_indices = _build_wrapped_epoch_indices(
+        epoch_indices = _build_wrapped_epoch_indices(
             rng=rng,
             sample_count=self._training_sample_count,
             required_count=required_count,
             shuffle=shuffle,
         )
 
-        if self._batch_index_buffer is None or self._epoch_batch_size != batch_size:
-            self._batch_index_buffer = spy.NDBuffer(
+        if self._epoch_index_buffer is None or self._epoch_batch_size != batch_size:
+            self._epoch_index_buffer = spy.NDBuffer(
                 self.device,
                 "uint",
-                shape=(batch_size,),
+                shape=(required_count,),
             )
+        self._epoch_index_buffer.copy_from_numpy(epoch_indices)
         self._epoch_batch_size = batch_size
 
     def get_training_batch(
@@ -145,8 +150,8 @@ class InMemoryDatasetBatchProvider:
         *,
         batch_index: int,
         batch_size: int,
-    ) -> tuple[TrainingSampleBuffer, spy.NDBuffer, int]:
-        if self._epoch_indices is None or self._batch_index_buffer is None:
+    ) -> tuple[TrainingSampleBuffer, spy.NDBuffer, int, int]:
+        if self._epoch_index_buffer is None:
             raise RuntimeError(
                 "begin_epoch(...) must be called before get_training_batch(...)"
             )
@@ -160,11 +165,8 @@ class InMemoryDatasetBatchProvider:
                 f"batch_index out of range: {batch_index} not in [0, {self._num_batches_per_epoch})"
             )
 
-        begin = batch_index * batch_size
-        end = begin + batch_size
-        batch_indices = self._epoch_indices[begin:end]
-        self._batch_index_buffer.copy_from_numpy(batch_indices)
-        return self.training_buffer, self._batch_index_buffer, batch_size
+        batch_offset = batch_index * batch_size
+        return self.training_buffer, self._epoch_index_buffer, batch_offset, batch_size
 
     def get_training_eval_dataset(self) -> tuple[TrainingSampleBuffer, int]:
         return self.training_buffer, self._training_sample_count
