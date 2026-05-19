@@ -1249,6 +1249,8 @@ def _make_run_table(table_id: Any, rows: list[dict]) -> dash_table.DataTable:
         ],
         data=rows,
         active_cell=None,
+        row_selectable="multi",
+        selected_rows=[],
         sort_action="custom",
         sort_mode="multi",
         sort_by=[{"column_id": "started_at", "direction": "desc"}],
@@ -1628,6 +1630,849 @@ def _remote_header_actions() -> list:
     ]
 
 
+# ───────────────────────────────────────────────────────────────────────────
+# Compare view
+# ───────────────────────────────────────────────────────────────────────────
+
+# Config keys/prefixes to ignore when computing a config diff for the compare view.
+_COMPARE_IGNORE_KEYS = ("run_id", "started_at", "output_dir", "_meta")
+
+
+def _is_ignored_config_key(key: str) -> bool:
+    for p in _COMPARE_IGNORE_KEYS:
+        if key == p or key.startswith(p + ".") or key.endswith("." + p):
+            return True
+    return False
+
+
+def _flatten_config(cfg: Any, prefix: str = "") -> dict[str, Any]:
+    """Flatten a nested dict into {dot.path: leaf_value}. Lists are kept as leaves."""
+    out: dict[str, Any] = {}
+    if isinstance(cfg, dict):
+        for k, v in cfg.items():
+            sub = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                out.update(_flatten_config(v, sub))
+            else:
+                out[sub] = v
+    return out
+
+
+_MISSING = object()
+
+
+def _hashable(v: Any) -> Any:
+    if isinstance(v, list):
+        return ("__list__",) + tuple(_hashable(x) for x in v)
+    if isinstance(v, dict):
+        return ("__dict__",) + tuple(sorted((k, _hashable(vv)) for k, vv in v.items()))
+    if v is _MISSING:
+        return ("__missing__",)
+    return v
+
+
+def _diff_run_configs(runs: list[RunData]) -> list[tuple[str, list[Any]]]:
+    """Return [(key, [values_per_run])] for keys whose values differ across runs."""
+    flats = [_flatten_config(r.config) for r in runs]
+    keys: set[str] = set()
+    for f in flats:
+        keys.update(f.keys())
+    differing: list[tuple[str, list[Any]]] = []
+    for key in sorted(keys):
+        if _is_ignored_config_key(key):
+            continue
+        values = [f.get(key, _MISSING) for f in flats]
+        hashed = {_hashable(v) for v in values}
+        if len(hashed) > 1:
+            differing.append((key, values))
+    return differing
+
+
+def _fmt_config_diff_value(v: Any) -> str:
+    if v is _MISSING:
+        return "—"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_fmt_config_diff_value(x) for x in v) + "]"
+    if isinstance(v, float):
+        return f"{v:g}"
+    if v is None:
+        return "null"
+    return str(v)
+
+
+def _best_trial_of(run: RunData) -> Any:
+    """Each run's own best trial (by its own objective), per user spec."""
+    bt = next((t for t in run.trials if t.trial_id == run.best_trial_id), None)
+    if bt is None and run.trials:
+        bt = run.trials[0]
+    return bt
+
+
+def _references_match(runs: list[RunData]) -> tuple[bool, list[str]]:
+    """Compare each run's reference image pixel-wise against run[0].
+
+    Returns (all_match, differing_run_ids). Threshold: max abs diff > 1 on 0..255 scale.
+    """
+    import numpy as np
+    from PIL import Image
+
+    refs: list[tuple[str, Any]] = []
+    for r in runs:
+        bt = _best_trial_of(r)
+        if bt is None or not bt.reference_image_path:
+            return False, [r.run_id]
+        try:
+            arr = np.array(Image.open(bt.reference_image_path).convert("RGB"))
+        except Exception:
+            return False, [r.run_id]
+        refs.append((r.run_id, arr))
+
+    base_id, base = refs[0]
+    differing: list[str] = []
+    for rid, arr in refs[1:]:
+        if arr.shape != base.shape:
+            differing.append(rid)
+            continue
+        max_diff = int(np.max(np.abs(arr.astype(int) - base.astype(int))))
+        if max_diff > 1:
+            differing.append(rid)
+    return (len(differing) == 0), differing
+
+
+def _compare_error_block(title: str, detail: str = "") -> html.Div:
+    return html.Div(
+        [
+            html.Div(title, style={"fontWeight": "700", "fontSize": "14px"}),
+            *(
+                [html.Div(detail, style={"marginTop": "6px", "fontSize": "12px"})]
+                if detail
+                else []
+            ),
+        ],
+        style={
+            "padding": "16px 20px",
+            "margin": "16px",
+            "border": "1px solid #fca5a5",
+            "borderRadius": "8px",
+            "background": "#fef2f2",
+            "color": "#7f1d1d",
+        },
+    )
+
+
+def _compare_run_color(idx: int) -> str:
+    # COLORS comes from sweep_dashboard (re-exported via import).
+    from sweep_dashboard import COLORS  # noqa: E402
+
+    return COLORS[idx % len(COLORS)]
+
+
+def _run_color_chip(color: str) -> html.Span:
+    return html.Span(
+        "",
+        style={
+            "display": "inline-block",
+            "width": "10px",
+            "height": "10px",
+            "borderRadius": "50%",
+            "background": color,
+            "marginRight": "6px",
+            "verticalAlign": "middle",
+        },
+    )
+
+
+def _compare_config_diff_table(runs: list[RunData]) -> html.Div:
+    diffs = _diff_run_configs(runs)
+    if not diffs:
+        return html.Div(
+            "All compared run configs are identical (after ignoring metadata).",
+            style={
+                "color": C_TEXT_FAINT,
+                "fontStyle": "italic",
+                "fontSize": "12px",
+                "padding": "8px 0",
+            },
+        )
+
+    header = html.Tr(
+        [html.Th("key", style=_dataset_table_header_style())]
+        + [
+            html.Th(
+                html.Span(
+                    [_run_color_chip(_compare_run_color(i)), r.run_id],
+                ),
+                style=_dataset_table_header_style(),
+            )
+            for i, r in enumerate(runs)
+        ]
+    )
+    rows = [header]
+    for key, values in diffs:
+        rows.append(
+            html.Tr(
+                [html.Td(key, style=_dataset_table_cell_style("#374151"))]
+                + [
+                    html.Td(
+                        _fmt_config_diff_value(v),
+                        style=_dataset_table_cell_style(),
+                    )
+                    for v in values
+                ]
+            )
+        )
+    return html.Table(
+        rows,
+        style={
+            "width": "100%",
+            "borderCollapse": "collapse",
+            "fontSize": "11px",
+        },
+    )
+
+
+def _compare_image_grid(runs: list[RunData]) -> Any:
+    ok, differing = _references_match(runs)
+    if not ok:
+        return _compare_error_block(
+            "Reference images differ between runs — cannot show image comparison.",
+            "Runs that diverge from the first run's reference: " + ", ".join(differing),
+        )
+
+    cols = len(runs) + 1
+    grid_template = f"repeat({cols}, minmax(0, 1fr))"
+
+    def _img_cell(src: str | None, *, placeholder: str = "—") -> Any:
+        if src is None:
+            return html.Div(
+                placeholder,
+                style={
+                    "color": C_TEXT_FAINT,
+                    "fontStyle": "italic",
+                    "fontSize": "11px",
+                    "textAlign": "center",
+                    "padding": "24px 0",
+                },
+            )
+        return html.Img(
+            src=src,
+            style={
+                "width": "100%",
+                "display": "block",
+                "borderRadius": "3px",
+                "border": f"1px solid {C_BORDER_LIGHT}",
+            },
+        )
+
+    def _hdr(text: str, color: str | None = None) -> html.Div:
+        return html.Div(
+            [_run_color_chip(color), text] if color else [text],
+            style={
+                "fontSize": "10px",
+                "fontWeight": "700",
+                "color": C_TEXT_SEC,
+                "textAlign": "center",
+                "marginBottom": "4px",
+                "whiteSpace": "nowrap",
+                "overflow": "hidden",
+                "textOverflow": "ellipsis",
+            },
+        )
+
+    # Row 1: reference (run 0), then inference image per run.
+    base_bt = _best_trial_of(runs[0])
+    ref_src = (
+        _encode_image(base_bt.reference_image_path)
+        if (base_bt and base_bt.reference_image_path)
+        else None
+    )
+
+    header_cells = [_hdr("Reference")]
+    inf_cells = [_img_cell(ref_src)]
+    err_cells = [
+        html.Div(
+            "",
+            style={"opacity": "0"},
+        )
+    ]
+
+    for i, r in enumerate(runs):
+        color = _compare_run_color(i)
+        bt = _best_trial_of(r)
+        inf_src = (
+            _encode_image(bt.inference_image_path)
+            if (bt and bt.inference_image_path)
+            else None
+        )
+        err_src = None
+        if bt and bt.reference_image_path and bt.inference_image_path:
+            err_src = _compute_error_image(
+                bt.reference_image_path, bt.inference_image_path
+            )
+        header_cells.append(_hdr(r.run_id, color=color))
+        inf_cells.append(_img_cell(inf_src))
+        err_cells.append(_img_cell(err_src))
+
+    def _row(children: list, label: str | None = None) -> html.Div:
+        return html.Div(
+            children,
+            style={
+                "display": "grid",
+                "gridTemplateColumns": grid_template,
+                "gap": "8px",
+                "marginBottom": "6px",
+            },
+        )
+
+    return html.Div(
+        [
+            _row(header_cells),
+            _row(inf_cells),
+            html.Div(
+                "Error (|ref − inf|)",
+                style={
+                    "fontSize": "10px",
+                    "fontWeight": "700",
+                    "color": C_TEXT_FAINT,
+                    "margin": "10px 0 4px",
+                },
+            ),
+            _row(err_cells),
+        ]
+    )
+
+
+def _compare_runs_table(runs: list[RunData]) -> Any:
+    """Per-run summary table: best trial's mse/speedup/objective + W&B link + colored border."""
+    columns = [
+        {"name": "run_id", "id": "run_id"},
+        {"name": "backend", "id": "backend"},
+        {"name": "best trial", "id": "best_trial"},
+        {"name": "best mse", "id": "best_mse"},
+        {"name": "best speedup", "id": "best_speedup"},
+        {"name": "objective", "id": "objective"},
+        {
+            "name": "W&B run",
+            "id": "wb_name",
+            "type": "text",
+            "presentation": "markdown",
+        },
+    ]
+    rows: list[dict] = []
+    styles: list[dict] = []
+    for i, r in enumerate(runs):
+        color = _compare_run_color(i)
+        bt = _best_trial_of(r)
+        wb_link = "—"
+        if bt and bt.wandb_run_name and r.wandb_entity and r.wandb_project:
+            url = f"https://wandb.ai/{r.wandb_entity}/{r.wandb_project}/runs/{bt.trial_id}"
+            wb_link = f"[↗ {bt.wandb_run_name}]({url})"
+        elif bt and bt.wandb_run_name:
+            wb_link = bt.wandb_run_name
+        rows.append(
+            {
+                "run_id": r.run_id,
+                "backend": r.backend,
+                "best_trial": (bt.trial_id if bt else "—"),
+                "best_mse": _fmt_sci(bt.mse_mean) if bt else "—",
+                "best_speedup": _fmt_ratio(bt.speedup_ratio) if bt else "—",
+                "objective": (
+                    f"{bt.objective_score:g}"
+                    if bt and bt.objective_score is not None
+                    else "—"
+                ),
+                "wb_name": wb_link,
+            }
+        )
+        styles.append({"if": {"row_index": i}, "borderLeft": f"5px solid {color}"})
+    return dash_table.DataTable(
+        columns=columns,
+        data=rows,
+        style_table={"overflowX": "auto"},
+        style_header={
+            "backgroundColor": "#f1f3f4",
+            "fontWeight": "bold",
+            "fontSize": "12px",
+            "border": f"1px solid {C_BORDER}",
+        },
+        style_cell={
+            "fontSize": "12px",
+            "padding": "4px 6px",
+            "border": f"1px solid {C_BORDER_LIGHT}",
+            "whiteSpace": "nowrap",
+        },
+        style_data_conditional=cast(Any, styles),
+        markdown_options={"link_target": "_blank"},
+    )
+
+
+def _eval_intervals(runs: list[RunData]) -> list[tuple[Any, Any] | None]:
+    out: list[tuple[Any, Any] | None] = []
+    for r in runs:
+        traj = ((r.config.get("evaluation") or {}).get("trajectory") or {}).get(
+            "time_interval"
+        )
+        if isinstance(traj, (list, tuple)) and len(traj) == 2:
+            out.append((traj[0], traj[1]))
+        else:
+            out.append(None)
+    return out
+
+
+def _make_compare_eval_figure(runs: list[RunData]) -> go.Figure:
+    """Correctness + perf of each run's best trial, colored by run."""
+    from plotly.subplots import make_subplots as _msp
+    from sweep_dashboard import _rgba  # noqa: E402
+
+    fig = _msp(
+        rows=2,
+        cols=2,
+        subplot_titles=[
+            "Inference time (ms)",
+            "Reference render time (ms)",
+            "Correctness error (MSE)",
+            "",
+        ],
+        vertical_spacing=0.12,
+        horizontal_spacing=0.08,
+    )
+
+    for idx, r in enumerate(runs):
+        color = _compare_run_color(idx)
+        bt = _best_trial_of(r)
+        if bt is None:
+            continue
+        ph = bt.performance_history
+        if ph:
+            steps = [h["perf/step"] for h in ph]
+            for row, col, mean_k, min_k, max_k in [
+                (
+                    1,
+                    1,
+                    "perf/inference/mean_ms",
+                    "perf/inference/min_ms",
+                    "perf/inference/max_ms",
+                ),
+                (
+                    1,
+                    2,
+                    "perf/reference/mean_ms",
+                    "perf/reference/min_ms",
+                    "perf/reference/max_ms",
+                ),
+            ]:
+                mean_v = [h[mean_k] for h in ph]
+                min_v = [h[min_k] for h in ph]
+                max_v = [h[max_k] for h in ph]
+                fig.add_trace(
+                    go.Scatter(
+                        x=steps,
+                        y=min_v,
+                        mode="lines",
+                        line=dict(width=0),
+                        showlegend=False,
+                        hoverinfo="skip",
+                        legendgroup=r.run_id,
+                    ),
+                    row=row,
+                    col=col,
+                )
+                fig.add_trace(
+                    go.Scatter(
+                        x=steps,
+                        y=max_v,
+                        mode="lines",
+                        line=dict(width=0),
+                        fill="tonexty",
+                        fillcolor=_rgba(color, 0.15),
+                        showlegend=False,
+                        hoverinfo="skip",
+                        legendgroup=r.run_id,
+                    ),
+                    row=row,
+                    col=col,
+                )
+                fig.add_trace(
+                    go.Scatter(
+                        x=steps,
+                        y=mean_v,
+                        mode="lines",
+                        name=r.run_id,
+                        line=dict(color=color, width=2),
+                        legendgroup=r.run_id,
+                        showlegend=(row == 1 and col == 1),
+                        hovertemplate=f"{r.run_id}<br>step=%{{x}}<br>%{{y:.4f}} ms<extra></extra>",
+                    ),
+                    row=row,
+                    col=col,
+                )
+        ch = bt.correctness_history
+        if ch:
+            steps = [h["correctness/step"] for h in ch]
+            errors = [h["correctness/mse"] for h in ch]
+            fig.add_trace(
+                go.Scatter(
+                    x=steps,
+                    y=errors,
+                    mode="lines",
+                    name=r.run_id,
+                    line=dict(color=color, width=2),
+                    legendgroup=r.run_id,
+                    showlegend=False,
+                    hovertemplate=f"{r.run_id}<br>step=%{{x}}<br>error=%{{y:.3e}}<extra></extra>",
+                ),
+                row=2,
+                col=1,
+            )
+
+    _ax = dict(
+        showline=True,
+        linewidth=1,
+        linecolor="#d1d5db",
+        mirror=True,
+        showgrid=True,
+        gridcolor="#f0f0f0",
+    )
+    fig.update_yaxes(title_text="ms", row=1, col=1, **_ax)
+    fig.update_yaxes(title_text="ms", row=1, col=2, **_ax)
+    fig.update_yaxes(title_text="MSE", type="log", row=2, col=1, **_ax)
+    fig.update_xaxes(title_text="Trajectory step", row=2, col=1, **_ax)
+    fig.update_xaxes(title_text="Trajectory step", row=2, col=2, **_ax)
+    fig.update_xaxes(row=1, col=1, **_ax)
+    fig.update_xaxes(row=1, col=2, **_ax)
+    fig.update_yaxes(row=2, col=2, **_ax)
+    fig.update_layout(
+        height=560,
+        showlegend=True,
+        legend=dict(orientation="h", y=-0.08),
+        template="plotly_white",
+        margin=dict(l=50, r=10, t=40, b=50),
+    )
+    return fig
+
+
+def _make_compare_pareto_figure(runs: list[RunData]) -> go.Figure:
+    """Pareto plot across all trials of all runs; color by run; star = each run's best."""
+    fig = go.Figure()
+
+    all_points: list[tuple[float, float]] = []
+    y_values: list[float] = []
+
+    for idx, r in enumerate(runs):
+        color = _compare_run_color(idx)
+        valid_trials = [
+            t
+            for t in r.trials
+            if t.mse_mean is not None and t.speedup_ratio is not None
+        ]
+        if not valid_trials:
+            continue
+        best_id = r.best_trial_id
+        # Plot non-best as circles
+        xs_circle = [t.mse_mean for t in valid_trials if t.trial_id != best_id]
+        ys_circle = [t.speedup_ratio for t in valid_trials if t.trial_id != best_id]
+        hovers_circle = [
+            f"{r.run_id} · {t.trial_id}<br>MSE={t.mse_mean:.3e}<br>speedup={t.speedup_ratio:.3f}×"
+            for t in valid_trials
+            if t.trial_id != best_id
+        ]
+        if xs_circle:
+            fig.add_trace(
+                go.Scatter(
+                    x=xs_circle,
+                    y=ys_circle,
+                    mode="markers",
+                    marker=dict(
+                        symbol="circle",
+                        size=9,
+                        color=color,
+                        line=dict(color=color, width=0),
+                    ),
+                    opacity=0.6,
+                    name=r.run_id,
+                    legendgroup=r.run_id,
+                    hovertext=hovers_circle,
+                    hoverinfo="text",
+                    showlegend=True,
+                )
+            )
+        # Plot best as star
+        best_trial = next((t for t in valid_trials if t.trial_id == best_id), None)
+        if best_trial is not None:
+            fig.add_trace(
+                go.Scatter(
+                    x=[best_trial.mse_mean],
+                    y=[best_trial.speedup_ratio],
+                    mode="markers",
+                    marker=dict(
+                        symbol="star",
+                        size=20,
+                        color=color,
+                        line=dict(color="gold", width=2),
+                    ),
+                    name=r.run_id + " (best)",
+                    legendgroup=r.run_id,
+                    showlegend=not xs_circle,  # avoid duplicate legend
+                    hovertext=[
+                        f"{r.run_id} · best {best_trial.trial_id}"
+                        f"<br>MSE={best_trial.mse_mean:.3e}"
+                        f"<br>speedup={best_trial.speedup_ratio:.3f}×"
+                    ],
+                    hoverinfo="text",
+                )
+            )
+        for t in valid_trials:
+            all_points.append((t.mse_mean, t.speedup_ratio))
+            y_values.append(t.speedup_ratio)
+
+    if not all_points:
+        fig.add_annotation(
+            text="No MSE / speedup data available",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=14, color="#888"),
+        )
+        fig.update_layout(
+            template="plotly_white", height=520, margin=dict(l=60, r=20, t=40, b=40)
+        )
+        return fig
+
+    y_min = min(y_values)
+    y_max = max(y_values)
+    y_span = y_max - y_min
+    y_pad = max(y_span * 0.05, y_max * 0.03, 0.05)
+    y_lower = max(y_min - y_pad, 0.0)
+    y_upper = y_max + y_pad
+
+    fig.add_shape(
+        type="rect",
+        xref="paper",
+        yref="y",
+        x0=0,
+        x1=1,
+        y0=y_lower,
+        y1=1.0,
+        fillcolor="rgba(239, 68, 68, 0.08)",
+        line=dict(width=0),
+        layer="below",
+    )
+
+    # Pareto frontier across union of points (minimize MSE, maximize speedup).
+    sorted_pts = sorted(all_points, key=lambda p: p[0])
+    pareto_x: list[float] = []
+    pareto_y: list[float] = []
+    max_s = float("-inf")
+    for mse, sp in sorted_pts:
+        if sp >= max_s:
+            pareto_x.append(mse)
+            pareto_y.append(sp)
+            max_s = sp
+    if len(pareto_x) >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=pareto_x,
+                y=pareto_y,
+                mode="lines",
+                line=dict(color="black", width=1.5, dash="dot"),
+                name="Pareto front",
+                hoverinfo="skip",
+                showlegend=True,
+            )
+        )
+
+    fig.add_hline(
+        y=1.0, line_width=1.2, line_dash="dash", line_color="#ef4444", opacity=0.7
+    )
+
+    _ax = dict(
+        showline=True,
+        linewidth=1,
+        linecolor="#d1d5db",
+        mirror=True,
+        showgrid=True,
+        gridcolor="#f0f0f0",
+    )
+    fig.update_layout(
+        xaxis={**_ax, "title": "MSE", "type": "log"},
+        yaxis={**_ax, "title": "Speedup ratio", "range": [y_lower, y_upper]},
+        legend=dict(orientation="h", y=-0.15),
+        template="plotly_white",
+        height=520,
+        margin=dict(l=50, r=10, t=30, b=60),
+    )
+    return fig
+
+
+def _build_compare_view(run_paths: list[str]) -> list:
+    """Build the full content of the compare view div."""
+    # Validate locality.
+    remote = [p for p in run_paths if not (Path(p) / "summary.json").exists()]
+    if remote:
+        return [
+            _compare_error_block(
+                "Cannot compare remote runs — download them first.",
+                "Remote: " + ", ".join(Path(p).name for p in remote),
+            )
+        ]
+
+    runs = [_get_run(p) for p in run_paths]
+
+    # Validate same shader + target_function.
+    shader_target = {(r.shader_id, r.target_function) for r in runs}
+    if len(shader_target) > 1:
+        detail = "; ".join(
+            f"{r.run_id}: ({r.shader_id}, {r.target_function})" for r in runs
+        )
+        return [
+            _compare_error_block(
+                "Cannot compare runs with different shaders or target functions.",
+                detail,
+            )
+        ]
+
+    # Eval interval check (only blocks the eval plot, not the rest).
+    intervals = _eval_intervals(runs)
+    interval_keys = {tuple(iv) if iv is not None else None for iv in intervals}
+    eval_intervals_consistent = len(interval_keys) <= 1
+
+    # Objective consistency check (only blocks the objective plot — we skip that
+    # plot entirely if objectives differ, per spec).
+    objectives = []
+    for r in runs:
+        obj = (r.config.get("optimization") or {}).get("objective")
+        if isinstance(obj, dict):
+            objectives.append((obj.get("name"), obj.get("k")))
+        else:
+            objectives.append((obj, None))
+    objectives_consistent = len(set(objectives)) <= 1
+
+    section_style: dict = {
+        "padding": "12px 16px",
+        "borderBottom": f"1px solid {C_BORDER}",
+        "background": C_BG_WHITE,
+    }
+
+    config_section = html.Div(
+        [
+            html.Div(
+                "Differing config",
+                style={
+                    "fontWeight": "700",
+                    "fontSize": "13px",
+                    "marginBottom": "8px",
+                },
+            ),
+            _compare_config_diff_table(runs),
+        ],
+        style=section_style,
+    )
+
+    image_section = html.Div(
+        [
+            html.Div(
+                "Images (reference + each run's best trial)",
+                style={
+                    "fontWeight": "700",
+                    "fontSize": "13px",
+                    "marginBottom": "8px",
+                },
+            ),
+            _compare_image_grid(runs),
+        ],
+        style=section_style,
+    )
+
+    runs_table_section = html.Div(
+        [
+            html.Div(
+                "Per-run summary (best trial)",
+                style={
+                    "fontWeight": "700",
+                    "fontSize": "13px",
+                    "marginBottom": "8px",
+                },
+            ),
+            _compare_runs_table(runs),
+        ],
+        style=section_style,
+    )
+
+    # Eval tab content
+    if eval_intervals_consistent:
+        eval_tab_children = [
+            dcc.Graph(
+                figure=_make_compare_eval_figure(runs),
+                config={"displayModeBar": True},
+            )
+        ]
+    else:
+        interval_detail = "; ".join(
+            f"{r.run_id}: {iv}" for r, iv in zip(runs, intervals)
+        )
+        eval_tab_children = [
+            _compare_error_block(
+                "Evaluation intervals differ — cannot plot correctness / performance.",
+                interval_detail,
+            )
+        ]
+
+    pareto_tab_children = [
+        dcc.Graph(
+            figure=_make_compare_pareto_figure(runs),
+            config={"displayModeBar": True},
+        )
+    ]
+
+    # Note about objectives in the pareto tab when they differ — still plot it.
+    if not objectives_consistent:
+        obj_detail = "; ".join(f"{r.run_id}: {obj}" for r, obj in zip(runs, objectives))
+        pareto_tab_children.insert(
+            0,
+            html.Div(
+                "Objectives differ across runs — the 'best' marker per run uses each run's own objective. "
+                + obj_detail,
+                style={
+                    "fontSize": "11px",
+                    "fontStyle": "italic",
+                    "color": C_TEXT_MUTED,
+                    "padding": "6px 12px",
+                    "background": "#fffbeb",
+                    "border": "1px solid #fde68a",
+                    "borderRadius": "6px",
+                    "margin": "8px 12px 0",
+                },
+            ),
+        )
+
+    plots_section = html.Div(
+        [
+            html.Div(
+                "Plots",
+                style={
+                    "fontWeight": "700",
+                    "fontSize": "13px",
+                    "padding": "8px 16px",
+                },
+            ),
+            dcc.Tabs(
+                [
+                    dcc.Tab(label="Evaluation", children=eval_tab_children),
+                    dcc.Tab(label="Pareto", children=pareto_tab_children),
+                ],
+                vertical=True,
+                style={"height": "100%"},
+            ),
+        ]
+    )
+
+    return [config_section, image_section, runs_table_section, plots_section]
+
+
 def _detail_layout(run_path: str | None):
     """Return 18-tuple consumed by render_selected_run callback."""
     _ph = _placeholder_figure
@@ -1731,6 +2576,11 @@ def build_app(
             dcc.Store(id="detail-selection-store", data=None),
             dcc.Store(id="detail-action-store", data=None),
             dcc.Store(id="download-complete-store", data=0),
+            dcc.Store(id="selected-runs-store", data=[]),
+            dcc.Store(
+                id="view-mode-store",
+                data=("detail" if initial_run_path else "list"),
+            ),
             # ── Global header ──────────────────────────────────────────────
             html.Div(
                 [
@@ -1755,6 +2605,24 @@ def build_app(
                                     "color": C_TEXT_FAINT,
                                     "fontSize": "11px",
                                     "marginLeft": "8px",
+                                },
+                            ),
+                            html.Button(
+                                "Compare",
+                                id="compare-btn",
+                                n_clicks=0,
+                                disabled=True,
+                                title="Select 2+ runs to enable",
+                                style={
+                                    "marginLeft": "auto",
+                                    "padding": "6px 12px",
+                                    "border": "1px solid #cfd4dc",
+                                    "borderRadius": "999px",
+                                    "background": C_BG_WHITE,
+                                    "fontSize": "12px",
+                                    "fontWeight": "600",
+                                    "color": C_TEXT,
+                                    "cursor": "pointer",
                                 },
                             ),
                         ],
@@ -1788,6 +2656,12 @@ def build_app(
                 type="circle",
                 color=C_ACCENT,
                 style={"position": "relative"},
+            ),
+            # ── Run compare view ───────────────────────────────────────────
+            html.Div(
+                id="run-compare-view",
+                children=[],
+                style={"display": "none"},
             ),
             # ── Run detail view ────────────────────────────────────────────
             html.Div(
@@ -1987,25 +2861,147 @@ def build_app(
 
     @app.callback(
         Output("selected-run-store", "data"),
-        Input({"type": "run-index-table", "suite": ALL}, "active_cell"),
+        Output("view-mode-store", "data"),
+        Output({"type": "run-index-table", "suite": ALL}, "active_cell"),
         Input("back-btn", "n_clicks"),
+        Input("compare-btn", "n_clicks"),
+        Input({"type": "run-index-table", "suite": ALL}, "active_cell"),
         State({"type": "run-index-table", "suite": ALL}, "data"),
         State({"type": "run-index-table", "suite": ALL}, "id"),
+        State("selected-runs-store", "data"),
         prevent_initial_call=True,
     )
-    def update_selected_run(active_cells, _back_clicks, all_data, table_ids):
+    def view_mode_controller(
+        _back_clicks,
+        _compare_clicks,
+        active_cells,
+        all_data,
+        table_ids,
+        selected_runs,
+    ):
         triggered = ctx.triggered_id
+        n = len(table_ids)
+        noop_cells = [no_update] * n
         if triggered == "back-btn":
-            return None
-        if not isinstance(triggered, dict):
-            return None
-        for idx, table_id in enumerate(table_ids):
-            if table_id == triggered:
+            return None, "list", [None] * n
+        if triggered == "compare-btn":
+            if not selected_runs or len(selected_runs) < 2:
+                return no_update, no_update, noop_cells
+            return no_update, "compare", noop_cells
+        if isinstance(triggered, dict) and triggered.get("type") == "run-index-table":
+            for idx, table_id in enumerate(table_ids):
+                if table_id != triggered:
+                    continue
                 active_cell = active_cells[idx]
                 if active_cell is None:
-                    return None
-                return all_data[idx][active_cell["row"]]["run_path"]
-        return None
+                    return no_update, no_update, noop_cells
+                # Clear this table's active_cell so re-clicking the same row re-fires.
+                cleared = list(noop_cells)
+                cleared[idx] = None
+                return (
+                    all_data[idx][active_cell["row"]]["run_path"],
+                    "detail",
+                    cleared,
+                )
+        return no_update, no_update, noop_cells
+
+    @app.callback(
+        Output("selected-runs-store", "data"),
+        Input({"type": "run-index-table", "suite": ALL}, "selected_rows"),
+        State({"type": "run-index-table", "suite": ALL}, "data"),
+        prevent_initial_call=True,
+    )
+    def aggregate_selected_runs(all_selected_rows, all_data):
+        paths: list[str] = []
+        for sel, rows in zip(all_selected_rows or [], all_data or [], strict=False):
+            for row_idx in sel or []:
+                if 0 <= row_idx < len(rows):
+                    paths.append(rows[row_idx]["run_path"])
+        return paths
+
+    @app.callback(
+        Output("compare-btn", "disabled"),
+        Output("compare-btn", "children"),
+        Output("compare-btn", "title"),
+        Input("selected-runs-store", "data"),
+    )
+    def update_compare_btn(selected_runs):
+        n = len(selected_runs or [])
+        if n >= 2:
+            return False, f"Compare ({n})", f"Compare {n} selected runs"
+        return (
+            True,
+            "Compare" if n == 0 else f"Compare ({n})",
+            "Select 2+ runs to enable",
+        )
+
+    @app.callback(
+        Output("run-index-view", "style", allow_duplicate=True),
+        Output("run-detail-view", "style", allow_duplicate=True),
+        Output("run-compare-view", "style"),
+        Output("back-btn", "style", allow_duplicate=True),
+        Output("header-list-info", "style", allow_duplicate=True),
+        Output("header-run-info", "style", allow_duplicate=True),
+        Output("header-run-info", "children", allow_duplicate=True),
+        Output("header-actions", "children", allow_duplicate=True),
+        Input("view-mode-store", "data"),
+        State("selected-runs-store", "data"),
+        prevent_initial_call=True,
+    )
+    def route_view(mode, selected_runs):
+        if mode == "compare":
+            n = len(selected_runs or [])
+            return (
+                {"display": "none"},
+                {"display": "none"},
+                {"display": "block"},
+                _BACK_VISIBLE,
+                _HDR_LIST_HIDE,
+                _HDR_RUN_SHOW,
+                [
+                    html.Span(
+                        f"Comparing {n} runs",
+                        style={"fontWeight": "800", "fontSize": "15px"},
+                    )
+                ],
+                [],
+            )
+        if mode == "list":
+            return (
+                {"display": "block"},
+                {"display": "none"},
+                {"display": "none"},
+                _BACK_HIDDEN,
+                _HDR_LIST_SHOW,
+                _HDR_RUN_HIDE,
+                [],
+                [],
+            )
+        # "detail" — render_selected_run already drives list/detail visibility
+        # and the header content. We only need to hide the compare view.
+        return (
+            no_update,
+            no_update,
+            {"display": "none"},
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+        )
+
+    @app.callback(
+        Output("run-compare-view", "children"),
+        Input("view-mode-store", "data"),
+        State("selected-runs-store", "data"),
+        prevent_initial_call=True,
+    )
+    def render_compare_view(mode, selected_runs):
+        if mode != "compare":
+            return no_update
+        if not selected_runs or len(selected_runs) < 2:
+            return [_compare_error_block("Select at least two runs to compare.")]
+        return _build_compare_view(list(selected_runs))
 
     @app.callback(
         Output("run-index-view", "style"),
@@ -2033,15 +3029,30 @@ def build_app(
 
     @app.callback(
         Output({"type": "run-index-table", "suite": ALL}, "data"),
+        Output({"type": "run-index-table", "suite": ALL}, "selected_rows"),
         Input({"type": "run-index-table", "suite": ALL}, "sort_by"),
         State({"type": "run-index-table", "suite": ALL}, "data"),
+        State({"type": "run-index-table", "suite": ALL}, "selected_rows"),
         prevent_initial_call=True,
     )
-    def sort_run_tables(all_sort_by, all_rows):
-        return [
-            _sort_rows(rows, sort_by)
-            for rows, sort_by in zip(all_rows, all_sort_by, strict=False)
-        ]
+    def sort_run_tables(all_sort_by, all_rows, all_selected):
+        new_rows: list[list[dict]] = []
+        new_selected: list[list[int]] = []
+        for rows, sort_by, selected in zip(
+            all_rows, all_sort_by, all_selected or [], strict=False
+        ):
+            sorted_rows = _sort_rows(rows, sort_by)
+            selected_paths = {
+                rows[i]["run_path"] for i in (selected or []) if 0 <= i < len(rows)
+            }
+            new_sel = [
+                i
+                for i, r in enumerate(sorted_rows)
+                if r.get("run_path") in selected_paths
+            ]
+            new_rows.append(sorted_rows)
+            new_selected.append(new_sel)
+        return new_rows, new_selected
 
     @app.callback(
         Output("detail-selection-store", "data"),
