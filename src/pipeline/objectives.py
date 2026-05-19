@@ -159,6 +159,30 @@ class LogSpeedupPsnr(ScalarObjective):
         return math.log10(max(speedup, _EPS)) * psnr
 
 
+class Additive(ScalarObjective):
+    def __init__(self, k: float = 1.0) -> None:
+        self._k = k
+
+    @property
+    def name(self) -> str:
+        return "additive"
+
+    @property
+    def equation(self) -> str:
+        return f"speedup − {self._k:g}·MSE"
+
+    @property
+    def latex(self) -> str:
+        return rf"\text{{speedup}} - {self._k:g}\cdot\text{{MSE}}"
+
+    @property
+    def params(self) -> dict[str, float]:
+        return {"k": self._k}
+
+    def evaluate(self, mse: float, speedup: float) -> float:
+        return speedup - self._k * mse
+
+
 class ClampedSpeedupLogError(ScalarObjective):
     @property
     def name(self) -> str:
@@ -206,6 +230,7 @@ _REGISTRY: dict[str, type[ScalarObjective]] = {
     "log_speedup_psnr": LogSpeedupPsnr,
     "clamped_speedup_log_error": ClampedSpeedupLogError,
     "speedup_minus1_log_error": SpeedupMinus1LogError,
+    "additive": Additive,
 }
 
 # Backward-compat aliases for resolved_config.json files written by old runs.
@@ -229,6 +254,9 @@ def build_objective(name: str, params: dict[str, Any] | None = None) -> ScalarOb
     if resolved == "log_speedup_scaled":
         k = float((params or {}).get("k", 50.0))
         return LogSpeedupScaled(k=k)
+    if resolved == "additive":
+        k = float((params or {}).get("k", 1.0))
+        return Additive(k=k)
     return cls()
 
 
