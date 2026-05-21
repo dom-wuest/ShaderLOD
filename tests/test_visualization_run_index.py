@@ -57,7 +57,7 @@ def test_load_output_index_discovers_runs_and_suite_membership(tmp_path: Path) -
     oldest_run_id = "Xds3zN_sdCone_20260420_145834"
 
     _write_json(
-        output_dir / newest_run_id / "summary.json",
+        output_dir / "runs" / newest_run_id / "summary.json",
         _make_run_summary(
             run_id=newest_run_id,
             shader_id="Xds3zN",
@@ -71,7 +71,7 @@ def test_load_output_index_discovers_runs_and_suite_membership(tmp_path: Path) -
         ),
     )
     _write_json(
-        output_dir / suite_run_id / "summary.json",
+        output_dir / "runs" / suite_run_id / "summary.json",
         _make_run_summary(
             run_id=suite_run_id,
             shader_id="Xds3zN",
@@ -85,7 +85,7 @@ def test_load_output_index_discovers_runs_and_suite_membership(tmp_path: Path) -
         ),
     )
     _write_json(
-        output_dir / oldest_run_id / "summary.json",
+        output_dir / "runs" / oldest_run_id / "summary.json",
         _make_run_summary(
             run_id=oldest_run_id,
             shader_id="Xds3zN",
@@ -100,7 +100,7 @@ def test_load_output_index_discovers_runs_and_suite_membership(tmp_path: Path) -
     )
 
     _write_json(
-        output_dir / "suite_2026-05-12_232606" / "suite_summary.json",
+        output_dir / "suites" / "suite_2026-05-12_232606" / "suite_summary.json",
         {
             "suite_id": "suite_2026-05-12_232606",
             "started_at": "2026-05-12T23:26:06",
@@ -143,7 +143,7 @@ def test_load_output_index_discovers_runs_and_suite_membership(tmp_path: Path) -
 
 
 def test_signature_details_extracts_dims_and_param_names(tmp_path: Path) -> None:
-    run_dir = tmp_path / "output" / "Xds3zN_sdSphere_2026-05-13_125242"
+    run_dir = tmp_path / "output" / "runs" / "Xds3zN_sdSphere_2026-05-13_125242"
     shader_dir = run_dir / "shaders"
     shader_dir.mkdir(parents=True, exist_ok=True)
     (shader_dir / "Xds3zN_infer.slang").write_text(
@@ -165,7 +165,7 @@ float sdSphere(float3 p, float s) {
 
 
 def test_load_run_reads_dataset_collection_stats(tmp_path: Path) -> None:
-    run_dir = tmp_path / "output" / "Xds3zN_sdSphere_2026-05-13_125242"
+    run_dir = tmp_path / "output" / "runs" / "Xds3zN_sdSphere_2026-05-13_125242"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     _write_json(

@@ -1238,6 +1238,10 @@ def _overview_panel_children(run: RunData) -> list:
     ]
     if suite_id:
         items.insert(1, ("suite", str(suite_id)))
+    if run.experiment:
+        items.insert(0, ("experiment", run.experiment))
+    if run.name:
+        items.insert(0, ("name", run.name))
 
     rows = []
     for label, value in items:
@@ -1364,10 +1368,12 @@ def _run_row(run: RunIndexData) -> dict:
     is_success = run.status == "success"
     return {
         "run_path": str(run.run_dir),
+        "name": run.name or run.run_id,
+        "run_id": run.run_id,
         "shader_id": run.shader_id,
         "target_function": run.target_function,
         "started_at": run.started_at_label,
-        "suite_id": run.suite_id or "—",
+        "experiment": run.experiment or "—",
         "total_duration_s": _fmt_duration(run.total_duration_s),
         "status": _fmt_status(run.status),
         "best_mse": _fmt_sci(run.mse_mean) if is_success else "—",
@@ -1380,14 +1386,41 @@ def _run_row(run: RunIndexData) -> dict:
     }
 
 
-def _make_run_table(table_id: Any, rows: list[dict]) -> dash_table.DataTable:
+def _make_run_table(
+    table_id: Any,
+    rows: list[dict],
+    *,
+    experiment_meta: dict[str, dict[str, Any]] | None = None,
+) -> dash_table.DataTable:
+    tooltip_data: list[dict[str, Any]] = []
+    for row in rows:
+        cell_tips: dict[str, Any] = {}
+
+        run_id = row.get("run_id")
+        if run_id:
+            cell_tips["name"] = {"value": f"run-id: `{run_id}`", "type": "markdown"}
+
+        if experiment_meta:
+            key = row.get("experiment")
+            meta = experiment_meta.get(key) if key and key != "—" else None
+            if meta and (meta.get("description") or meta.get("name")):
+                header = meta.get("name") or key
+                body = f"**{header}**"
+                desc = meta.get("description")
+                if desc:
+                    body += f"\n\n{desc}"
+                cell_tips["experiment"] = {"value": body, "type": "markdown"}
+
+        tooltip_data.append(cell_tips)
+
     return dash_table.DataTable(
         id=table_id,
         columns=[
+            {"name": "name", "id": "name"},
             {"name": "shader-id", "id": "shader_id"},
             {"name": "target-function", "id": "target_function"},
             {"name": "date + time", "id": "started_at"},
-            {"name": "suite-id", "id": "suite_id"},
+            {"name": "experiment", "id": "experiment"},
             {"name": "total duration", "id": "total_duration_s"},
             {"name": "success / failure", "id": "status"},
             {"name": "best MSE", "id": "best_mse"},
@@ -1395,6 +1428,8 @@ def _make_run_table(table_id: Any, rows: list[dict]) -> dash_table.DataTable:
             {"name": "objective", "id": "objective"},
             {"name": "backend", "id": "backend"},
         ],
+        tooltip_data=tooltip_data or None,
+        tooltip_duration=None,
         data=rows,
         active_cell=None,
         row_selectable="multi",
@@ -1464,6 +1499,12 @@ def _suite_summary_text(index: OutputIndexData, suite_id: str) -> str:
 def _build_run_sections(index: OutputIndexData) -> list:
     children: list = []
 
+    experiment_meta: dict[str, dict[str, Any]] = {}
+    for suite in index.suites:
+        for key, meta in (suite.experiments or {}).items():
+            if isinstance(meta, dict):
+                experiment_meta.setdefault(key, meta)
+
     standalone_rows = [_run_row(run) for run in index.standalone_runs]
     children.append(
         html.Details(
@@ -1481,6 +1522,7 @@ def _build_run_sections(index: OutputIndexData) -> list:
                         _make_run_table(
                             {"type": "run-index-table", "suite": "standalone"},
                             standalone_rows,
+                            experiment_meta=experiment_meta,
                         ),
                     ]
                     if standalone_rows
@@ -1557,6 +1599,7 @@ def _build_run_sections(index: OutputIndexData) -> list:
                             _make_run_table(
                                 {"type": "run-index-table", "suite": suite.suite_id},
                                 suite_rows,
+                                experiment_meta=experiment_meta,
                             ),
                         ]
                         if suite_rows
@@ -1605,6 +1648,7 @@ def _build_run_sections(index: OutputIndexData) -> list:
                             _make_run_table(
                                 {"type": "run-index-table", "suite": "__orphaned__"},
                                 orphaned_rows,
+                                experiment_meta=experiment_meta,
                             ),
                         ],
                         style={"padding": "8px 0 0"},
@@ -1785,11 +1829,21 @@ def _remote_header_actions() -> list:
 # Config keys/prefixes to ignore when computing a config diff for the compare view.
 _COMPARE_IGNORE_KEYS = (
     "run_id",
+    "name",
     "started_at",
     "output_dir",
     "_meta",
     "optimization.wandb.tags",
 )
+
+
+def _run_label(run: RunData) -> str:
+    """Display label for a run in compare-view headers, legends, and tooltips.
+
+    Uses the human-readable ``name`` when set on the run, falling back to the
+    run-id so legacy runs without ``name`` still render correctly.
+    """
+    return run.name or run.run_id
 
 
 def _is_ignored_config_key(key: str) -> bool:
@@ -2042,7 +2096,7 @@ def _compare_config_diff_table(runs: list[RunData]) -> html.Div:
     for i, r in enumerate(runs):
         header_cells.append(
             html.Div(
-                [_run_color_chip(_compare_run_color(i)), r.run_id],
+                [_run_color_chip(_compare_run_color(i)), _run_label(r)],
                 style={
                     "fontSize": "11px",
                     "color": C_TEXT_SEC,
@@ -2317,7 +2371,7 @@ def _make_compare_eval_figure(
     interval_keys = {tuple(iv) if iv is not None else None for iv in intervals}
     if len(interval_keys) > 1:
         interval_detail = "; ".join(
-            f"{r.run_id}: {iv}" for r, iv in zip(runs, intervals)
+            f"{_run_label(r)}: {iv}" for r, iv in zip(runs, intervals)
         )
         return _placeholder_figure(
             "Evaluation intervals differ — cannot plot correctness / performance."
@@ -2400,12 +2454,12 @@ def _make_compare_eval_figure(
                         x=steps,
                         y=mean_v,
                         mode="lines",
-                        name=r.run_id,
+                        name=_run_label(r),
                         line=dict(color=color, width=2),
                         opacity=line_opacity,
                         legendgroup=r.run_id,
                         showlegend=(row == 1 and col == 1),
-                        hovertemplate=f"{r.run_id}<br>step=%{{x}}<br>%{{y:.4f}} ms<extra></extra>",
+                        hovertemplate=f"{_run_label(r)}<br>step=%{{x}}<br>%{{y:.4f}} ms<extra></extra>",
                     ),
                     row=row,
                     col=col,
@@ -2419,12 +2473,12 @@ def _make_compare_eval_figure(
                     x=steps,
                     y=errors,
                     mode="lines",
-                    name=r.run_id,
+                    name=_run_label(r),
                     line=dict(color=color, width=2),
                     opacity=line_opacity,
                     legendgroup=r.run_id,
                     showlegend=False,
-                    hovertemplate=f"{r.run_id}<br>step=%{{x}}<br>error=%{{y:.3e}}<extra></extra>",
+                    hovertemplate=f"{_run_label(r)}<br>step=%{{x}}<br>error=%{{y:.3e}}<extra></extra>",
                 ),
                 row=2,
                 col=1,
@@ -2485,7 +2539,7 @@ def _make_compare_pareto_figure(
         xs_circle = [t.mse_mean for t in valid_trials if t.trial_id != best_id]
         ys_circle = [t.speedup_ratio for t in valid_trials if t.trial_id != best_id]
         hovers_circle = [
-            f"{r.run_id} · {t.trial_id}<br>MSE={t.mse_mean:.3e}<br>speedup={t.speedup_ratio:.3f}×"
+            f"{_run_label(r)} · {t.trial_id}<br>MSE={t.mse_mean:.3e}<br>speedup={t.speedup_ratio:.3f}×"
             for t in valid_trials
             if t.trial_id != best_id
         ]
@@ -2502,7 +2556,7 @@ def _make_compare_pareto_figure(
                         line=dict(color=color, width=0),
                     ),
                     opacity=circle_opacity,
-                    name=r.run_id,
+                    name=_run_label(r),
                     legendgroup=r.run_id,
                     hovertext=hovers_circle,
                     hoverinfo="text",
@@ -2524,11 +2578,11 @@ def _make_compare_pareto_figure(
                         line=dict(color="gold", width=2),
                     ),
                     opacity=star_opacity,
-                    name=r.run_id + " (best)",
+                    name=_run_label(r) + " (best)",
                     legendgroup=r.run_id,
                     showlegend=not xs_circle,  # avoid duplicate legend
                     hovertext=[
-                        f"{r.run_id} · best {best_trial.trial_id}"
+                        f"{_run_label(r)} · best {best_trial.trial_id}"
                         f"<br>MSE={best_trial.mse_mean:.3e}"
                         f"<br>speedup={best_trial.speedup_ratio:.3f}×"
                     ],
@@ -2638,7 +2692,7 @@ def _build_compare_view(run_paths: list[str]) -> list:
     shader_target = {(r.shader_id, r.target_function) for r in runs}
     if len(shader_target) > 1:
         detail = "; ".join(
-            f"{r.run_id}: ({r.shader_id}, {r.target_function})" for r in runs
+            f"{_run_label(r)}: ({r.shader_id}, {r.target_function})" for r in runs
         )
         return [
             _compare_error_block(
@@ -2737,7 +2791,9 @@ def _build_compare_view(run_paths: list[str]) -> list:
 
     pareto_tab_children: list = []
     if not objectives_consistent:
-        obj_detail = "; ".join(f"{r.run_id}: {obj}" for r, obj in zip(runs, objectives))
+        obj_detail = "; ".join(
+            f"{_run_label(r)}: {obj}" for r, obj in zip(runs, objectives)
+        )
         pareto_tab_children.append(
             html.Div(
                 "Objectives differ across runs — the 'best' marker per run uses each run's own objective. "

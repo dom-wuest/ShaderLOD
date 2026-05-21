@@ -44,6 +44,7 @@ from shader_parsing.types import FLOAT_TYPES, FunctionInfo
 from .config import PipelineConfig, dump_config, load_config
 from .dataset_stage import DatasetPayload, prepare_dataset
 from .errors import PipelineError
+from .experiments import ExperimentDef, ResolvedRun, resolve_all
 from .paths import RunPaths, SuitePaths, build_run_paths, build_suite_paths
 from .runtime import build_device, log, parse_log_level, setup_logging
 from .shader_check import validate_shader_assets
@@ -348,6 +349,8 @@ def _write_summary(
 ) -> None:
     summary: dict[str, Any] = {
         "run_id": paths.run_id,
+        "name": config.name,
+        "experiment": config.experiment,
         "shader_id": config.shader_id,
         "target_function": config.target_function,
         "backend": config.optimization.backend,
@@ -560,6 +563,89 @@ def _run_single_target(
 
 
 # ---------------------------------------------------------------------------
+# Suite status file (lightweight progress tracker)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _PlannedSubprocessRun:
+    """One entry tracked by suite_status.json."""
+
+    source_rel: str  # source config path relative to the suite folder
+    resolved_path: Path  # merged config actually handed to the subprocess
+    name: str | None
+    experiment: str | None
+    status: str = "queued"  # queued | running | completed | failed
+    run_id: str | None = None
+    exit_code: int | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    error: str | None = None
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _write_suite_status(
+    suite_paths: SuitePaths,
+    planned: list[_PlannedSubprocessRun],
+    *,
+    started_at: str,
+    experiments: dict[str, ExperimentDef] | None = None,
+) -> None:
+    counts = {"planned": len(planned)}
+    for state in ("queued", "running", "completed", "failed"):
+        counts[state] = sum(1 for p in planned if p.status == state)
+
+    payload: dict[str, Any] = {
+        "suite_id": suite_paths.suite_id,
+        "name": suite_paths.name,
+        "started_at": started_at,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "counts": counts,
+        "runs": [
+            {
+                "config": p.source_rel,
+                "name": p.name,
+                "experiment": p.experiment,
+                "status": p.status,
+                "run_id": p.run_id,
+                "exit_code": p.exit_code,
+                "started_at": p.started_at,
+                "finished_at": p.finished_at,
+                "error": p.error,
+            }
+            for p in planned
+        ],
+    }
+    if experiments:
+        run_counts: dict[str, int] = {}
+        for p in planned:
+            if p.experiment:
+                run_counts[p.experiment] = run_counts.get(p.experiment, 0) + 1
+        payload["experiments"] = {
+            key: {
+                "name": exp.name,
+                "description": exp.description,
+                "source": exp.path.name,
+                "run_count": run_counts.get(key, 0),
+            }
+            for key, exp in experiments.items()
+        }
+
+    _atomic_write_json(suite_paths.status_file, payload)
+
+
+def _snapshot_run_dirs(runs_dir: Path) -> set[str]:
+    if not runs_dir.exists():
+        return set()
+    return {d.name for d in runs_dir.iterdir() if d.is_dir()}
+
+
+# ---------------------------------------------------------------------------
 # Suite summary writers
 # ---------------------------------------------------------------------------
 
@@ -658,6 +744,7 @@ def _write_suite_summary_from_runs(
     output_root: Path,
     duration_s: float,
     started_at: str,
+    experiments: dict[str, ExperimentDef] | None = None,
 ) -> None:
     """Aggregate suite summary by scanning output_root/runs/ for matching suite_id."""
     suite_id = suite_paths.suite_id
@@ -728,6 +815,15 @@ def _write_suite_summary_from_runs(
         "run_ids": run_ids,
         "runs": run_summaries,
     }
+    if experiments:
+        suite_summary["experiments"] = {
+            key: {
+                "name": exp.name,
+                "description": exp.description,
+                "source": exp.path.name,
+            }
+            for key, exp in experiments.items()
+        }
 
     suite_paths.summary.write_text(
         json.dumps(suite_summary, indent=2, default=str), encoding="utf-8"
@@ -763,49 +859,63 @@ def _run_suite_multiprocess(
     args: argparse.Namespace,
     orchestrator: Any = None,
     shader_orchestrator: Any = None,
+    *,
+    suite_paths: SuitePaths | None = None,
+    planned: list[_PlannedSubprocessRun] | None = None,
+    experiments: dict[str, ExperimentDef] | None = None,
 ) -> int:
     """Run each config in a separate subprocess for isolated GPU context.
 
-    Each subprocess:
-    - Executes: python main.py --config <single_config> --output-root <output_root>
-                               --suite-id <suite_id>
-    - Creates run folders inside output_root/runs/
-    - Records suite_id in its summary.json
+    When ``suite_paths`` is provided the caller has already created the suite
+    folder, copied input configs, and built a ``planned`` list (one entry per
+    subprocess dispatch).  Otherwise the legacy flow is used: a suite folder
+    is created here and ``planned`` is synthesised from ``config_paths``.
 
-    Parent process:
-    - Creates the suite folder in output_root/suites/
-    - Aggregates individual run summaries after each subprocess completes
-    - Uploads suite manifest incrementally if orchestrator is available
-
-    Returns the worst exit code encountered (max).
+    Each subprocess receives ``--config <path>`` pointing at *config_paths[i]*
+    (which, for experiment-aware suites, is a pre-merged resolved config).
     """
     log_level = parse_log_level(args.log_level)
     logger = log()
     started_at = datetime.now().isoformat(timespec="seconds")
     suite_start = time.time()
 
-    # For single config, fall back to regular execution (no subprocess overhead)
-    if len(config_paths) == 1:
+    # Legacy fall-through for single-config invocations without experiments.
+    if suite_paths is None and len(config_paths) == 1:
         return _run_suite(config_paths, args, orchestrator, shader_orchestrator)
 
-    # Create suite folder
-    suite_name = args.suite_name or "batch"
-    suite_paths = build_suite_paths(args.output_root, suite_name)
-    suite_paths.ensure()
-    seen_names: set[str] = set()
-    for config_path in config_paths:
-        if config_path.name not in seen_names:
-            seen_names.add(config_path.name)
-            shutil.copyfile(
-                config_path,
-                suite_paths.configs_dir / config_path.name,
-            )
-    print(f"Suite  : {suite_paths.root}")
+    if suite_paths is None:
+        suite_name = args.suite_name or "batch"
+        suite_paths = build_suite_paths(args.output_root, suite_name)
+        suite_paths.ensure()
+        seen_names: set[str] = set()
+        for config_path in config_paths:
+            if config_path.name not in seen_names:
+                seen_names.add(config_path.name)
+                shutil.copyfile(
+                    config_path,
+                    suite_paths.configs_dir / config_path.name,
+                )
 
-    # Spawn subprocess for each config (sequentially)
+    if planned is None:
+        planned = [
+            _PlannedSubprocessRun(
+                source_rel=p.name,
+                resolved_path=p,
+                name=None,
+                experiment=None,
+            )
+            for p in config_paths
+        ]
+
+    print(f"Suite  : {suite_paths.root}")
+    _write_suite_status(
+        suite_paths, planned, started_at=started_at, experiments=experiments
+    )
+
+    runs_dir = args.output_root / "runs"
     exit_codes: list[int] = []
-    for i, config_path in enumerate(config_paths, 1):
-        print(f"\n[{i}/{len(config_paths)}] {config_path.name}")
+    for i, (config_path, entry) in enumerate(zip(config_paths, planned), 1):
+        print(f"\n[{i}/{len(config_paths)}] {entry.source_rel}")
 
         cmd = [
             sys.executable,
@@ -829,36 +939,52 @@ def _run_suite_multiprocess(
             f"Spawning subprocess: {' '.join(cmd)}", category=LogCategory.SYSTEM
         )
 
+        before = _snapshot_run_dirs(runs_dir)
+        entry.status = "running"
+        entry.started_at = datetime.now().isoformat(timespec="seconds")
+        _write_suite_status(
+            suite_paths, planned, started_at=started_at, experiments=experiments
+        )
+
         result = subprocess.run(cmd)
         exit_codes.append(result.returncode)
 
+        new_runs = sorted(_snapshot_run_dirs(runs_dir) - before)
+        entry.run_id = new_runs[0] if new_runs else None
+        entry.exit_code = result.returncode
+        entry.finished_at = datetime.now().isoformat(timespec="seconds")
+        entry.status = "completed" if result.returncode == 0 else "failed"
         if result.returncode != 0:
+            entry.error = f"subprocess exit code {result.returncode}"
             print(
                 f"  -> subprocess exited with code {result.returncode}", file=sys.stderr
             )
         else:
-            print("  -> OK")
+            print(f"  -> OK  run_id={entry.run_id or 'n/a'}")
 
-        # Update suite manifest after each subprocess completes.
+        _write_suite_status(
+            suite_paths, planned, started_at=started_at, experiments=experiments
+        )
         _write_suite_summary_from_runs(
             suite_paths=suite_paths,
             config_paths=config_paths,
             output_root=args.output_root,
             duration_s=time.time() - suite_start,
             started_at=started_at,
+            experiments=experiments,
         )
         if orchestrator is not None:
             orchestrator.upload_suite_async(suite_paths.root)
 
         gc.collect()
 
-    # Final suite summary with complete duration.
     _write_suite_summary_from_runs(
         suite_paths=suite_paths,
         config_paths=config_paths,
         output_root=args.output_root,
         duration_s=time.time() - suite_start,
         started_at=started_at,
+        experiments=experiments,
     )
     if orchestrator is not None:
         orchestrator.upload_suite_async(suite_paths.root)
@@ -1127,12 +1253,59 @@ def run_pipeline(argv: list[str] | None = None) -> int:
         shader_orchestrator = ShaderSyncOrchestrator.try_create(Path(".").resolve())
 
     if args.config.is_dir():
-        configs = sorted(args.config.glob("*.json"))
-        if not configs:
-            print(f"ERROR: no *.json files found in {args.config}", file=sys.stderr)
+        try:
+            experiments, resolved_runs = resolve_all(args.config)
+        except PipelineError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+
+        if not resolved_runs:
+            print(
+                f"ERROR: no run configs found in {args.config} "
+                f"(experiment files alone do not produce runs)",
+                file=sys.stderr,
+            )
+            return 2
+
+        suite_paths = build_suite_paths(args.output_root, args.suite_name)
+        suite_paths.ensure()
+
+        # Persist originals + experiment files for traceability.
+        for r in resolved_runs:
+            rel = r.source_path.relative_to(args.config)
+            dest = suite_paths.configs_dir / str(rel).replace("/", "__")
+            shutil.copyfile(r.source_path, dest)
+        for exp in experiments.values():
+            shutil.copyfile(exp.path, suite_paths.configs_dir / exp.path.name)
+
+        # Write resolved (merged) configs and build the planned list.
+        resolved_paths: list[Path] = []
+        planned: list[_PlannedSubprocessRun] = []
+        for r in resolved_runs:
+            rel = r.source_path.relative_to(args.config)
+            flat_name = str(rel).replace("/", "__")
+            resolved_target = suite_paths.resolved_configs_dir / flat_name
+            resolved_target.write_text(
+                json.dumps(r.merged, indent=2, default=str), encoding="utf-8"
+            )
+            resolved_paths.append(resolved_target)
+            planned.append(
+                _PlannedSubprocessRun(
+                    source_rel=str(rel),
+                    resolved_path=resolved_target,
+                    name=r.merged.get("name"),
+                    experiment=r.experiment.key if r.experiment else None,
+                )
+            )
+
         exit_code = _run_suite_multiprocess(
-            configs, args, orchestrator, shader_orchestrator
+            resolved_paths,
+            args,
+            orchestrator,
+            shader_orchestrator,
+            suite_paths=suite_paths,
+            planned=planned,
+            experiments=experiments,
         )
     else:
         exit_code = _run_suite([args.config], args, orchestrator, shader_orchestrator)

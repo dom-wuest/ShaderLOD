@@ -109,6 +109,9 @@ class RunData:
     wandb_entity: str | None
     wandb_project: str | None
 
+    name: str | None = None
+    experiment: str | None = None
+
 
 @dataclass
 class SuiteIndexData:
@@ -123,6 +126,9 @@ class SuiteIndexData:
     total_succeeded: int
     total_failed: int
     run_ids: list[str]
+    # {key: {"name": str, "description": str | None, "source": str}}.
+    # Empty for suites predating the experiment refactor.
+    experiments: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -142,6 +148,8 @@ class RunIndexData:
     is_local: bool = True  # False for remote-only runs not yet downloaded
     objective_name: str | None = None
     objective_k: float = 50.0
+    name: str | None = None
+    experiment: str | None = None
 
     @property
     def started_at_label(self) -> str:
@@ -544,6 +552,8 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         is_local=True,
         objective_name=objective_name,
         objective_k=objective_k,
+        name=summary.get("name"),
+        experiment=summary.get("experiment"),
     )
 
 
@@ -581,6 +591,21 @@ def _suite_index_from_summary(
             if isinstance(run, dict) and run.get("run_id")
         ]
 
+    experiments = summary.get("experiments")
+    if not isinstance(experiments, dict):
+        # Fallback: the experiments block lives in suite_status.json on older
+        # suites that ran before the suite_summary.json embedding was added.
+        status_path = suite_dir / "suite_status.json"
+        if status_path.exists():
+            try:
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(status.get("experiments"), dict):
+                    experiments = status["experiments"]
+            except Exception:
+                pass
+    if not isinstance(experiments, dict):
+        experiments = {}
+
     return SuiteIndexData(
         suite_id=summary.get("suite_id", suite_dir.name),
         suite_dir=suite_dir,
@@ -593,6 +618,7 @@ def _suite_index_from_summary(
         total_succeeded=int(summary.get("total_succeeded", 0)),
         total_failed=int(summary.get("total_failed", 0)),
         run_ids=run_ids,
+        experiments=experiments,
     )
 
 
@@ -871,4 +897,6 @@ def load_run(run_dir: str | Path) -> RunData:
         sweep_id=sweep_id,
         wandb_entity=wandb_entity,
         wandb_project=wandb_project,
+        name=summary.get("name") or config.get("name"),
+        experiment=summary.get("experiment") or config.get("experiment"),
     )

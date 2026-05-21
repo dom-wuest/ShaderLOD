@@ -121,9 +121,18 @@ class SuitePaths:
     def configs_dir(self) -> Path:
         return self.root / "configs"
 
+    @property
+    def resolved_configs_dir(self) -> Path:
+        return self.root / "resolved_configs"
+
+    @property
+    def status_file(self) -> Path:
+        return self.root / "suite_status.json"
+
     def ensure(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         self.configs_dir.mkdir(exist_ok=True)
+        self.resolved_configs_dir.mkdir(exist_ok=True)
 
 
 def build_suite_paths(output_root: Path | str, name: str = "batch") -> SuitePaths:

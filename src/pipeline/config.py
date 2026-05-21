@@ -179,6 +179,11 @@ class PipelineConfig:
     # str → single target; list[str] → run each; None → auto-discover all suitable functions
     target_function: str | list[str] | None = None
     transitive_globals: bool = False
+    # Human-readable display name (plots, W&B). Falls back to run_id if None.
+    name: Optional[str] = None
+    # Name of the experiment this run belongs to (parent .experiment.json stem).
+    # Populated by the suite resolver; ignored when running a single config directly.
+    experiment: Optional[str] = None
     render: RenderConfig = field(default_factory=RenderConfig)
     dataset: Optional[DatasetConfig] = None
     dataset_path: Optional[str] = None  # absolute or relative .npz to reuse
@@ -374,22 +379,18 @@ def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
     )
 
 
-def load_config(path: Path | str) -> PipelineConfig:
-    """Load and validate the top-level pipeline JSON config."""
-    config_path = Path(path)
-    if not config_path.is_file():
-        raise PipelineError(f"Config file not found: {config_path}")
+def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConfig:
+    """Validate a pre-loaded config dict and build a :class:`PipelineConfig`.
 
-    try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise PipelineError(f"Invalid JSON in {config_path}: {exc}") from exc
-
+    ``source`` is used in error messages only (e.g. the originating file path).
+    """
     if not isinstance(raw, dict):
         raise PipelineError(f"Config root must be an object, got {type(raw).__name__}")
 
     if "shader_id" not in raw:
-        raise PipelineError("Config must include 'shader_id' at the root.")
+        raise PipelineError(
+            f"Config must include 'shader_id' at the root (in {source})."
+        )
 
     # target_function: string | list[str] | absent (None → auto-discover)
     raw_tf = raw.get("target_function")
@@ -424,10 +425,20 @@ def load_config(path: Path | str) -> PipelineConfig:
     else:
         sync = SyncConfig()
 
+    raw_name = raw.get("name")
+    if raw_name is not None and not isinstance(raw_name, str):
+        raise PipelineError("'name' must be a string when present")
+
+    raw_experiment = raw.get("experiment")
+    if raw_experiment is not None and not isinstance(raw_experiment, str):
+        raise PipelineError("'experiment' must be a string when present")
+
     return PipelineConfig(
         shader_id=str(raw["shader_id"]),
         target_function=target_function,
         transitive_globals=bool(raw.get("transitive_globals", False)),
+        name=raw_name,
+        experiment=raw_experiment,
         render=_build_render(raw.get("render", {})),
         dataset=_build_dataset(raw["dataset"]) if raw.get("dataset") else None,
         dataset_path=raw.get("dataset_path"),
@@ -435,6 +446,20 @@ def load_config(path: Path | str) -> PipelineConfig:
         evaluation=_build_evaluation(raw.get("evaluation", {})),
         sync=sync,
     )
+
+
+def load_config(path: Path | str) -> PipelineConfig:
+    """Load and validate the top-level pipeline JSON config."""
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise PipelineError(f"Config file not found: {config_path}")
+
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise PipelineError(f"Invalid JSON in {config_path}: {exc}") from exc
+
+    return parse_config(raw, source=str(config_path))
 
 
 def dump_config(config: PipelineConfig, path: Path | str) -> None:
