@@ -7,6 +7,7 @@ requires-python = ">=3.10"
 dependencies = [
     "colored>=2.3.2",
     "dash>=4.1.0",
+    "flip-evaluator>=1.7",
     "imageio>=2.37.2",
     "imageio-ffmpeg>=0.6.0",
     "ipykernel>=7.2.0",
