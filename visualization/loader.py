@@ -816,8 +816,12 @@ def load_run(run_dir: str | Path) -> RunData:
             if training_history is not None:
                 training_history.loss_metric = hparams.get("loss", "L2Relative")
 
-        ref_img = trial_dir / "reference.png"
-        inf_img = trial_dir / "inference.png"
+        def _pick_image(stem: str) -> Path:
+            exr = trial_dir / f"{stem}.exr"
+            return exr if exr.exists() else trial_dir / f"{stem}.png"
+
+        ref_img = _pick_image("reference")
+        inf_img = _pick_image("inference")
 
         trial_mse = ts.get("mse_mean")
         trial_speedup = ts.get("speedup_ratio_mean")

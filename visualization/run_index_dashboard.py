@@ -1979,10 +1979,12 @@ def _best_trial_of(run: RunData) -> Any:
 def _references_match(runs: list[RunData]) -> tuple[bool, list[str]]:
     """Compare each run's reference image pixel-wise against run[0].
 
-    Returns (all_match, differing_run_ids). Threshold: max abs diff > 1 on 0..255 scale.
+    Comparison is done in linear light so mixed EXR/PNG runs are comparable.
+    Threshold: max abs diff > 1/255 (≈ one 8-bit step) in linear space.
     """
     import numpy as np
-    from PIL import Image
+
+    from sweep_dashboard import _load_image_linear
 
     refs: list[tuple[str, Any]] = []
     for r in runs:
@@ -1990,19 +1992,20 @@ def _references_match(runs: list[RunData]) -> tuple[bool, list[str]]:
         if bt is None or not bt.reference_image_path:
             return False, [r.run_id]
         try:
-            arr = np.array(Image.open(bt.reference_image_path).convert("RGB"))
+            arr = _load_image_linear(bt.reference_image_path)
         except Exception:
             return False, [r.run_id]
         refs.append((r.run_id, arr))
 
-    base_id, base = refs[0]
+    _, base = refs[0]
     differing: list[str] = []
+    threshold = 1.0 / 255.0
     for rid, arr in refs[1:]:
         if arr.shape != base.shape:
             differing.append(rid)
             continue
-        max_diff = int(np.max(np.abs(arr.astype(int) - base.astype(int))))
-        if max_diff > 1:
+        max_diff = float(np.max(np.abs(arr - base)))
+        if max_diff > threshold:
             differing.append(rid)
     return (len(differing) == 0), differing
 

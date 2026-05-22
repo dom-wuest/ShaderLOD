@@ -110,23 +110,100 @@ def _fmt_ratio(val: float | None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _srgb_to_linear(x: "np.ndarray") -> "np.ndarray":
+    """Inverse sRGB EOTF — assumes input in [0, 1] float."""
+    import numpy as np
+
+    a = 0.055
+    return np.where(x <= 0.04045, x / 12.92, ((x + a) / (1 + a)) ** 2.4).astype(
+        np.float32
+    )
+
+
+def _linear_to_srgb(x: "np.ndarray") -> "np.ndarray":
+    """sRGB OETF — input/output in [0, 1] float."""
+    import numpy as np
+
+    a = 0.055
+    x = np.clip(x, 0.0, 1.0)
+    return np.where(
+        x <= 0.0031308, 12.92 * x, (1 + a) * np.power(x, 1 / 2.4) - a
+    ).astype(np.float32)
+
+
+def _load_image_linear(path: Path) -> "np.ndarray":
+    """Load PNG or EXR as an (H, W, 3) float32 linear-RGB array.
+
+    PNGs are de-gamma'd from sRGB to linear so error metrics are comparable
+    against EXR (which is already linear).
+    """
+    import numpy as np
+
+    if path.suffix.lower() == ".exr":
+        import OpenEXR
+
+        with OpenEXR.File(str(path), separate_channels=False) as f:
+            channels = f.parts[0].channels
+            if "RGBA" in channels:
+                pixels = channels["RGBA"].pixels[:, :, :3]
+            elif "RGB" in channels:
+                pixels = channels["RGB"].pixels[:, :, :3]
+            else:
+                with OpenEXR.File(str(path), separate_channels=True) as fs:
+                    cs = fs.parts[0].channels
+                    pixels = np.stack(
+                        [cs["R"].pixels, cs["G"].pixels, cs["B"].pixels], axis=2
+                    )
+        return pixels.astype(np.float32)
+
+    from PIL import Image
+
+    srgb = np.array(Image.open(path).convert("RGB"), dtype=np.float32) / 255.0
+    return _srgb_to_linear(srgb)
+
+
 def _encode_image(path: Path) -> str:
-    with open(path, "rb") as fh:
-        return "data:image/png;base64," + base64.b64encode(fh.read()).decode()
+    """Encode an image at ``path`` as a base64 PNG data URL for the browser.
+
+    PNG inputs are passed through verbatim. EXR inputs are sRGB-encoded and
+    clipped to [0, 1] before being written as PNG bytes (browsers cannot
+    display EXR natively). All bytes are held in memory; nothing is written
+    to disk.
+    """
+    if path.suffix.lower() != ".exr":
+        with open(path, "rb") as fh:
+            return "data:image/png;base64," + base64.b64encode(fh.read()).decode()
+
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    linear = _load_image_linear(path)
+    srgb_u8 = (_linear_to_srgb(linear) * 255.0 + 0.5).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(srgb_u8, "RGB").save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def _compute_error_image(ref_path: Path, inf_path: Path) -> str | None:
-    """Return a hot-colormap error image (|ref − inf|) as a base64 PNG data URL."""
+    """Return a hot-colormap error image (|ref − inf|) as a base64 PNG data URL.
+
+    The error is computed in **linear** light. PNG inputs are de-gamma'd so
+    legacy runs are comparable to the new EXR pipeline.
+    """
     try:
         import io
 
         import numpy as np
         from PIL import Image
 
-        ref = np.array(Image.open(ref_path).convert("RGB"), dtype=np.float32) / 255.0
-        inf = np.array(Image.open(inf_path).convert("RGB"), dtype=np.float32) / 255.0
-        error = np.mean(np.abs(ref - inf), axis=2)  # (H, W) in [0, 1]
-        max_err = error.max()
+        ref = _load_image_linear(ref_path)
+        inf = _load_image_linear(inf_path)
+        if ref.shape != inf.shape:
+            return None
+        error = np.mean(np.abs(ref - inf), axis=2)  # (H, W) float32
+        max_err = float(error.max())
         error_norm = (error / max_err) if max_err > 0 else error
         try:
             import matplotlib.cm as cm
@@ -137,8 +214,7 @@ def _compute_error_image(ref_path: Path, inf_path: Path) -> str | None:
             rgb = np.stack([gray, gray, gray], axis=2)
         buf = io.BytesIO()
         Image.fromarray(rgb, "RGB").save(buf, format="PNG")
-        buf.seek(0)
-        return "data:image/png;base64," + base64.b64encode(buf.read()).decode()
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
     except Exception:
         return None
 

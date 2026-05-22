@@ -117,12 +117,12 @@ def run_evaluation(
         if eval_config.save_reference_image:
             save_framebuffer_to_image(
                 corr_ref.render(still_uniforms),
-                str(output_dir / "reference.png"),
+                str(output_dir / "reference.exr"),
             )
         if eval_config.save_inference_image:
             save_framebuffer_to_image(
                 corr_inf.render(still_uniforms),
-                str(output_dir / "inference.png"),
+                str(output_dir / "inference.exr"),
             )
 
     logger.info(
