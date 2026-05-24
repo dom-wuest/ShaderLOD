@@ -16,8 +16,12 @@ from typing import Callable
 import slangpy as spy
 import wandb
 
+import numpy as np
+
 from common import save_framebuffer_to_image
+from common.FramebufferUtils import save_scalar_exr
 from common.Logger import LogCategory
+from flip import FLIPTextureMetric, FLIPTextureMetricGPU
 from renderer.Renderer import FragmentRenderer
 from shader_cfg.ShaderConfig import ShaderConfig
 from shader_cfg.ShaderConfigUtils import create_renderer_from_config
@@ -39,7 +43,60 @@ def _build_metric(name: str, device: spy.Device) -> TextureMetric:
         return MSETextureMetricGPU(device=device)
     if name == "mse_cpu":
         return MSETextureMetric()
+    if name == "flip_gpu":
+        return FLIPTextureMetricGPU(device=device)
+    if name == "flip_cpu":
+        return FLIPTextureMetric()
     raise PipelineError(f"Unknown evaluation metric '{name}'.")
+
+
+def _save_flip_error_map(
+    metric: TextureMetric,
+    *,
+    reference_texture: spy.Texture,
+    inference_texture: spy.Texture,
+    path: Path,
+) -> None:
+    """Extract the scalar FLIP error map and write it as a 1-channel float32 EXR.
+
+    Works for both GPU and CPU FLIP metric instances by duck-typing on the
+    method the GPU class exposes (compute_with_maps) vs. CPU (compute_with_map).
+    """
+    if isinstance(metric, FLIPTextureMetricGPU):
+        result = metric.compute_with_maps(
+            reference_texture=reference_texture,
+            inference_texture=inference_texture,
+        )
+        scalar_map = FLIPTextureMetricGPU.error_map_to_scalar_numpy(result.error_map)
+    elif isinstance(metric, FLIPTextureMetric):
+        cpu_result = metric.compute_with_map(
+            reference_texture=reference_texture,
+            inference_texture=inference_texture,
+        )
+        # NVlabs flip_evaluator returns a magma-colored map for applyMagma=True;
+        # re-run with applyMagma=False to get a 1-channel scalar map.
+        scalar_metric = FLIPTextureMetric(
+            inputs_srgb=metric.inputs_srgb,
+            apply_magma=False,
+            viewing_conditions=metric.viewing_conditions,
+        )
+        scalar_result = scalar_metric.compute_with_map(
+            reference_texture=reference_texture,
+            inference_texture=inference_texture,
+        )
+        # scalar map may be HxW or HxWx1; squeeze trailing singleton dims.
+        scalar_map = np.asarray(scalar_result.error_map, dtype=np.float32)
+        if scalar_map.ndim == 3 and scalar_map.shape[-1] == 1:
+            scalar_map = scalar_map[..., 0]
+        elif scalar_map.ndim == 3:
+            # Fallback: collapse channels by mean (shouldn't happen with applyMagma=False).
+            scalar_map = scalar_map.mean(axis=-1)
+        # cpu_result is unused but kept to ensure the colored map call also succeeded.
+        del cpu_result
+    else:
+        return
+
+    save_scalar_exr(scalar_map, path)
 
 
 def _save_eval_report(result: EvaluationResult, path: Path) -> None:
@@ -111,19 +168,31 @@ def run_evaluation(
     metric = _build_metric(eval_config.metric, device)
 
     # Still images — rendered at correctness resolution from the configured point.
-    if eval_config.save_reference_image or eval_config.save_inference_image:
-        still_idx = round(eval_config.image_trajectory_point * (len(trajectory) - 1))
-        still_uniforms = trajectory[still_idx]
+    # When the metric is FLIP we additionally save the per-pixel error map as EXR.
+    still_idx = round(eval_config.image_trajectory_point * (len(trajectory) - 1))
+    still_uniforms = trajectory[still_idx]
+    is_flip = metric.name.startswith("flip")
+
+    if eval_config.save_reference_image or eval_config.save_inference_image or is_flip:
+        ref_still = corr_ref.render(still_uniforms)
         if eval_config.save_reference_image:
-            save_framebuffer_to_image(
-                corr_ref.render(still_uniforms),
-                str(output_dir / "reference.exr"),
-            )
+            save_framebuffer_to_image(ref_still, str(output_dir / "reference.exr"))
+        inf_still = corr_inf.render(still_uniforms)
         if eval_config.save_inference_image:
-            save_framebuffer_to_image(
-                corr_inf.render(still_uniforms),
-                str(output_dir / "inference.exr"),
-            )
+            save_framebuffer_to_image(inf_still, str(output_dir / "inference.exr"))
+        if is_flip:
+            try:
+                _save_flip_error_map(
+                    metric,
+                    reference_texture=ref_still,
+                    inference_texture=inf_still,
+                    path=output_dir / "error_map.exr",
+                )
+            except Exception as exc:  # noqa: BLE001 - non-fatal diagnostic
+                logger.warn(
+                    f"Failed to save FLIP error map: {exc}",
+                    category=LogCategory.EVALUATION,
+                )
 
     logger.info(
         f"Evaluating '{eval_run_name}' over {len(trajectory)} trajectory step(s).",
@@ -150,7 +219,8 @@ def run_evaluation(
     )
     _save_eval_report(result, output_dir / "eval_report.json")
     logger.info(
-        f"  mse_mean={result.mse_mean:.6g}  speedup={result.speedup_ratio:.3f}x",
+        f"  {result.metric_name}={result.error_mean:.6g}  "
+        f"speedup={result.speedup_ratio:.3f}x",
         category=LogCategory.EVALUATION,
     )
     return result

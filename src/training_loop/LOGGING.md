@@ -107,15 +107,15 @@ The evaluation loop logs one entry per frame under `eval/*` and summary values u
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `eval/metric_name` | string | Metric identifier used for the run. |
+| `eval/metric_name` | string | Metric identifier used for the run (`mse_gpu`, `mse_cpu`, `flip_gpu`, `flip_cpu`). |
 | `eval/num_frames` | int | Number of evaluated frame pairs. |
-| `eval/mse_mean` | float | Mean frame-wise MSE. |
-| `eval/mse_std` | float | Standard deviation of frame-wise MSE. |
-| `eval/mse_min` | float | Minimum frame-wise MSE. |
-| `eval/mse_max` | float | Maximum frame-wise MSE. |
-| `eval/psnr` | float | PSNR derived from `mse_mean` (log₁₀-based). |
-| `eval/log_mse` | float | log₁₀(`mse_mean`). |
-| `eval/efficiency/<name>` | float | Efficiency score when `objective.name != "mse_mean"`. |
+| `eval/error_mean` | float | Mean frame-wise error scalar (MSE or FLIP, see `metric_name`). |
+| `eval/error_std` | float | Standard deviation of frame-wise error. |
+| `eval/error_min` | float | Minimum frame-wise error. |
+| `eval/error_max` | float | Maximum frame-wise error. |
+| `eval/psnr` | float | PSNR derived from `error_mean` (log₁₀-based). Only emitted when `metric_name` starts with `mse`. |
+| `eval/log_mse` | float | log₁₀(`error_mean`). Only emitted when `metric_name` starts with `mse`. |
+| `eval/efficiency/<name>` | float | Efficiency score when `objective.name != "neg_error"`. |
 | `eval/reference/render_time_ms_mean` | float | Mean preferred render time for reference renderer. |
 | `eval/inference/render_time_ms_mean` | float | Mean preferred render time for inference renderer. |
 | `eval/reference/render_wall_time_ms_mean` | float | Mean reference wall-clock render time. |

@@ -43,6 +43,20 @@ def _get_run(run_dir_str: str) -> RunData:
     return _run_cache[run_dir_str]
 
 
+def _metric_label_for_run(run: RunData) -> str:
+    """Display label for the configured error metric (e.g. 'MSE', 'FLIP', 'error')."""
+    # Prefer the metric name recorded on any trial (set by new pipeline runs).
+    for trial in run.trials:
+        name = getattr(trial, "metric_name", None)
+        if name:
+            return name.split("_")[0].upper()
+    # Fall back to the config field.
+    metric = (run.config.get("evaluation") or {}).get("metric")
+    if isinstance(metric, str) and metric:
+        return metric.split("_")[0].upper()
+    return "error"
+
+
 # ---------------------------------------------------------------------------
 # Output directory scanning
 # ---------------------------------------------------------------------------
@@ -186,37 +200,169 @@ def _encode_image(path: Path) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def _compute_error_image(ref_path: Path, inf_path: Path) -> str | None:
-    """Return a hot-colormap error image (|ref − inf|) as a base64 PNG data URL.
+# Cache for rendered error-map PNGs keyed by
+# ((ref_path, ref_mtime), (inf_path, inf_mtime), mode).
+# Modes can be slow on CPU (FLIP ~1s @ 512px), so we keep results across UI toggles.
+_ERROR_MAP_CACHE: dict[tuple, str] = {}
+_STORED_FLIP_CACHE: dict[tuple, str] = {}
 
-    The error is computed in **linear** light. PNG inputs are de-gamma'd so
-    legacy runs are comparable to the new EXR pipeline.
-    """
+
+def _file_cache_key(path: Path) -> tuple[str, float]:
     try:
-        import io
+        return (str(path), path.stat().st_mtime)
+    except OSError:
+        return (str(path), 0.0)
 
-        import numpy as np
-        from PIL import Image
 
+def _apply_magma(scalar: "np.ndarray") -> "np.ndarray":
+    """Apply matplotlib magma colormap to a [0,1] scalar map; return uint8 RGB.
+
+    Falls back to grayscale when matplotlib is unavailable.
+    """
+    import numpy as np
+
+    try:
+        import matplotlib.cm as cm
+
+        return (cm.magma(scalar)[:, :, :3] * 255).astype(np.uint8)
+    except ImportError:
+        gray = (scalar * 255).astype(np.uint8)
+        return np.stack([gray, gray, gray], axis=2)
+
+
+def _scalar_to_base64_png(scalar: "np.ndarray") -> str:
+    """Colormap a (H, W) [0,1] scalar array and return a base64 PNG data URL."""
+    import io
+
+    from PIL import Image
+
+    rgb = _apply_magma(scalar)
+    buf = io.BytesIO()
+    Image.fromarray(rgb, "RGB").save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _compute_error_scalar(
+    ref: "np.ndarray", inf: "np.ndarray", mode: str
+) -> "np.ndarray":
+    """Return a (H, W) float32 scalar error map for ``mode`` ∈ {abs, sqr, flip}.
+
+    ``ref`` and ``inf`` are (H, W, 3) linear-RGB float arrays in [0, 1].
+    """
+    import numpy as np
+
+    if mode == "abs":
+        return np.mean(np.abs(ref - inf), axis=2).astype(np.float32)
+    if mode == "sqr":
+        diff = ref - inf
+        return np.mean(diff * diff, axis=2).astype(np.float32)
+    if mode == "flip":
+        import flip_evaluator
+
+        # `inputsRGB=False` because both arrays are already linear RGB in [0, 1]
+        # (we de-gamma sRGB PNGs in `_load_image_linear`). Skip magma — we apply
+        # our own colormap downstream so all modes share the same look.
+        scalar_map, _mean, _params = flip_evaluator.evaluate(
+            np.ascontiguousarray(ref, dtype=np.float32),
+            np.ascontiguousarray(inf, dtype=np.float32),
+            "LDR",
+            inputsRGB=False,
+            applyMagma=False,
+            computeMeanError=False,
+        )
+        scalar_map = np.asarray(scalar_map, dtype=np.float32)
+        if scalar_map.ndim == 3 and scalar_map.shape[-1] == 1:
+            scalar_map = scalar_map[..., 0]
+        elif scalar_map.ndim == 3:
+            scalar_map = scalar_map.mean(axis=-1)
+        return scalar_map
+    raise ValueError(f"Unknown error-map mode {mode!r}; expected abs/sqr/flip")
+
+
+def _normalize_for_display(scalar: "np.ndarray", mode: str) -> "np.ndarray":
+    """Map ``scalar`` into [0, 1] for colormapping.
+
+    FLIP is already a perceptual scalar in [0, 1]; we use that range verbatim so
+    magnitudes have meaning across runs. abs/sqr have no fixed scale and get
+    normalised per-image by their own max.
+    """
+    import numpy as np
+
+    if mode == "flip":
+        return np.clip(scalar, 0.0, 1.0).astype(np.float32)
+    max_v = float(scalar.max())
+    if max_v <= 0.0:
+        return scalar.astype(np.float32)
+    return (scalar / max_v).astype(np.float32)
+
+
+def _compute_error_map_image(
+    ref_path: Path, inf_path: Path, mode: str = "abs"
+) -> str | None:
+    """Return a colormapped error image as a base64 PNG data URL.
+
+    ``mode`` ∈ {"abs", "sqr", "flip"}. The result is cached per (paths × mtime × mode).
+    Errors are computed in linear light; PNG inputs are de-gamma'd by the loader.
+    """
+    cache_key = (_file_cache_key(ref_path), _file_cache_key(inf_path), mode)
+    cached = _ERROR_MAP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
         ref = _load_image_linear(ref_path)
         inf = _load_image_linear(inf_path)
         if ref.shape != inf.shape:
             return None
-        error = np.mean(np.abs(ref - inf), axis=2)  # (H, W) float32
-        max_err = float(error.max())
-        error_norm = (error / max_err) if max_err > 0 else error
-        try:
-            import matplotlib.cm as cm
-
-            rgb = (cm.hot(error_norm)[:, :, :3] * 255).astype(np.uint8)
-        except ImportError:
-            gray = (error_norm * 255).astype(np.uint8)
-            rgb = np.stack([gray, gray, gray], axis=2)
-        buf = io.BytesIO()
-        Image.fromarray(rgb, "RGB").save(buf, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        scalar = _compute_error_scalar(ref, inf, mode)
+        normalized = _normalize_for_display(scalar, mode)
+        png = _scalar_to_base64_png(normalized)
+        _ERROR_MAP_CACHE[cache_key] = png
+        return png
     except Exception:
         return None
+
+
+def _render_stored_scalar_exr(exr_path: Path) -> str | None:
+    """Render a 1-channel float EXR with magma colormap; return base64 PNG.
+
+    Used to display the GPU FLIP error map saved by the pipeline at
+    `image_trajectory_point`. Cached by (path × mtime).
+    """
+    cache_key = (_file_cache_key(exr_path),)
+    cached = _STORED_FLIP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        import numpy as np
+        import OpenEXR
+
+        with OpenEXR.File(str(exr_path), separate_channels=True) as f:
+            channels = f.parts[0].channels
+            # Pipeline writes a Y-only (luminance) 1-channel EXR via slangpy.
+            if "Y" in channels:
+                pixels = channels["Y"].pixels
+            elif "R" in channels:
+                pixels = channels["R"].pixels
+            else:
+                # Fall back to first available channel.
+                key = next(iter(channels))
+                pixels = channels[key].pixels
+        scalar = np.asarray(pixels, dtype=np.float32)
+        if scalar.ndim == 3 and scalar.shape[-1] == 1:
+            scalar = scalar[..., 0]
+        normalized = _normalize_for_display(scalar, "flip")
+        png = _scalar_to_base64_png(normalized)
+        _STORED_FLIP_CACHE[cache_key] = png
+        return png
+    except Exception:
+        return None
+
+
+# Legacy alias kept for any external callers; new code should use the mode-aware version.
+def _compute_error_image(ref_path: Path, inf_path: Path) -> str | None:
+    return _compute_error_map_image(ref_path, inf_path, "abs")
 
 
 # ---------------------------------------------------------------------------
@@ -225,14 +371,15 @@ def _compute_error_image(ref_path: Path, inf_path: Path) -> str | None:
 
 
 def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
-    """2×2 grid: inference time (top-left), reference time (top-right), MSE (bottom-left)."""
+    """2×2 grid: inference time (top-left), reference time (top-right), error (bottom-left)."""
+    metric_label = _metric_label_for_run(run)
     fig = make_subplots(
         rows=2,
         cols=2,
         subplot_titles=[
             "Inference time (ms)",
             "Reference render time (ms)",
-            "Correctness error (MSE)",
+            f"Correctness error ({metric_label})",
             "",
         ],
         vertical_spacing=0.12,
@@ -318,7 +465,8 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
         ch = trial.correctness_history
         if ch:
             steps = [h["correctness/step"] for h in ch]
-            errors = [h["correctness/mse"] for h in ch]
+            # New entries use "correctness/error"; old runs used "correctness/mse".
+            errors = [h.get("correctness/error", h.get("correctness/mse")) for h in ch]
             fig.add_trace(
                 go.Scatter(
                     x=steps,
@@ -345,7 +493,7 @@ def _make_eval_figure(run: RunData, selected_id: str | None) -> go.Figure:
     )
     fig.update_yaxes(title_text="ms", row=1, col=1, **_ax)
     fig.update_yaxes(title_text="ms", row=1, col=2, **_ax)
-    fig.update_yaxes(title_text="MSE", type="log", row=2, col=1, **_ax)
+    fig.update_yaxes(title_text=metric_label, type="log", row=2, col=1, **_ax)
     fig.update_xaxes(title_text="Trajectory step", row=2, col=1, **_ax)
     fig.update_xaxes(title_text="Trajectory step", row=2, col=2, **_ax)
     fig.update_xaxes(row=1, col=1, **_ax)
@@ -441,18 +589,18 @@ def _make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
 
 
 def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
-    """Scatter plot of MSE vs speedup ratio with Pareto frontier highlighted."""
+    """Scatter plot of error vs speedup ratio with Pareto frontier highlighted."""
     valid = [
-        (trial, trial.mse_mean, trial.speedup_ratio)
+        (trial, trial.error_mean, trial.speedup_ratio)
         for trial in run.trials
-        if trial.mse_mean is not None and trial.speedup_ratio is not None
+        if trial.error_mean is not None and trial.speedup_ratio is not None
     ]
 
     fig = go.Figure()
 
     if not valid:
         fig.add_annotation(
-            text="No MSE / speedup data available",
+            text="No error / speedup data available",
             xref="paper",
             yref="paper",
             x=0.5,
@@ -488,8 +636,10 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
         layer="below",
     )
 
+    metric_label = _metric_label_for_run(run)
+
     for idx, trial in enumerate(run.trials):
-        if trial.mse_mean is None or trial.speedup_ratio is None:
+        if trial.error_mean is None or trial.speedup_ratio is None:
             continue
         color = COLORS[idx % len(COLORS)]
         is_best = trial.trial_id == run.best_trial_id
@@ -498,7 +648,7 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
         label = _trial_label(trial, run.varied_hparam_keys)
         fig.add_trace(
             go.Scatter(
-                x=[trial.mse_mean],
+                x=[trial.error_mean],
                 y=[trial.speedup_ratio],
                 mode="markers",
                 marker=dict(
@@ -512,21 +662,21 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
                 opacity=opacity,
                 name=label,
                 hovertemplate=(
-                    f"{label}<br>MSE={trial.mse_mean:.3e}"
+                    f"{label}<br>{metric_label}={trial.error_mean:.3e}"
                     f"<br>speedup={trial.speedup_ratio:.3f}×<extra></extra>"
                 ),
                 showlegend=False,
             )
         )
 
-    # Pareto frontier: minimize MSE, maximize speedup.
-    sorted_by_mse = sorted(valid, key=lambda x: x[1])
+    # Pareto frontier: minimize error, maximize speedup.
+    sorted_by_error = sorted(valid, key=lambda x: x[1])
     pareto_x: list[float] = []
     pareto_y: list[float] = []
     max_speedup: float = float("-inf")
-    for _, mse, speedup in sorted_by_mse:
+    for _, err, speedup in sorted_by_error:
         if speedup >= max_speedup:
-            pareto_x.append(mse)
+            pareto_x.append(err)
             pareto_y.append(speedup)
             max_speedup = speedup
 
@@ -560,7 +710,7 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
         gridcolor="#f0f0f0",
     )
     fig.update_layout(
-        xaxis={**_ax, "title": "MSE", "type": "log"},
+        xaxis={**_ax, "title": metric_label, "type": "log"},
         yaxis={**_ax, "title": "Speedup ratio", "range": [y_lower, y_upper]},
         legend=dict(orientation="h", y=-0.15),
         template="plotly_white",
@@ -577,11 +727,14 @@ def _make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
 
     objective_raw = (run.config.get("optimization") or {}).get("objective") or {}
     if isinstance(objective_raw, dict):
-        objective_name = str(objective_raw.get("name") or "mse_mean")
+        objective_name = str(objective_raw.get("name") or "neg_error")
     else:
-        objective_name = str(objective_raw) if objective_raw else "mse_mean"
+        objective_name = str(objective_raw) if objective_raw else "neg_error"
 
-    is_minimize = objective_name == "mse_mean"
+    # Legacy: "mse_mean" was a minimisation objective. All current objectives in
+    # the registry are maximisation. We keep the alias readable but always treat
+    # registered objectives as maximisation.
+    is_minimize = objective_name in ("mse_mean",)
 
     scored_pairs = [
         (idx, trial)
@@ -639,7 +792,8 @@ def _make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
         is_selected = selected_id is not None and trial.trial_id == selected_id
         opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
         label = _trial_label(trial, run.varied_hparam_keys)
-        mse_str = f"{trial.mse_mean:.3e}" if trial.mse_mean is not None else "—"
+        err_str = f"{trial.error_mean:.3e}" if trial.error_mean is not None else "—"
+        metric_short = _metric_label_for_run(run).lower()
         fig.add_trace(
             go.Scatter(
                 x=[idx],
@@ -658,7 +812,7 @@ def _make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
                 hovertemplate=(
                     f"{label}<br>trial index={idx}"
                     f"<br>objective={trial.objective_score:.4g}"
-                    f"<br>mse={mse_str}"
+                    f"<br>{metric_short}={err_str}"
                     f"<extra></extra>"
                 ),
                 showlegend=False,
@@ -701,8 +855,9 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
     columns = [{"name": "trial_id", "id": "trial_id"}]
     for key in varied:
         columns.append({"name": key, "id": key})
+    error_col_label = f"{_metric_label_for_run(run).lower()}_mean"
     columns += [
-        {"name": "mse_mean", "id": "mse_mean"},
+        {"name": error_col_label, "id": "error_mean"},
         {"name": "speedup", "id": "speedup"},
         {"name": "objective", "id": "objective"},
         {
@@ -725,7 +880,7 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
         row: dict = {"trial_id": trial.trial_id}
         for key in varied:
             row[key] = _fmt_val(trial.hparams.get(key))
-        row["mse_mean"] = _fmt_sci(trial.mse_mean)
+        row["error_mean"] = _fmt_sci(trial.error_mean)
         row["speedup"] = _fmt_ratio(trial.speedup_ratio)
         row["objective"] = _fmt_objective_score(trial.objective_score)
         if trial.wandb_run_name and wandb_run_url_base:

@@ -48,7 +48,9 @@ class TrialOutcome:
 
     trial_id: str
     status: str  # "succeeded" | "failed"
-    mse_mean: float | None = None
+    # Trajectory-mean of the configured texture metric (MSE or FLIP).
+    # See `EvaluationConfig.metric` to know which.
+    error_mean: float | None = None
     speedup_ratio_mean: float | None = None
     objective_score: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)

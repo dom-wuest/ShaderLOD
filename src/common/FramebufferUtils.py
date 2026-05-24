@@ -2,7 +2,33 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import slangpy as spy
+
+
+def save_scalar_exr(array: np.ndarray, path: str | Path) -> None:
+    """Write a 2D float array to a 1-channel float32 OpenEXR file.
+
+    Used by the pipeline to persist per-pixel error maps (e.g. FLIP). Routed
+    through slangpy's Bitmap so the EXR writer matches `save_framebuffer_to_image`.
+    """
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if array.ndim == 3 and array.shape[-1] == 1:
+        array = array[..., 0]
+    if array.ndim != 2:
+        raise ValueError(
+            f"save_scalar_exr expects a 2D (HxW) array, got shape {array.shape}"
+        )
+
+    array_f32 = np.ascontiguousarray(array, dtype=np.float32)
+    bitmap = spy.Bitmap(
+        data=array_f32,
+        pixel_format=spy.Bitmap.PixelFormat.y,
+        srgb_gamma=False,
+    )
+    bitmap.write(str(out_path))
 
 
 def save_framebuffer_to_image(

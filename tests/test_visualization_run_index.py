@@ -129,7 +129,9 @@ def test_load_output_index_discovers_runs_and_suite_membership(tmp_path: Path) -
     newest = index.run_by_id[newest_run_id]
     assert newest.started_at_label == "2026-05-13 12:52:42"
     assert newest.suite_id is None
-    assert newest.mse_mean == 9.57e-05
+    # The on-disk fixture writes legacy `mse_mean`; the loader normalises to
+    # the new `error_mean` field, exercising the read-side compatibility shim.
+    assert newest.error_mean == 9.57e-05
     assert newest.speedup_ratio_mean == 0.96
 
     suite_run = index.run_by_id[suite_run_id]

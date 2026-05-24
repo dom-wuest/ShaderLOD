@@ -792,7 +792,7 @@ def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
         selected_gpu_time_ms = inference_gpu_time_ms
         gpu_time_source = "gpu"
 
-    mse_norm = eval_result.mse_mean / float(args.mse_ref)
+    mse_norm = eval_result.error_mean / float(args.mse_ref)
     gpu_time_norm = selected_gpu_time_ms / float(args.gpu_ms_ref)
     composite_score = (
         float(args.objective_w_mse) * mse_norm
@@ -825,7 +825,7 @@ def _run_trial(run: wandb.Run, args: argparse.Namespace) -> None:
     print(f"Training finish reason: {train_result.finish_reason}")
     print(f"Final training loss: {train_result.final_train_loss:.8f}")
     print(f"Final validation loss: {train_result.final_validation_loss:.8f}")
-    print(f"Mean evaluation MSE: {eval_result.mse_mean:.8f}")
+    print(f"Mean evaluation MSE: {eval_result.error_mean:.8f}")
     print(f"Inference time source: {gpu_time_source}")
     print(f"Composite score: {composite_score:.8f}")
 

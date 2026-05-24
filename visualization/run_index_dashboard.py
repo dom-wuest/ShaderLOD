@@ -30,7 +30,7 @@ from loader import OutputIndexData, RunIndexData, load_output_index  # noqa: E40
 from loader import RunData, _run_index_from_summary  # noqa: E402
 from sweep_dashboard import (  # noqa: E402
     _build_table,
-    _compute_error_image,
+    _compute_error_map_image,
     _encode_image,
     _fmt_ratio,
     _fmt_sci,
@@ -39,8 +39,26 @@ from sweep_dashboard import (  # noqa: E402
     _make_objective_figure,
     _make_pareto_figure,
     _make_training_figure,
+    _render_stored_scalar_exr,
     _styles_with_selection,
 )
+
+
+# Display labels for the error-map mode selector.
+_ERROR_MODE_LABELS: dict[str, str] = {
+    "abs": "Absolute",
+    "sqr": "Squared",
+    "flip": "FLIP (CPU)",
+}
+
+
+def _default_error_mode_for_trial(trial: Any) -> str:
+    """Pick the natural error-map mode for a trial: FLIP for flip runs, squared otherwise."""
+    metric = getattr(trial, "metric_name", None) if trial is not None else None
+    if isinstance(metric, str) and metric.lower().startswith("flip"):
+        return "flip"
+    return "sqr"
+
 
 # ── UI color palette — change these to retheme the entire dashboard ────────
 C_BG = "#f8f9fa"  # header / section chrome background
@@ -59,7 +77,19 @@ C_HIST_OPT = "#60a5fa"  # optimized histogram bar color
 C_HIST_SPEEDUP = "#16a34a"  # speedup annotation color
 
 
-def _fmt_objective(obj: Any) -> str:
+def _metric_short_label(metric_name: str | None) -> str | None:
+    """Return a short uppercase tag for the configured texture metric.
+
+    `mse_gpu` / `mse_cpu` → `MSE`, `flip_gpu` / `flip_cpu` → `FLIP`. Returns
+    None when no metric is known so callers can decide on a fallback.
+    """
+    if not metric_name:
+        return None
+    head = metric_name.split("_", 1)[0].strip().upper()
+    return head or None
+
+
+def _fmt_objective(obj: Any, metric_name: str | None = None) -> str:
     if obj is None:
         return "—"
     if isinstance(obj, dict):
@@ -74,7 +104,9 @@ def _fmt_objective(obj: Any) -> str:
         objective = build_objective(name, {"k": k_val})
     except ValueError:
         return name
-    return f"{objective.equation}  (↑ max)"
+    metric_tag = _metric_short_label(metric_name)
+    suffix = f"  ·  {metric_tag}" if metric_tag else ""
+    return f"{objective.equation}{suffix}"
 
 
 try:
@@ -1216,10 +1248,25 @@ def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
     return fig
 
 
+def _run_metric_name(run: RunData) -> str | None:
+    """Resolve the configured texture metric for a run (mse_gpu / flip_gpu / ...)."""
+    eval_cfg = run.config.get("evaluation") or {}
+    metric = eval_cfg.get("metric")
+    if isinstance(metric, str) and metric:
+        return metric
+    # Fall back to whatever a trial recorded if config didn't carry it.
+    for trial in run.trials:
+        name = getattr(trial, "metric_name", None)
+        if name:
+            return name
+    return None
+
+
 def _overview_panel_children(run: RunData) -> list:
     """Key run stats for the top-left overview panel."""
     objective_raw = (run.config.get("optimization") or {}).get("objective")
     signature = _signature_details(run)
+    metric_name = _run_metric_name(run)
 
     # suite_id lives in summary.json but not on RunData
     suite_id: str | None = None
@@ -1234,7 +1281,7 @@ def _overview_panel_children(run: RunData) -> list:
         ("target", signature["signature"]),
         ("trials", str(len(run.trials))),
         ("best", _fmt_scalar(run.best_trial_id) if run.best_trial_id else "—"),
-        ("objective", _fmt_objective(objective_raw)),
+        ("objective", _fmt_objective(objective_raw, metric_name)),
     ]
     if suite_id:
         items.insert(1, ("suite", str(suite_id)))
@@ -1273,8 +1320,19 @@ def _overview_panel_children(run: RunData) -> list:
     return rows
 
 
-def _image_comparison_children(trial: Any) -> list:
-    """Three images side-by-side: Reference | Inference | Error (|ref−inf|)."""
+def _image_comparison_children(
+    trial: Any,
+    *,
+    mode: str | None = None,
+    show_stored_exr: bool = False,
+) -> list:
+    """Reference | Inference | Error column(s) with a radio selector for the error mode.
+
+    ``mode`` ∈ {"abs", "sqr", "flip"}. When None the natural default for the
+    trial's metric is used (flip → FLIP, mse → squared). When the trial has a
+    stored GPU FLIP EXR and ``show_stored_exr`` is True, the error column is
+    split into "CPU FLIP" and "GPU FLIP (stored)" cells.
+    """
     if trial is None:
         return [
             html.Div(
@@ -1290,6 +1348,11 @@ def _image_comparison_children(trial: Any) -> list:
         ]
 
     label = trial.wandb_run_name or trial.trial_id
+    effective_mode = mode or _default_error_mode_for_trial(trial)
+    has_stored_exr = bool(getattr(trial, "error_map_path", None))
+    show_stored_exr = (
+        bool(show_stored_exr) and has_stored_exr and effective_mode == "flip"
+    )
 
     def _img_col(title: str, src: str | None) -> html.Div:
         return html.Div(
@@ -1338,9 +1401,71 @@ def _image_comparison_children(trial: Any) -> list:
         else None
     )
     err_src = (
-        _compute_error_image(trial.reference_image_path, trial.inference_image_path)
+        _compute_error_map_image(
+            trial.reference_image_path,
+            trial.inference_image_path,
+            effective_mode,
+        )
         if trial.reference_image_path and trial.inference_image_path
         else None
+    )
+
+    # Build the error column header: radio for mode + optional checkbox for stored EXR.
+    mode_radio = dcc.RadioItems(
+        id="detail-error-mode-radio",
+        options=[{"label": v, "value": k} for k, v in _ERROR_MODE_LABELS.items()],
+        value=effective_mode,
+        inline=True,
+        inputStyle={"marginRight": "3px", "marginLeft": "8px"},
+        labelStyle={"fontSize": "11px", "cursor": "pointer"},
+        style={"display": "flex", "alignItems": "center"},
+    )
+
+    stored_exr_toggle = (
+        dcc.Checklist(
+            id="detail-show-stored-exr",
+            options=[{"label": " stored GPU EXR", "value": "on"}],
+            value=["on"] if show_stored_exr else [],
+            inputStyle={"marginRight": "3px"},
+            labelStyle={"fontSize": "11px", "cursor": "pointer"},
+            style={"marginLeft": "8px"},
+        )
+        if has_stored_exr and effective_mode == "flip"
+        else html.Div(id="detail-show-stored-exr", style={"display": "none"})
+    )
+
+    controls = html.Div(
+        [
+            html.Span("Error map:", style={"fontSize": "11px", "color": C_TEXT_MUTED}),
+            mode_radio,
+            stored_exr_toggle,
+        ],
+        style={
+            "display": "flex",
+            "alignItems": "center",
+            "flexWrap": "wrap",
+            "gap": "4px",
+            "marginBottom": "6px",
+        },
+    )
+
+    error_columns: list[html.Div] = []
+    if show_stored_exr:
+        stored_src = _render_stored_scalar_exr(trial.error_map_path)
+        error_columns.append(_img_col("Error · CPU FLIP", err_src))
+        error_columns.append(_img_col("Error · GPU FLIP (stored)", stored_src))
+    else:
+        error_columns.append(
+            _img_col(f"Error · {_ERROR_MODE_LABELS[effective_mode]}", err_src)
+        )
+
+    image_row = html.Div(
+        [
+            _img_col("Reference", ref_src),
+            _img_col("Inference", inf_src),
+            *error_columns,
+        ],
+        style={"display": "flex", "gap": "6px"},
     )
 
     return [
@@ -1353,14 +1478,8 @@ def _image_comparison_children(trial: Any) -> list:
                 "paddingLeft": "2px",
             },
         ),
-        html.Div(
-            [
-                _img_col("Reference", ref_src),
-                _img_col("Inference", inf_src),
-                _img_col("Error (|ref−inf|)", err_src),
-            ],
-            style={"display": "flex", "gap": "6px"},
-        ),
+        controls,
+        image_row,
     ]
 
 
@@ -1376,9 +1495,11 @@ def _run_row(run: RunIndexData) -> dict:
         "experiment": run.experiment or "—",
         "total_duration_s": _fmt_duration(run.total_duration_s),
         "status": _fmt_status(run.status),
-        "best_mse": _fmt_sci(run.mse_mean) if is_success else "—",
+        "best_error": _fmt_sci(run.error_mean) if is_success else "—",
         "best_speedup": _fmt_ratio(run.speedup_ratio_mean) if is_success else "—",
-        "objective": _fmt_objective({"name": run.objective_name, "k": run.objective_k})
+        "objective": _fmt_objective(
+            {"name": run.objective_name, "k": run.objective_k}, run.metric_name
+        )
         if is_success
         else "—",
         "backend": run.backend,
@@ -1423,7 +1544,7 @@ def _make_run_table(
             {"name": "experiment", "id": "experiment"},
             {"name": "total duration", "id": "total_duration_s"},
             {"name": "success / failure", "id": "status"},
-            {"name": "best MSE", "id": "best_mse"},
+            {"name": "best error", "id": "best_error"},
             {"name": "best speedup", "id": "best_speedup"},
             {"name": "objective", "id": "objective"},
             {"name": "backend", "id": "backend"},
@@ -2226,7 +2347,7 @@ def _compare_metric_grid_children(
 
     def _best_error(r: RunData) -> str:
         bt = _best_trial_of(r)
-        return _fmt_sci(bt.mse_mean) if bt else "—"
+        return _fmt_sci(bt.error_mean) if bt else "—"
 
     def _best_hparam(backend: str, defaults_key: str, field: str, fmt: Any):
         """Return the best trial's value for ``field`` — hparams override defaults."""
@@ -2280,13 +2401,15 @@ def _compare_metric_grid_children(
     return rows
 
 
-def _compare_image_grid(runs: list[RunData]) -> Any:
+def _compare_image_grid(runs: list[RunData], *, mode: str = "flip") -> Any:
     ok, differing = _references_match(runs)
     if not ok:
         return _compare_error_block(
             "Reference images differ between runs — cannot show image comparison.",
             "Runs that diverge from the first run's reference: " + ", ".join(differing),
         )
+    if mode not in _ERROR_MODE_LABELS:
+        mode = "flip"
 
     def _img_cell(src: str | None, *, placeholder: str = "—") -> Any:
         if src is None:
@@ -2319,7 +2442,7 @@ def _compare_image_grid(runs: list[RunData]) -> Any:
     )
 
     inf_cells = [_img_cell(ref_src)]
-    err_cells = [_compare_label_cell("Error (|ref − inf|)")]
+    err_cells = [_compare_label_cell(f"Error · {_ERROR_MODE_LABELS[mode]}")]
 
     for r in runs:
         bt = _best_trial_of(r)
@@ -2330,8 +2453,8 @@ def _compare_image_grid(runs: list[RunData]) -> Any:
         )
         err_src = None
         if bt and bt.reference_image_path and bt.inference_image_path:
-            err_src = _compute_error_image(
-                bt.reference_image_path, bt.inference_image_path
+            err_src = _compute_error_map_image(
+                bt.reference_image_path, bt.inference_image_path, mode
             )
         inf_cells.append(_img_cell(inf_src))
         err_cells.append(_img_cell(err_src))
@@ -2387,7 +2510,7 @@ def _make_compare_eval_figure(
         subplot_titles=[
             "Inference time (ms)",
             "Reference render time (ms)",
-            "Correctness error (MSE)",
+            "Correctness error",
             "",
         ],
         vertical_spacing=0.12,
@@ -2470,7 +2593,8 @@ def _make_compare_eval_figure(
         ch = bt.correctness_history
         if ch:
             steps = [h["correctness/step"] for h in ch]
-            errors = [h["correctness/mse"] for h in ch]
+            # New entries use "correctness/error"; legacy used "correctness/mse".
+            errors = [h.get("correctness/error", h.get("correctness/mse")) for h in ch]
             fig.add_trace(
                 go.Scatter(
                     x=steps,
@@ -2497,7 +2621,7 @@ def _make_compare_eval_figure(
     )
     fig.update_yaxes(title_text="ms", row=1, col=1, **_ax)
     fig.update_yaxes(title_text="ms", row=1, col=2, **_ax)
-    fig.update_yaxes(title_text="MSE", type="log", row=2, col=1, **_ax)
+    fig.update_yaxes(title_text="Error", type="log", row=2, col=1, **_ax)
     fig.update_xaxes(title_text="Trajectory step", row=2, col=1, **_ax)
     fig.update_xaxes(title_text="Trajectory step", row=2, col=2, **_ax)
     fig.update_xaxes(row=1, col=1, **_ax)
@@ -2533,16 +2657,16 @@ def _make_compare_pareto_figure(
         valid_trials = [
             t
             for t in r.trials
-            if t.mse_mean is not None and t.speedup_ratio is not None
+            if t.error_mean is not None and t.speedup_ratio is not None
         ]
         if not valid_trials:
             continue
         best_id = r.best_trial_id
         # Plot non-best as circles
-        xs_circle = [t.mse_mean for t in valid_trials if t.trial_id != best_id]
+        xs_circle = [t.error_mean for t in valid_trials if t.trial_id != best_id]
         ys_circle = [t.speedup_ratio for t in valid_trials if t.trial_id != best_id]
         hovers_circle = [
-            f"{_run_label(r)} · {t.trial_id}<br>MSE={t.mse_mean:.3e}<br>speedup={t.speedup_ratio:.3f}×"
+            f"{_run_label(r)} · {t.trial_id}<br>error={t.error_mean:.3e}<br>speedup={t.speedup_ratio:.3f}×"
             for t in valid_trials
             if t.trial_id != best_id
         ]
@@ -2571,7 +2695,7 @@ def _make_compare_pareto_figure(
         if best_trial is not None:
             fig.add_trace(
                 go.Scatter(
-                    x=[best_trial.mse_mean],
+                    x=[best_trial.error_mean],
                     y=[best_trial.speedup_ratio],
                     mode="markers",
                     marker=dict(
@@ -2586,19 +2710,19 @@ def _make_compare_pareto_figure(
                     showlegend=not xs_circle,  # avoid duplicate legend
                     hovertext=[
                         f"{_run_label(r)} · best {best_trial.trial_id}"
-                        f"<br>MSE={best_trial.mse_mean:.3e}"
+                        f"<br>error={best_trial.error_mean:.3e}"
                         f"<br>speedup={best_trial.speedup_ratio:.3f}×"
                     ],
                     hoverinfo="text",
                 )
             )
         for t in valid_trials:
-            all_points.append((t.mse_mean, t.speedup_ratio))
+            all_points.append((t.error_mean, t.speedup_ratio))
             y_values.append(t.speedup_ratio)
 
     if not all_points:
         fig.add_annotation(
-            text="No MSE / speedup data available",
+            text="No error / speedup data available",
             xref="paper",
             yref="paper",
             x=0.5,
@@ -2631,7 +2755,7 @@ def _make_compare_pareto_figure(
         layer="below",
     )
 
-    # Pareto frontier across union of points (minimize MSE, maximize speedup).
+    # Pareto frontier across union of points (minimize error, maximize speedup).
     sorted_pts = sorted(all_points, key=lambda p: p[0])
     pareto_x: list[float] = []
     pareto_y: list[float] = []
@@ -2667,7 +2791,7 @@ def _make_compare_pareto_figure(
         gridcolor="#f0f0f0",
     )
     fig.update_layout(
-        xaxis={**_ax, "title": "MSE", "type": "log"},
+        xaxis={**_ax, "title": "Error", "type": "log"},
         yaxis={**_ax, "title": "Speedup ratio", "range": [y_lower, y_upper]},
         legend=dict(orientation="h", y=-0.15),
         template="plotly_white",
@@ -2772,14 +2896,42 @@ def _build_compare_view(run_paths: list[str]) -> list:
     image_section = html.Div(
         [
             html.Div(
-                "Images (reference + each run's best trial)",
+                [
+                    html.Span(
+                        "Images (reference + each run's best trial)",
+                        style={"fontWeight": "700", "fontSize": "13px"},
+                    ),
+                    html.Span(
+                        "  ·  Error map:",
+                        style={
+                            "fontSize": "11px",
+                            "color": C_TEXT_MUTED,
+                            "marginLeft": "10px",
+                        },
+                    ),
+                    dcc.RadioItems(
+                        id="compare-error-mode-radio",
+                        options=[
+                            {"label": v, "value": k}
+                            for k, v in _ERROR_MODE_LABELS.items()
+                        ],
+                        value="flip",
+                        inline=True,
+                        inputStyle={"marginRight": "3px", "marginLeft": "8px"},
+                        labelStyle={"fontSize": "11px", "cursor": "pointer"},
+                        style={"display": "inline-flex", "alignItems": "center"},
+                    ),
+                ],
                 style={
-                    "fontWeight": "700",
-                    "fontSize": "13px",
+                    "display": "flex",
+                    "alignItems": "center",
+                    "flexWrap": "wrap",
                     "marginBottom": "8px",
                 },
             ),
-            _compare_image_grid(runs),
+            html.Div(
+                id="compare-image-grid", children=_compare_image_grid(runs, mode="flip")
+            ),
         ],
         style=section_style,
     )
@@ -2957,6 +3109,11 @@ def build_app(
                 data=("detail" if initial_run_path else "list"),
             ),
             dcc.Store(id="compare-selection-store", data=None),
+            # Error-map UI state. The "auto" sentinel asks the renderer to pick
+            # the natural default for the active trial's metric.
+            dcc.Store(id="detail-error-mode-store", data="auto"),
+            dcc.Store(id="detail-show-stored-exr-store", data=False),
+            dcc.Store(id="compare-error-mode-store", data="flip"),
             dcc.Store(
                 id="video-render-store",
                 data={
@@ -3471,6 +3628,81 @@ def build_app(
             return idx
         return no_update
 
+    # ── Error-map UI: keep store state in sync with the radio/checkbox ────
+    @app.callback(
+        Output("detail-error-mode-store", "data"),
+        Input("detail-error-mode-radio", "value"),
+        prevent_initial_call=True,
+    )
+    def update_detail_error_mode_store(value):
+        if value not in _ERROR_MODE_LABELS:
+            return no_update
+        return value
+
+    @app.callback(
+        Output("detail-show-stored-exr-store", "data"),
+        Input("detail-show-stored-exr", "value"),
+        prevent_initial_call=True,
+    )
+    def update_detail_show_stored_exr_store(value):
+        # Component is either a Checklist (value=list) or a hidden Div (no value);
+        # treat anything non-list as falsy to be safe.
+        if not isinstance(value, list):
+            return False
+        return "on" in value
+
+    @app.callback(
+        Output("detail-image-comparison", "children", allow_duplicate=True),
+        Input("detail-error-mode-store", "data"),
+        Input("detail-show-stored-exr-store", "data"),
+        State("selected-run-store", "data"),
+        State("detail-selection-store", "data"),
+        prevent_initial_call=True,
+    )
+    def rerender_detail_image_comparison(mode, show_stored_exr, run_path, selected_row):
+        if not run_path or not (Path(run_path) / "summary.json").exists():
+            return no_update
+        run = _get_run(run_path)
+        trial = None
+        if selected_row is not None and 0 <= selected_row < len(run.trials):
+            trial = run.trials[selected_row]
+        if trial is None:
+            trial = next(
+                (t for t in run.trials if t.trial_id == run.best_trial_id), None
+            )
+        if trial is None and run.trials:
+            trial = run.trials[0]
+        effective_mode = mode if mode in _ERROR_MODE_LABELS else None
+        return _image_comparison_children(
+            trial, mode=effective_mode, show_stored_exr=bool(show_stored_exr)
+        )
+
+    @app.callback(
+        Output("compare-error-mode-store", "data"),
+        Input("compare-error-mode-radio", "value"),
+        prevent_initial_call=True,
+    )
+    def update_compare_error_mode_store(value):
+        if value not in _ERROR_MODE_LABELS:
+            return no_update
+        return value
+
+    @app.callback(
+        Output("compare-image-grid", "children"),
+        Input("compare-error-mode-store", "data"),
+        State("selected-runs-store", "data"),
+        State("view-mode-store", "data"),
+        prevent_initial_call=True,
+    )
+    def rerender_compare_image_grid(mode, run_paths, view_mode):
+        if view_mode != "compare" or not run_paths or len(run_paths) < 2:
+            return no_update
+        runs = [_get_run(p) for p in run_paths if (Path(p) / "summary.json").exists()]
+        if len(runs) < 2:
+            return no_update
+        effective_mode = mode if mode in _ERROR_MODE_LABELS else "flip"
+        return _compare_image_grid(runs, mode=effective_mode)
+
     @app.callback(
         Output("compare-eval-chart", "figure"),
         Output("compare-pareto-chart", "figure"),
@@ -3573,9 +3805,13 @@ def build_app(
         Input("detail-selection-store", "data"),
         Input("selected-run-store", "data"),
         Input("download-complete-store", "data"),
+        State("detail-error-mode-store", "data"),
+        State("detail-show-stored-exr-store", "data"),
         prevent_initial_call=True,
     )
-    def render_detail_selection(selected_row, run_path, _download_trigger):
+    def render_detail_selection(
+        selected_row, run_path, _download_trigger, error_mode, show_stored_exr
+    ):
         if not run_path:
             return (
                 _ph("Select a run to inspect it here"),
@@ -3612,12 +3848,17 @@ def build_app(
                 display_trial = run.trials[0]
         _, _, base_styles = _build_table(run)
         styles = _styles_with_selection(base_styles, selected_row)
+        effective_mode = error_mode if error_mode in _ERROR_MODE_LABELS else None
         return (
             _make_eval_figure(run, selected_id),
             _make_training_figure(run, selected_id),
             _make_pareto_figure(run, selected_id),
             _make_objective_figure(run, selected_id),
-            _image_comparison_children(display_trial),
+            _image_comparison_children(
+                display_trial,
+                mode=effective_mode,
+                show_stored_exr=bool(show_stored_exr),
+            ),
             _make_perf_histogram(run, selected_id or run.best_trial_id),
             styles,
         )

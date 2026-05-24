@@ -48,18 +48,22 @@ class TrialData:
     status: str  # "succeeded" | "failed"
     hparams: dict[str, Any]
 
-    # Aggregate eval metrics (from summary.json + eval_report.json)
-    mse_mean: float | None
-    mse_std: float | None
-    mse_min: float | None
-    mse_max: float | None
+    # Aggregate eval metrics (from summary.json + eval_report.json).
+    # The scalar held here is whatever metric was configured (MSE or FLIP);
+    # the metric name is available via the parent RunData's config.
+    error_mean: float | None
+    error_std: float | None
+    error_min: float | None
+    error_max: float | None
+    metric_name: str | None
     speedup_ratio: float | None
     objective_score: (
         float | None
     )  # computed from objective formula; None for failed trials
 
     # Per-trajectory-step histories from eval_report.json
-    # Each entry: {"correctness/step": int, "correctness/mse": float}
+    # Each entry: {"correctness/step": int, "correctness/error": float} (older
+    # runs may carry the legacy "correctness/mse" key — loader normalises it).
     correctness_history: list[dict[str, float]]
     # Each entry: {"perf/step": int, "perf/reference/mean_ms": float, ...}
     performance_history: list[dict[str, float]]
@@ -71,6 +75,9 @@ class TrialData:
 
     reference_image_path: Path | None
     inference_image_path: Path | None
+    # GPU-side scalar error map written by the pipeline at image_trajectory_point
+    # (1-channel float32 EXR). Currently produced only for FLIP runs.
+    error_map_path: Path | None
 
     trial_dir: Path
 
@@ -141,13 +148,16 @@ class RunIndexData:
     started_at: datetime | None
     total_duration_s: float | None
     status: str
-    mse_mean: float | None
+    error_mean: float | None
     speedup_ratio_mean: float | None
     best_trial_id: str | None
     suite_id: str | None
     is_local: bool = True  # False for remote-only runs not yet downloaded
     objective_name: str | None = None
     objective_k: float = 50.0
+    # Configured texture metric for this run (mse_gpu | mse_cpu | flip_gpu | flip_cpu).
+    # Read from the run's config; used by dashboards to label the active error metric.
+    metric_name: str | None = None
     name: str | None = None
     experiment: str | None = None
 
@@ -163,6 +173,18 @@ class OutputIndexData:
     runs: list[RunIndexData]
     standalone_runs: list[RunIndexData]
     run_by_id: dict[str, RunIndexData]
+
+
+def _pick_error_value(d: dict[str, Any], suffix: str) -> Any:
+    """Read `error_<suffix>` with a fallback to legacy `mse_<suffix>` key.
+
+    Old summary.json / eval_report.json files written before the generic-error
+    rename use mse_* keys. New writes use error_*. This shim keeps both readable.
+    """
+    val = d.get(f"error_{suffix}")
+    if val is None:
+        val = d.get(f"mse_{suffix}")
+    return val
 
 
 _RUN_TIMESTAMP_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|\d{8})_(?P<time>\d{6})")
@@ -487,8 +509,9 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
     trials = sweep.get("trials", []) or []
 
     # Read objective from config file (needed to pick the correct best trial).
-    objective_name = "neg_mse"
+    objective_name = "neg_error"
     objective_k = 50.0
+    metric_name: str | None = None
     for cfg_name in ("resolved_config.json", "config.json"):
         cfg_path = run_dir / cfg_name
         if cfg_path.exists():
@@ -497,10 +520,13 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
                     cfg = json.load(_f)
                 objective_raw = (cfg.get("optimization") or {}).get("objective") or {}
                 if isinstance(objective_raw, dict):
-                    objective_name = str(objective_raw.get("name") or "neg_mse")
+                    objective_name = str(objective_raw.get("name") or "neg_error")
                     objective_k = float(objective_raw.get("k") or 50.0)
                 elif objective_raw:
                     objective_name = str(objective_raw)
+                eval_cfg = cfg.get("evaluation") or {}
+                if isinstance(eval_cfg.get("metric"), str):
+                    metric_name = eval_cfg["metric"]
             except Exception:
                 pass
             break
@@ -514,12 +540,12 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
             continue
         obj = trial.get("objective_score")
         if obj is None:
-            mse = trial.get("mse_mean")
+            error = _pick_error_value(trial, "mean")
             speedup = trial.get("speedup_ratio_mean")
-            if mse is not None and speedup is not None:
+            if error is not None and speedup is not None:
                 try:
                     obj = build_objective(objective_name, {"k": objective_k}).evaluate(
-                        float(mse), float(speedup)
+                        float(error), float(speedup)
                     )
                 except Exception:
                     pass
@@ -545,13 +571,14 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         started_at=_parse_datetime(run_dir.name),
         total_duration_s=summary.get("total_duration_s"),
         status="failure" if summary.get("error") else "success",
-        mse_mean=best_trial.get("mse_mean") if best_trial else None,
+        error_mean=_pick_error_value(best_trial, "mean") if best_trial else None,
         speedup_ratio_mean=best_trial.get("speedup_ratio_mean") if best_trial else None,
         best_trial_id=best_trial.get("trial_id") if best_trial else None,
         suite_id=summary.get("suite_id"),
         is_local=True,
         objective_name=objective_name,
         objective_k=objective_k,
+        metric_name=metric_name,
         name=summary.get("name"),
         experiment=summary.get("experiment"),
     )
@@ -571,7 +598,7 @@ def _run_index_from_remote(meta: Any, local_run_dir: Path) -> RunIndexData:
         started_at=started_at,
         total_duration_s=None,
         status="remote",
-        mse_mean=None,
+        error_mean=None,
         speedup_ratio_mean=None,
         best_trial_id=None,
         suite_id=None,
@@ -781,10 +808,10 @@ def load_run(run_dir: str | Path) -> RunData:
     opt_cfg = config.get("optimization", {}) or {}
     objective_raw = opt_cfg.get("objective") or {}
     if isinstance(objective_raw, dict):
-        objective_name: str = str(objective_raw.get("name") or "neg_mse")
+        objective_name: str = str(objective_raw.get("name") or "neg_error")
         objective_k: float = float(objective_raw.get("k") or 50.0)
     else:
-        objective_name = str(objective_raw) if objective_raw else "neg_mse"
+        objective_name = str(objective_raw) if objective_raw else "neg_error"
         objective_k = 50.0
 
     # ── Per-trial data ────────────────────────────────────────────────────
@@ -798,7 +825,8 @@ def load_run(run_dir: str | Path) -> RunData:
 
         correctness_history: list[dict] = []
         performance_history: list[dict] = []
-        mse_std = mse_min = mse_max = None
+        error_std = error_min = error_max = None
+        metric_name: str | None = None
 
         eval_path = trial_dir / "eval_report.json"
         if eval_path.exists():
@@ -806,9 +834,10 @@ def load_run(run_dir: str | Path) -> RunData:
                 report = json.load(f)
             correctness_history = report.get("correctness_history", [])
             performance_history = report.get("performance_history", [])
-            mse_std = report.get("mse_std")
-            mse_min = report.get("mse_min")
-            mse_max = report.get("mse_max")
+            error_std = _pick_error_value(report, "std")
+            error_min = _pick_error_value(report, "min")
+            error_max = _pick_error_value(report, "max")
+            metric_name = report.get("metric_name")
 
         training_history: TrainingHistory | None = None
         if wandb_dir.exists():
@@ -822,17 +851,19 @@ def load_run(run_dir: str | Path) -> RunData:
 
         ref_img = _pick_image("reference")
         inf_img = _pick_image("inference")
+        error_map_exr = trial_dir / "error_map.exr"
+        error_map_path: Path | None = error_map_exr if error_map_exr.exists() else None
 
-        trial_mse = ts.get("mse_mean")
+        trial_error = _pick_error_value(ts, "mean")
         trial_speedup = ts.get("speedup_ratio_mean")
 
         # Read stored objective_score; compute from metrics when absent (old runs).
         obj_score: float | None = ts.get("objective_score")
-        if obj_score is None and trial_mse is not None and trial_speedup is not None:
+        if obj_score is None and trial_error is not None and trial_speedup is not None:
             try:
                 obj_score = build_objective(
                     objective_name, {"k": objective_k}
-                ).evaluate(float(trial_mse), float(trial_speedup))
+                ).evaluate(float(trial_error), float(trial_speedup))
             except Exception:
                 obj_score = None
 
@@ -841,10 +872,11 @@ def load_run(run_dir: str | Path) -> RunData:
                 trial_id=trial_id,
                 status=ts.get("status", "unknown"),
                 hparams=hparams,
-                mse_mean=trial_mse,
-                mse_std=mse_std,
-                mse_min=mse_min,
-                mse_max=mse_max,
+                error_mean=trial_error,
+                error_std=error_std,
+                error_min=error_min,
+                error_max=error_max,
+                metric_name=metric_name,
                 speedup_ratio=trial_speedup,
                 objective_score=obj_score,
                 correctness_history=correctness_history,
@@ -853,6 +885,7 @@ def load_run(run_dir: str | Path) -> RunData:
                 wandb_run_name=None,  # filled in below
                 reference_image_path=ref_img if ref_img.exists() else None,
                 inference_image_path=inf_img if inf_img.exists() else None,
+                error_map_path=error_map_path,
                 trial_dir=trial_dir,
             )
         )

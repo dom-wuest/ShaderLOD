@@ -450,11 +450,12 @@ def _run_trial(
         objective_cfg = pipeline_cfg.optimization.objective
         objective = build_objective(objective_cfg.name, {"k": objective_cfg.k})
         objective_score = objective.evaluate(
-            float(eval_result.mse_mean), float(eval_result.speedup_ratio)
+            float(eval_result.error_mean), float(eval_result.speedup_ratio)
         )
         run.summary[f"eval/objectives/{objective.name}"] = objective_score
-        run.summary["eval/mse_mean"] = float(eval_result.mse_mean)
-        run.summary["eval/mse_std"] = float(eval_result.mse_std)
+        run.summary["eval/error_mean"] = float(eval_result.error_mean)
+        run.summary["eval/error_std"] = float(eval_result.error_std)
+        run.summary["eval/metric_name"] = eval_result.metric_name
         run.summary["eval/speedup_ratio"] = float(eval_result.speedup_ratio)
         run.summary["perf/reference/time_ms_mean"] = float(
             eval_result.reference_time_ms_mean
@@ -466,13 +467,14 @@ def _run_trial(
         outcome = TrialOutcome(
             trial_id=run.id,
             status="succeeded",
-            mse_mean=float(eval_result.mse_mean),
+            error_mean=float(eval_result.error_mean),
             speedup_ratio_mean=float(eval_result.speedup_ratio),
             objective_score=objective_score,
             extra={"finish_reason": train_result.finish_reason},
         )
         logger.info(
-            f"[trial {run.id}] succeeded — mse_mean={outcome.mse_mean:.6g}",
+            f"[trial {run.id}] succeeded — "
+            f"{eval_result.metric_name}={outcome.error_mean:.6g}",
             category=LogCategory.TRAINING,
         )
         return outcome
@@ -491,7 +493,7 @@ def _run_trial(
         return TrialOutcome(
             trial_id=run.id,
             status="failed",
-            mse_mean=None,
+            error_mean=None,
             extra={"error": message},
         )
     finally:

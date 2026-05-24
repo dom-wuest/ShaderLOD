@@ -1,7 +1,10 @@
 """Sweep optimisation objectives for the surrogate pipeline.
 
 All objectives implement :class:`ScalarObjective` and are *maximised*. To
-minimise MSE, use :class:`NegMse` (``name="neg_mse"``), which returns ``-MSE``.
+minimise the error scalar, use :class:`NegError` (``name="neg_error"``),
+which returns ``-error``. The error scalar can be MSE or FLIP depending on
+:attr:`EvaluationConfig.metric`. Objectives that bake in MSE-specific math
+(e.g. PSNR) declare ``requires_metric`` to constrain the metric choice.
 """
 
 from __future__ import annotations
@@ -16,6 +19,11 @@ _EPS = 1e-10
 class ScalarObjective(ABC):
     """Interface for a scalar sweep objective (always maximised)."""
 
+    # When non-None, validation rejects pipelines whose evaluation.metric
+    # does not start with one of these prefixes (e.g. "mse" for PSNR-based
+    # objectives that assume power-ratio semantics).
+    requires_metric: tuple[str, ...] | None = None
+
     @property
     @abstractmethod
     def name(self) -> str:
@@ -24,7 +32,7 @@ class ScalarObjective(ABC):
     @property
     @abstractmethod
     def equation(self) -> str:
-        """Human-readable formula, e.g. 'speedup / MSE'."""
+        """Human-readable formula, e.g. 'speedup / error'."""
 
     @property
     @abstractmethod
@@ -37,8 +45,12 @@ class ScalarObjective(ABC):
         return {}
 
     @abstractmethod
-    def evaluate(self, mse: float, speedup: float) -> float:
-        """Compute the scalar objective value (higher is always better)."""
+    def evaluate(self, error: float, speedup: float) -> float:
+        """Compute the scalar objective value (higher is always better).
+
+        ``error`` is the trajectory-mean of the configured texture metric
+        (MSE or FLIP); both are lower-better scalars in [0, 1].
+        """
 
 
 # ---------------------------------------------------------------------------
@@ -46,21 +58,21 @@ class ScalarObjective(ABC):
 # ---------------------------------------------------------------------------
 
 
-class NegMse(ScalarObjective):
+class NegError(ScalarObjective):
     @property
     def name(self) -> str:
-        return "neg_mse"
+        return "neg_error"
 
     @property
     def equation(self) -> str:
-        return "-MSE"
+        return "-error"
 
     @property
     def latex(self) -> str:
-        return r"-\text{MSE}"
+        return r"-\text{error}"
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        return -mse
+    def evaluate(self, error: float, speedup: float) -> float:
+        return -error
 
 
 class SpeedupOnly(ScalarObjective):
@@ -76,7 +88,7 @@ class SpeedupOnly(ScalarObjective):
     def latex(self) -> str:
         return r"\text{speedup}"
 
-    def evaluate(self, mse: float, speedup: float) -> float:
+    def evaluate(self, error: float, speedup: float) -> float:
         return speedup
 
 
@@ -87,14 +99,14 @@ class SpeedupOverError(ScalarObjective):
 
     @property
     def equation(self) -> str:
-        return "speedup / MSE"
+        return "speedup / error"
 
     @property
     def latex(self) -> str:
-        return r"\frac{\text{speedup}}{\text{MSE}}"
+        return r"\frac{\text{speedup}}{\text{error}}"
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        return speedup / max(mse, _EPS)
+    def evaluate(self, error: float, speedup: float) -> float:
+        return speedup / max(error, _EPS)
 
 
 class SpeedupLogError(ScalarObjective):
@@ -104,14 +116,14 @@ class SpeedupLogError(ScalarObjective):
 
     @property
     def equation(self) -> str:
-        return "speedup · −log₁₀(MSE)"
+        return "speedup · −log₁₀(error)"
 
     @property
     def latex(self) -> str:
-        return r"\text{speedup} \cdot (-\log_{10}(\text{MSE}))"
+        return r"\text{speedup} \cdot (-\log_{10}(\text{error}))"
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        return speedup * (-math.log10(max(mse, _EPS)))
+    def evaluate(self, error: float, speedup: float) -> float:
+        return speedup * (-math.log10(max(error, _EPS)))
 
 
 class LogSpeedupScaled(ScalarObjective):
@@ -124,24 +136,28 @@ class LogSpeedupScaled(ScalarObjective):
 
     @property
     def equation(self) -> str:
-        return f"log₁₀(speedup) / (1 + {self._k:g}·MSE)"
+        return f"log₁₀(speedup) / (1 + {self._k:g}·error)"
 
     @property
     def latex(self) -> str:
         return (
             rf"\frac{{\log_{{10}}(\text{{speedup}})}}"
-            rf"{{1 + {self._k:g}\cdot\text{{MSE}}}}"
+            rf"{{1 + {self._k:g}\cdot\text{{error}}}}"
         )
 
     @property
     def params(self) -> dict[str, float]:
         return {"k": self._k}
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        return math.log10(max(speedup, _EPS)) / (1.0 + self._k * max(mse, _EPS))
+    def evaluate(self, error: float, speedup: float) -> float:
+        return math.log10(max(speedup, _EPS)) / (1.0 + self._k * max(error, _EPS))
 
 
 class LogSpeedupPsnr(ScalarObjective):
+    # PSNR is a power-ratio metric defined only for MSE-family errors;
+    # the pipeline rejects this objective when the metric is FLIP.
+    requires_metric: tuple[str, ...] | None = ("mse",)
+
     @property
     def name(self) -> str:
         return "log_speedup_psnr"
@@ -154,8 +170,8 @@ class LogSpeedupPsnr(ScalarObjective):
     def latex(self) -> str:
         return r"\log_{10}(\text{speedup}) \cdot \text{PSNR}"
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        psnr = 10.0 * math.log10(1.0 / max(mse, _EPS))
+    def evaluate(self, error: float, speedup: float) -> float:
+        psnr = 10.0 * math.log10(1.0 / max(error, _EPS))
         return math.log10(max(speedup, _EPS)) * psnr
 
 
@@ -169,18 +185,18 @@ class Additive(ScalarObjective):
 
     @property
     def equation(self) -> str:
-        return f"speedup − {self._k:g}·MSE"
+        return f"speedup − {self._k:g}·error"
 
     @property
     def latex(self) -> str:
-        return rf"\text{{speedup}} - {self._k:g}\cdot\text{{MSE}}"
+        return rf"\text{{speedup}} - {self._k:g}\cdot\text{{error}}"
 
     @property
     def params(self) -> dict[str, float]:
         return {"k": self._k}
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        return speedup - self._k * mse
+    def evaluate(self, error: float, speedup: float) -> float:
+        return speedup - self._k * error
 
 
 class ClampedSpeedupLogError(ScalarObjective):
@@ -190,14 +206,14 @@ class ClampedSpeedupLogError(ScalarObjective):
 
     @property
     def equation(self) -> str:
-        return "max(speedup−1, 0) · −log₁₀(MSE)"
+        return "max(speedup−1, 0) · −log₁₀(error)"
 
     @property
     def latex(self) -> str:
-        return r"\max(\text{speedup}-1,\,0) \cdot (-\log_{10}(\text{MSE}))"
+        return r"\max(\text{speedup}-1,\,0) \cdot (-\log_{10}(\text{error}))"
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        return max(speedup - 1.0, 0.0) * (-math.log10(max(mse, _EPS)))
+    def evaluate(self, error: float, speedup: float) -> float:
+        return max(speedup - 1.0, 0.0) * (-math.log10(max(error, _EPS)))
 
 
 class SpeedupMinus1LogError(ScalarObjective):
@@ -207,14 +223,14 @@ class SpeedupMinus1LogError(ScalarObjective):
 
     @property
     def equation(self) -> str:
-        return "(speedup−1) · −log₁₀(MSE)"
+        return "(speedup−1) · −log₁₀(error)"
 
     @property
     def latex(self) -> str:
-        return r"(\text{speedup}-1) \cdot (-\log_{10}(\text{MSE}))"
+        return r"(\text{speedup}-1) \cdot (-\log_{10}(\text{error}))"
 
-    def evaluate(self, mse: float, speedup: float) -> float:
-        return (speedup - 1.0) * (-math.log10(max(mse, _EPS)))
+    def evaluate(self, error: float, speedup: float) -> float:
+        return (speedup - 1.0) * (-math.log10(max(error, _EPS)))
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +238,7 @@ class SpeedupMinus1LogError(ScalarObjective):
 # ---------------------------------------------------------------------------
 
 _REGISTRY: dict[str, type[ScalarObjective]] = {
-    "neg_mse": NegMse,
+    "neg_error": NegError,
     "speedup_only": SpeedupOnly,
     "speedup_over_error": SpeedupOverError,
     "speedup_log_error": SpeedupLogError,
@@ -234,9 +250,10 @@ _REGISTRY: dict[str, type[ScalarObjective]] = {
 }
 
 # Backward-compat aliases for resolved_config.json files written by old runs.
-_ALIASES: dict[str, str] = {"mse_mean": "neg_mse"}
+# `neg_mse` and `mse_mean` predate the generic rename and remain valid input.
+_ALIASES: dict[str, str] = {"mse_mean": "neg_error", "neg_mse": "neg_error"}
 
-VALID_OBJECTIVE_NAMES: frozenset[str] = frozenset(_REGISTRY)
+VALID_OBJECTIVE_NAMES: frozenset[str] = frozenset(_REGISTRY) | frozenset(_ALIASES)
 
 
 def build_objective(name: str, params: dict[str, Any] | None = None) -> ScalarObjective:

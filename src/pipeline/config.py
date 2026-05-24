@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .errors import PipelineError
-from .objectives import VALID_OBJECTIVE_NAMES
+from .objectives import VALID_OBJECTIVE_NAMES, build_objective
 
 
 # ---------------------------------------------------------------------------
@@ -22,6 +22,10 @@ from .objectives import VALID_OBJECTIVE_NAMES
 
 VALID_LOSS_NAMES: frozenset[str] = frozenset(
     ["L1", "L1Relative", "MAPE", "SMAPE", "L2", "L2Relative"]
+)
+
+VALID_METRIC_NAMES: frozenset[str] = frozenset(
+    ["mse_gpu", "mse_cpu", "flip_gpu", "flip_cpu"]
 )
 
 
@@ -92,7 +96,7 @@ class SweepConfig:
 
     method: str = "bayes"
     metric: dict[str, Any] = field(
-        default_factory=lambda: {"goal": "minimize", "name": "eval/mse_mean"}
+        default_factory=lambda: {"goal": "minimize", "name": "eval/error_mean"}
     )
     parameters: dict[str, Any] = field(default_factory=dict)
     count: int = 1
@@ -102,16 +106,17 @@ class SweepConfig:
 
 @dataclass
 class ObjectiveConfig:
-    """Sweep optimisation objective combining quality (MSE) and speed (speedup).
+    """Sweep optimisation objective combining quality (error) and speed (speedup).
 
     ``name`` selects the formula (see :mod:`pipeline.objectives`); ``k`` is the
-    scale factor used only by ``log_speedup_scaled``.  All objectives are
-    maximised — ``neg_mse`` returns ``-MSE``, effectively minimising MSE.
+    scale factor used only by ``log_speedup_scaled``. All objectives are
+    maximised — ``neg_error`` returns ``-error``, effectively minimising the
+    configured error metric (MSE or FLIP).
 
     Valid names: see ``pipeline.objectives.VALID_OBJECTIVE_NAMES``.
     """
 
-    name: str = "neg_mse"
+    name: str = "neg_error"
     k: float = 50.0
 
 
@@ -252,12 +257,26 @@ def _validate_loss(name: str) -> str:
 
 
 def _build_objective(d: dict[str, Any]) -> ObjectiveConfig:
-    name = str(d.get("name", "neg_mse"))
+    name = str(d.get("name", "neg_error"))
     if name not in VALID_OBJECTIVE_NAMES:
         raise PipelineError(
             f"Unknown objective '{name}'. Valid values: {sorted(VALID_OBJECTIVE_NAMES)}"
         )
     return ObjectiveConfig(name=name, k=float(d.get("k", 50.0)))
+
+
+def _validate_objective_for_metric(objective_name: str, metric_name: str) -> None:
+    """Reject objective/metric pairs whose math is incompatible (e.g. PSNR+FLIP)."""
+    obj = build_objective(objective_name, {"k": 50.0})
+    required = obj.requires_metric
+    if required is None:
+        return
+    if not any(metric_name.startswith(prefix) for prefix in required):
+        raise PipelineError(
+            f"Objective '{objective_name}' requires evaluation.metric to start "
+            f"with one of {list(required)}, got '{metric_name}'. PSNR-based "
+            f"objectives are only meaningful for MSE-family metrics."
+        )
 
 
 def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
@@ -281,7 +300,7 @@ def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
 def _build_sweep(d: dict[str, Any]) -> SweepConfig:
     return SweepConfig(
         method=str(d.get("method", "bayes")),
-        metric=dict(d.get("metric", {"goal": "minimize", "name": "eval/mse_mean"})),
+        metric=dict(d.get("metric", {"goal": "minimize", "name": "eval/error_mean"})),
         parameters=dict(d.get("parameters", {})),
         count=int(d.get("count", 1)),
         sweep_id=d.get("sweep_id"),
@@ -367,9 +386,16 @@ def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
     if not 0.0 <= image_trajectory_point <= 1.0:
         raise PipelineError("evaluation.image_trajectory_point must be in [0, 1]")
 
+    metric_name = str(d.get("metric", "mse_gpu"))
+    if metric_name not in VALID_METRIC_NAMES:
+        raise PipelineError(
+            f"Unknown evaluation.metric '{metric_name}'. "
+            f"Valid values: {sorted(VALID_METRIC_NAMES)}"
+        )
+
     return EvaluationConfig(
         trajectory=_build_trajectory(d.get("trajectory", {})),
-        metric=str(d.get("metric", "mse_gpu")),
+        metric=metric_name,
         correctness_resolution=correctness_resolution,
         image_trajectory_point=image_trajectory_point,
         save_reference_image=bool(d.get("save_reference_image", True)),
@@ -433,7 +459,7 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
     if raw_experiment is not None and not isinstance(raw_experiment, str):
         raise PipelineError("'experiment' must be a string when present")
 
-    return PipelineConfig(
+    cfg = PipelineConfig(
         shader_id=str(raw["shader_id"]),
         target_function=target_function,
         transitive_globals=bool(raw.get("transitive_globals", False)),
@@ -446,6 +472,13 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
         evaluation=_build_evaluation(raw.get("evaluation", {})),
         sync=sync,
     )
+
+    # Cross-section validation: some objectives bake in metric-specific math.
+    _validate_objective_for_metric(
+        cfg.optimization.objective.name, cfg.evaluation.metric
+    )
+
+    return cfg
 
 
 def load_config(path: Path | str) -> PipelineConfig:
