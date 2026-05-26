@@ -5,13 +5,12 @@ previously orchestrated by hand in `samples/TrainingLoop/example.py`:
 
 1. Load a pipeline config from JSON.
 2. Validate that the requested slangtoy and its media files exist.
-3. Create a fresh `output/<shader-id>_<YYYY-MM-DD_HHMMSS>/` run folder.
+3. Create a fresh `output/runs/<id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/` run folder.
 4. Generate the data-collection and inference shader variants.
 5. Collect (or load) a training dataset and persist it locally.
-6. Run a surrogate-specific optimisation loop (MLP today; PySR + LUT
-   stubbed via the `SurrogateStage` registry).
-7. Evaluate every trial against the canonical shader and write a JSON
-   report.
+6. Run a model backend (MLP, LUT, or PySR-stub) driven by the configured
+   hyperparameter optimiser (W&B sweeps or Ax adaptive experimentation).
+7. Evaluate every trial against the canonical shader and write a JSON report.
 
 Everything that is local (datasets, weights, generated shaders, eval
 reports) lives inside the run folder. Only metrics, hyperparameters and
@@ -24,8 +23,10 @@ stays small.
 uv run main.py --config configs/example_mlp.json
 ```
 
-`--config` also accepts a directory, in which case all `*.json` files inside are run sequentially in alphabetical order.
-A failed run is logged and skipped; the batch continues with the next config and exits with the worst exit code seen.
+`--config` also accepts a directory, in which case all `*.json` files inside
+are run sequentially in alphabetical order. A failed run is logged and
+skipped; the batch continues with the next config and exits with the worst
+exit code seen.
 
 Optional flags:
 
@@ -36,24 +37,50 @@ Optional flags:
 | `--dry-run`      | Resolve all target functions and print planned runs, then exit without creating any output |
 | `--output-root`  | Override the default `output/` directory                     |
 
-A starter config lives at [`configs/example_mlp.json`](../configs/example_mlp.json).
+Starter configs:
+
+- [`configs/examples/wandb_bayes_single.json`](../configs/examples/wandb_bayes_single.json) — W&B Bayesian sweep, single objective.
+- [`configs/examples/ax_bayes_single_constrained.json`](../configs/examples/ax_bayes_single_constrained.json) — Ax + outcome constraint `speedup >= 1.0`.
+- [`configs/examples/ax_bayes_multi_constrained.json`](../configs/examples/ax_bayes_multi_constrained.json) — Ax multi-objective (minimise error, maximise speedup) + constraint.
+- [`configs/examples/ax_random_categorical.json`](../configs/examples/ax_random_categorical.json) — Ax Sobol/random with a categorical parameter.
+
+Each of these inherits its body from `configs/examples/examples.experiment.json`
+and only sets the `hpo` block.
 
 ## Config schema
 
-The config is a single JSON object. Required keys are marked **required**.
+A pipeline config is a single JSON object that combines six top-level sections:
+
+```jsonc
+{
+  "shader_id":        "...",       // required
+  "target_function":  "f" | ["f1","f2"] | null,
+  "render":           { "width": 256, "height": 256 },
+  "dataset":          { ... },     // OR set "dataset_path" instead
+  "dataset_path":     "...",
+  "model":            { ... },     // surrogate-model choice + per-backend defaults
+  "hpo":              { ... },     // optimizer-agnostic hyperparameter search
+  "logging":          { ... },     // W&B logging settings (logger only)
+  "evaluation":       { ... },
+  "sync":             { ... }      // B2 upload (optional)
+}
+```
 
 ### Top level
 
 | Key                  | Type    | Default | Notes                                                        |
 |----------------------|---------|---------|--------------------------------------------------------------|
 | `shader_id`          | string  | **required** | Resolves to `slangtoys/<shader_id>/shader.json`         |
-| `target_function`    | string \| string[] \| absent | `null` | Float-only Slang function(s) to replace with surrogates. A plain string trains one model. A JSON array trains one model per entry. Omitting the key (or setting it to `null`) triggers **auto-discovery**: the pipeline reflects the shader, filters all float-only top-level functions, and starts one run per suitable function. |
+| `target_function`    | string \| string[] \| absent | `null` | Float-only Slang function(s) to replace with surrogates. A plain string trains one model. A JSON array trains one model per entry. Omitting the key (or `null`) triggers **auto-discovery**: the pipeline reflects the shader, filters all float-only top-level functions, and starts one run per suitable function. |
 | `transitive_globals` | bool    | `false` | Add globals read by transitive callees as MLP inputs         |
 | `render`             | object  | `{256, 256}` | See [render](#render)                                    |
 | `dataset`            | object  | `null`  | Either `dataset` or `dataset_path` must be set               |
 | `dataset_path`       | string  | `null`  | Reuse a previously saved `dataset.npz`                       |
-| `optimization`       | object  | **required** | See [optimization](#optimization)                       |
-| `evaluation`         | object  | defaults | See [evaluation](#evaluation)                              |
+| `model`              | object  | `{ "type": "mlp" }` | See [model](#model) |
+| `hpo`                | object  | **required** | See [hpo](#hpo) |
+| `logging`            | object  | `{ "wandb": {...} }` | See [logging](#logging) |
+| `evaluation`         | object  | defaults | See [evaluation](#evaluation) |
+| `sync`               | object  | `{ "enabled": true, "upload_dataset": false }` | B2 upload toggle |
 
 ### render
 
@@ -72,258 +99,293 @@ The config is a single JSON object. Required keys are marked **required**.
 | `random_seed`             | int     | `12345`     | Used for sampler + train/val split             |
 | `time_interval`           | `[f,f]` | `[0,0]`     | iTime sampling range during collection         |
 
-If `dataset_path` is set, the named `.npz` file is loaded instead of
-running collection. The file must contain two arrays named `train` and
-`validation`, each shape `(N, fan_in + fan_out)`.
+If `dataset_path` is set, the named `.npz` file is loaded instead of running
+collection.
 
-### optimization
+### model
 
-| Key              | Type   | Default | Notes                                              |
-|------------------|--------|---------|----------------------------------------------------|
-| `backend`        | string | `"mlp"` | One of `mlp`, `pysr` (TODO), `lut`                 |
-| `wandb`          | object | `{...}` | `project`, `entity`, `tags`, `mode`                |
-| `sweep`          | object | `{...}` | Forwarded to `wandb.sweep` — see below             |
-| `model_defaults` | object | `{...}` | Defaults used where a sweep parameter is absent (MLP only) |
-| `lut_defaults`   | object | `{...}` | Defaults for the LUT backend — see [lut_defaults](#lut_defaults) |
-| `objective`      | object | `{...}` | Sweep optimisation objective — see [objective](#objective) |
+Selects the surrogate-model backend and provides its per-trial defaults.
+Sweep-proposed parameters from `hpo.parameters` override the matching
+defaults during each trial.
 
-#### sweep
+| Key  | Type   | Default | Notes |
+|------|--------|---------|-------|
+| `type` | string | `"mlp"` | One of `mlp`, `lut`, `pysr` (TODO) |
+| `mlp`  | object | `{...}` | MLP defaults — see below |
+| `lut`  | object | `{...}` | LUT defaults — see below |
 
-`parameters` follows the verbatim W&B sweep schema. Any key listed in
-`parameters` overrides the matching value from `model_defaults` for that
-trial. Anything not listed in `parameters` is filled from
-`model_defaults`.
+#### model.mlp
 
-```json
-{
-  "method": "bayes",
-  "parameters": {
-    "hidden_width": { "values": [16, 32, 64] },
-    "learning_rate": { "max": 0.01, "min": 0.0001 },
-    "loss": { "values": ["L2", "L2Relative", "L1"] }
-  },
-  "count": 15
+| Key                         | Type    | Default               | Notes |
+|-----------------------------|---------|-----------------------|-------|
+| `dtype`                     | string  | `"float16"`           | Currently only `float16` is fully supported by `train_model` |
+| `hidden_layers`             | int     | `1`                   | |
+| `hidden_width`              | int     | `32`                  | |
+| `hidden_act` / `output_act` | string  | `leaky_relu` / `none` | `none`, `linear`, `relu`, `leaky_relu`, `sigmoid`, `tanh` |
+| `frequency_encoding_freqs`  | int     | `0`                   | `0` disables the encoding |
+| `learning_rate`             | float   | `5e-4`                | |
+| `grad_scale`                | float   | `128.0`               | |
+| `batch_size`                | int     | `4096`                | |
+| `max_iterations`            | int     | `3_000_000`           | |
+| `early_stopping`            | object  | `{18, 1e-7}`          | `patience`, `min_delta` |
+| `loss`                      | string  | `"L2Relative"`        | Slang loss name. Valid: `L1`, `L1Relative`, `MAPE`, `SMAPE`, `L2`, `L2Relative` |
+| `shuffle_training_samples`  | bool    | `true`                | Shuffle sample order each epoch |
+
+#### model.lut
+
+| Key                 | Type              | Default       | Notes |
+|---------------------|-------------------|---------------|-------|
+| `resolution`        | int \| int[]      | `16`          | Grid resolution per dim. Int → broadcast to all dims; list → one per input dim. |
+| `sampling`          | string            | `"linear"`    | `"linear"` selects `LerpBufferLUT` (multilinear); `"nn"` selects `BufferLUT` (nearest). |
+| `filling_strategy`  | string            | `"grid"`      | Currently only `"grid"` is supported. |
+| `domain`            | `[[lo,hi],…]`     | `null`        | Optional per-dimension domain override. |
+| `max_size_bytes`    | int               | `2147483648`  | Hard upper bound; bigger trials fail before allocation. |
+| `fill_batch_size`   | int               | `1048576`     | Cells per fill dispatch. |
+
+### hpo
+
+Optimizer-agnostic hyperparameter-optimisation block. Switch between W&B
+sweeps and Ax adaptive experimentation by flipping `optimizer`.
+
+| Key            | Type    | Default   | Notes |
+|----------------|---------|-----------|-------|
+| `optimizer`    | string  | `"wandb"` | `"wandb"` or `"ax"` |
+| `strategy`     | string  | `"bayes"` | `"bayes"`, `"random"`, `"grid"` (`"grid"` is W&B-only) |
+| `trials`       | int     | `1`       | Total trial count |
+| `parameters`   | list    | `[]`      | Typed parameter specs — see [hpo.parameters](#hpoparameters) |
+| `objective`    | object  | single neg_error | See [hpo.objective](#hpoobjective) |
+| `constraints`  | object  | `{}`      | Outcome + parameter constraints (Ax-only) |
+| `ax`           | object  | `{}`      | Ax-specific knobs (e.g. `parallelism`). Ignored by W&B. |
+| `wandb`        | object  | `{}`      | W&B-specific knobs: `sweep_id`, `early_terminate`. Ignored by Ax. |
+
+**Cross-section validation** runs at config-load time:
+
+- `objective.mode == "multi"` requires `optimizer == "ax"`.
+- Non-empty `constraints.outcome` / `constraints.parameter` requires `optimizer == "ax"`.
+- `strategy == "grid"` requires `optimizer == "wandb"`. (Ax has no native grid.)
+- PSNR-based objectives still require an MSE metric (preserved from prior schema).
+
+#### hpo.parameters
+
+A list of typed parameter specs. Each entry sets `name`, `type`
+(`float | int | categorical`), and exactly one of `bounds` (numeric range)
+or `choices` (discrete values).
+
+```jsonc
+"parameters": [
+  { "name": "hidden_layers", "type": "int", "choices": [1, 2, 3, 4] },
+  { "name": "hidden_width",  "type": "int", "choices": [16, 32, 48, 64] },
+  { "name": "learning_rate", "type": "float", "bounds": [1e-4, 1e-2], "scaling": "log" },
+  { "name": "loss", "type": "categorical",
+    "choices": ["L1", "L2", "L2Relative", "MAPE"], "ordered": false }
+]
+```
+
+Type emission per backend:
+
+| Spec shape                                 | W&B sweep entry                         | Ax parameter |
+|---|---|---|
+| `float` + `bounds` + `scaling: log`        | `{min, max, distribution: log_uniform_values}` | `RangeParameterConfig(scaling="log")` |
+| `float` + `bounds`                         | `{min, max, distribution: uniform}`     | `RangeParameterConfig(scaling=None)` |
+| `int` + `bounds`                           | `{min, max, distribution: int_uniform}` | `RangeParameterConfig` (int) |
+| `int` + **contiguous** `choices` (e.g. `[1,2,3,4]`) | `{values: [...]}` | `RangeParameterConfig` (int) — Ax treats as ordered numeric |
+| `int` + non-contiguous `choices` (e.g. `[16,32,48,64]`) | `{values: [...]}` | `ChoiceParameterConfig(is_ordered=True)` |
+| `categorical` + `choices`                  | `{values: [...]}`                       | `ChoiceParameterConfig(parameter_type="str", is_ordered=ordered)` |
+
+#### hpo.objective
+
+Controls what the optimizer maximises.
+
+| Key       | Type   | Default | Notes |
+|-----------|--------|---------|-------|
+| `mode`    | string | `"single"` | `"single"` (scalar formula) or `"multi"` (Ax-only; fixed -error / +speedup). |
+| `formula` | object | `{ "name": "neg_error" }` | Only when `mode == "single"`. |
+
+`formula.name` is one of the registry entries in `pipeline.objectives`
+(see table below). All formulas are **maximised** — `neg_error` returns
+`-error`, effectively minimising the configured error metric.
+
+| `formula.name`               | Formula                                    |
+|------------------------------|--------------------------------------------|
+| `neg_error`                  | -error (MSE or FLIP)                       |
+| `speedup_only`               | speedup                                    |
+| `speedup_over_error`         | speedup / error                            |
+| `speedup_log_error`          | speedup · (−log₁₀ error)                   |
+| `log_speedup_scaled`         | log₁₀(speedup) / (1 + k · error)           |
+| `log_speedup_psnr`           | log₁₀(speedup) · PSNR (MSE-only)           |
+| `clamped_speedup_log_error`  | max(speedup − 1, 0) · (−log₁₀ error)       |
+| `speedup_minus1_log_error`   | (speedup − 1) · (−log₁₀ error)             |
+| `additive`                   | speedup − k · error                        |
+
+`formula.k` (default `50.0`) is consumed only by `log_speedup_scaled` and
+`additive`.
+
+Multi-objective mode does **not** scalarise — Ax sees raw `error` (minimise)
+and `speedup` (maximise) directly, and returns a Pareto frontier.
+
+#### hpo.constraints
+
+Outcome and parameter constraints (Ax-only). Both lists are simple strings
+parsed by the pipeline before being handed to Ax verbatim.
+
+```jsonc
+"constraints": {
+  "outcome":   ["speedup >= 1.0", "error <= 0.05"],
+  "parameter": ["lut_res_x + lut_res_y <= 256"]
 }
 ```
 
-The W&B sweep metric is **derived automatically** from `optimization.objective`
-(see below) — the `metric` key inside `sweep` is ignored at runtime.
+- **Outcome**: `"<metric> <op> <number>"` where `<metric>` is `error` or
+  `speedup` and `<op>` ∈ `<=, >=, <, >, ==`. Trials whose outputs violate
+  the constraint are still recorded but excluded from the feasible best /
+  Pareto frontier.
+- **Parameter**: linear inequality in declared parameter names, e.g.
+  `"a + b <= 100"`. Non-linear forms (`x * y`, division, exponents) are
+  rejected.
 
-Optional: set `"sweep_id": "<id>"` to attach to a sweep created
-elsewhere instead of creating a new one. `early_terminate` is forwarded
-verbatim if present.
+#### hpo.wandb
 
-**Fixed-parameter runs**: if `parameters` is omitted or set to `{}`, the
-pipeline skips W&B sweeps entirely and runs `count` independent trials
-(default `count: 1`) using the `model_defaults` hyperparameters. All
-trials are grouped together in the W&B UI under the run-folder name, making
-it easy to average results across seeds. The output folder structure is
-identical to a normal sweep run; `sweep/sweep_id.txt` is not written.
+| Key                | Type   | Default | Notes |
+|--------------------|--------|---------|-------|
+| `sweep_id`         | string | `null`  | Attach to an existing W&B sweep instead of creating one. |
+| `early_terminate`  | object | `null`  | Forwarded verbatim to `wandb.sweep` (e.g. Hyperband). |
 
-#### model_defaults
+#### hpo.ax
 
-| Key                         | Type    | Default          | Notes                                                  |
-|-----------------------------|---------|------------------|--------------------------------------------------------|
-| `dtype`                     | string  | `"float16"`      | `train_model` currently only supports `float16`        |
-| `hidden_layers`             | int     | `1`              |                                                        |
-| `hidden_width`              | int     | `32`             |                                                        |
-| `hidden_act` / `output_act` | string  | `leaky_relu` / `none` | `none`, `linear`, `relu`, `leaky_relu`, `sigmoid`, `tanh` |
-| `frequency_encoding_freqs`  | int     | `0`              | `0` disables the encoding                              |
-| `learning_rate`             | float   | `5e-4`           |                                                        |
-| `grad_scale`                | float   | `128.0`          |                                                        |
-| `batch_size`                | int     | `4096`           |                                                        |
-| `max_iterations`            | int     | `3_000_000`      |                                                        |
-| `early_stopping`            | object  | `{18, 1e-7}`     | `patience`, `min_delta`                                |
-| `loss`                      | string  | `"L2Relative"`   | Slang loss name — becomes `rtxns::mlp::<loss><float, fan_out>`. Valid values: `L1`, `L1Relative`, `MAPE`, `SMAPE`, `L2`, `L2Relative`. Can be included in `sweep.parameters` to search over losses. |
-| `shuffle_training_samples`  | bool    | `true`           | Shuffle sample order each epoch; set to `false` for deterministic passes |
+Reserved for Ax-specific configuration. Currently:
 
-#### lut_defaults
+| Key            | Type   | Default | Notes |
+|----------------|--------|---------|-------|
+| `parallelism`  | int    | `1`     | Reserved (the runner currently issues one trial at a time). |
 
-Used when `backend` is `"lut"`.  Like `model_defaults`, any key can also
-appear in `sweep.parameters` to search over it (e.g. sweep over
-`resolution`).
+Future fields will let you select an Ax surrogate (GP, RF, ...) and
+acquisition function (qNEHVI, qNEI, ...). Today the defaults
+(`configure_optimization` with no model override) are used.
 
-| Key                 | Type              | Default       | Notes                                                                 |
-|---------------------|-------------------|---------------|-----------------------------------------------------------------------|
-| `resolution`        | int \| int[]      | `16`          | Grid resolution per dimension. A single int is broadcast to all dims. A list must have one entry per input dimension. |
-| `sampling`          | string            | `"linear"`    | Lookup mode at inference time. `"linear"` selects `LerpBufferLUT` (multilinear interpolation, 2^IN buffer reads, clamp-to-edge). `"nn"` selects `BufferLUT` (single nearest-cell read). |
-| `filling_strategy`  | string            | `"grid"`      | How to populate the LUT cells. Currently only `"grid"` is supported — it dispatches the auto-generated fill shader on the GPU in batches, one thread per cell. `"nn_dataset"` is reserved but temporarily unavailable; setting it fails the trial with a clean error. |
-| `domain`            | `[[lo,hi],…]`     | `null`        | Optional per-dimension domain override. When absent the domain is computed as the per-dimension min/max of the training data. A list of `[lo, hi]` pairs, one per input dimension. |
-| `max_size_bytes`    | int               | `2147483648`  | Hard upper bound (in bytes) on `n_cells * output_dim * 4`. A trial whose LUT would exceed this is failed **before** any GPU allocation and the offending size is logged. Default is 2 GiB; raise it if you know what you're doing. |
-| `fill_batch_size`   | int               | `1048576`     | Number of cells dispatched per fill command. The shader runs `thread_id + offset` indexing so multiple batches are recorded into a single command encoder. Lower this if very high-dimensional LUTs cause GPU TDR / timeouts. |
+### logging
 
-**Example — sweep over resolution:**
+W&B is the **logger** — even when Ax drives the optimisation, every trial
+opens a fresh W&B run so the dashboard, sync, and visualization stack work
+uniformly. The optimizer choice (`hpo.optimizer`) is orthogonal.
 
-```json
-"optimization": {
-  "backend": "lut",
-  "sweep": {
-    "method": "grid",
-    "parameters": {
-      "resolution": { "values": [8, 16, 32, 64] }
-    },
-    "count": 4
-  },
-  "lut_defaults": {
-    "sampling": "linear",
-    "filling_strategy": "grid"
+```jsonc
+"logging": {
+  "wandb": {
+    "project": "ma-lsfss",
+    "entity":  null,
+    "tags":    ["pipeline", "mlp"],
+    "mode":    "online"     // "online" | "offline" | "disabled"
   }
 }
 ```
 
-**Output artefacts** (per trial, inside `sweep/trials/<trial_id>/`):
-
-| File                              | Contents                                               |
-|-----------------------------------|--------------------------------------------------------|
-| `hparams.json`                    | Resolved `resolution`, `resolutions`, `sampling`, `filling_strategy`, `domain`, `size_bytes`, `max_size_bytes`, `fill_batch_size` |
-| `lut.npz`                         | `FillableBufferLUT` payload: cell data + geometry (`resolutions`, `output_dim`, `dtype`) + the per-dim `Mapping` (`scale`, `offset`, `clamp_enabled`) used to convert world coords to `[0,1]^IN`. Loaded by `FillableBufferLUT.load(device, path)`. |
-| `reference.png` / `inference.png` | Still-frame renders (if enabled in `evaluation`)       |
-| `eval_report.json`                | Full evaluation metrics                                |
-
-**LUT-specific W&B summary keys** (in addition to the usual `eval/…` and `perf/…` keys): `lut/n_cells`, `lut/size_bytes`, `lut/size_mib`, `lut/sampling`, `lut/resolutions`, `lut/dtype`, `lut/fill_duration_s`, `lut/npz_path`. The size keys are logged **before** the buffer is allocated, so failed-due-to-`max_size_bytes` trials still record what was attempted.
-
-#### objective
-
-Controls what the W&B Bayesian sweep optimises. The pipeline auto-derives
-the sweep metric from `name` — no need to set `sweep.metric` manually.
-
-| Key    | Type   | Default        | Notes |
-|--------|--------|----------------|-------|
-| `name` | string | `"neg_mean"`   | Objective identifier (see table below) |
-| `k`    | float  | `50.0`         | Scale factor used only by `log_speedup_scaled` |
-
-All log-based formulas use **log₁₀**. Everything is **maximised**.
-
-| `name`                       | Formula                                    | W&B metric logged |
-|------------------------------|--------------------------------------------|-------------------|
-| `neg_mean`                   | -MSE (default)                             | `eval/objective/neg_mean` |
-| `speedup_only`               | speedup                                    | `eval/objective/speedup_only` |
-| `speedup_over_error`         | speedup / mse                              | `eval/objective/speedup_over_error` |
-| `speedup_log_error`          | speedup · (−log₁₀ mse)                    | `eval/objective/speedup_log_error` |
-| `log_speedup_scaled`         | log₁₀(speedup) / (1 + k · mse)            | `eval/objective/log_speedup_scaled` |
-| `log_speedup_psnr`           | log₁₀(speedup) · PSNR                     | `eval/objective/log_speedup_psnr` |
-| `clamped_speedup_log_error`  | max(speedup − 1, 0) · (−log₁₀ mse)        | `eval/objective/clamped_speedup_log_error` |
-| `speedup_minus1_log_error`   | (speedup − 1) · (−log₁₀ mse)              | `eval/objective/speedup_minus1_log_error` |
-
-The following metrics are always logged to W&B regardless of objective:
-`eval/mse_mean`, `eval/mse_std`, `eval/mse_min`, `eval/mse_max`,
-`eval/psnr`, `eval/log_mse`, `eval/speedup_ratio`.
-
-**Example — optimise for speed/quality trade-off:**
-
-```json
-"optimization": {
-  "backend": "mlp",
-  "objective": {
-    "name": "log_speedup_scaled",
-    "k": 30.0
-  },
-  "sweep": { ... }
-}
-```
+For Ax-driven runs, all trials share a synthesised W&B group
+`ax_<run-id>` so they cluster together in the W&B UI. The
+`paths.sweep_id_file` (`sweep/sweep_id.txt`) holds either the real W&B
+sweep id (W&B mode) or the synthesised `ax-<run-id>` token (Ax mode);
+`summary.json` also records `optimizer: "wandb" | "ax"`.
 
 ### evaluation
 
-| Key                     | Type    | Default     | Notes                              |
-|-------------------------|---------|-------------|------------------------------------|
-| `num_frames`            | int     | `100`       | Frames sampled during evaluation   |
-| `time_interval`         | `[f,f]` | `[0,0]`     | iTime range for evaluation         |
-| `metric`                | string  | `"mse_gpu"` | `mse_gpu` or `mse_cpu`             |
-| `save_reference_image`  | bool    | `true`      | Save `reference.png` per trial     |
-| `save_inference_image`  | bool    | `true`      | Save `inference.png` per trial     |
-| `random_seed`           | int     | `23`        |                                    |
-| `warmup_frames`         | int     | `50`        | Frames rendered (both renderers) before timing starts, to stabilise GPU clock |
+| Key                       | Type     | Default     | Notes |
+|---------------------------|----------|-------------|-------|
+| `trajectory`              | object   | linear time | Replay trajectory (see source). |
+| `metric`                  | string   | `"mse_gpu"` | `mse_gpu`, `mse_cpu`, `flip_gpu`, `flip_cpu`. |
+| `correctness_resolution`  | `[w, h]` | render res  | Higher-res renders for correctness measurement. |
+| `image_trajectory_point`  | float    | `0.0`       | `[0,1]` → still-image frame index. |
+| `save_reference_image`    | bool     | `true`      | Save `reference.exr` per trial. |
+| `save_inference_image`    | bool     | `true`      | Save `inference.exr` per trial. |
+| `warmup_per_step`         | int      | `10`        | Discarded renders before timing each step. |
+| `measurement_frames`      | int      | `50`        | Timed renders per step. |
+
+## Experiment inheritance
+
+A folder of configs may include `*.experiment.json` parent files. Children
+reference their parent via `"experiment": "<key>"` and a deep-merge applies
+the child over the parent (dict values recurse, lists/scalars/`null`
+replace wholesale). See `src/pipeline/experiments.py` for the resolver.
+
+The `configs/dataset/`, `configs/objectives/`, and `configs/examples/`
+suites all use this pattern: each parent contains the full schema; the
+children only set their distinguishing knobs (e.g. `objective.formula.name`,
+`dataset.train_samples`).
 
 ## Output layout
 
-When **more than one run** is dispatched (list or auto `target_function`, or
-a directory of configs), the pipeline creates an additional **suite folder**
-alongside the individual run folders:
+When more than one run is dispatched (list/auto `target_function`, or a
+directory of configs), the pipeline creates an additional suite folder
+alongside the individual run folders.
 
 ```
-output/suite_<YYYY-MM-DD_HHMMSS>/
-├── suite.log              # plain-text record of every run start/outcome
-├── suite_summary.json     # structured JSON: planned runs, outcomes, and
-│                          #   (auto/list mode) full per-function analysis
-└── configs/               # verbatim copies of all input configs
-```
-
-`suite_summary.json` includes a `function_analyses` section for list and
-auto modes. Each function entry records whether it was suitable for a
-surrogate, the rejection reason if not, and the `run_id` / status of the
-run that was created for it.
-
-```
-output/<shader-id>_<YYYY-MM-DD_HHMMSS>/
-├── run.log                     # full Logger output (file mirror of console)
-├── config.json                 # verbatim copy of the input config
-├── resolved_config.json        # config after defaults are applied (+ evaluation.trajectory_samples)
-├── trajectory.json             # fully resolved evaluation trajectory samples
+output/runs/<shader-id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/
+├── run.log                     # full Logger output
+├── config.json                 # verbatim input
+├── resolved_config.json        # after defaults
+├── trajectory.json             # resolved evaluation trajectory samples
 ├── shaders/
-│   ├── <id>_collect.slang                    # data-collection variant (used by stage 5)
+│   ├── <id>_collect.slang                    # data-collection variant
 │   ├── <id>_infer.slang                      # MLP base inference template
-│   ├── <id>_infer_<trial_id>.slang           # MLP per-trial shader (defines inlined)
-│   ├── <id>_lut_fill.slang                                  # LUT GPU-fill shader (one per run; uses FillableBufferLUT + Mapping; lut backend only)
-│   └── <id>_lut_infer_<sampling>_<trial_id>.slang           # LUT per-trial inference shader (concrete BufferLUT or LerpBufferLUT baked in)
+│   ├── <id>_infer_<trial_id>.slang           # MLP per-trial shader
+│   ├── <id>_lut_fill.slang                                  # LUT GPU-fill shader
+│   └── <id>_lut_infer_<sampling>_<trial_id>.slang           # LUT per-trial inference shader
 ├── dataset/
-│   ├── dataset.npz             # train + validation as float arrays
-│   └── stats.json              # per-column min/mean/max + collection stats
+│   ├── dataset.npz             # train + validation arrays
+│   └── stats.json              # per-column min/mean/max
 ├── sweep/
-│   ├── sweep_id.txt            # to re-attach with --sweep_id later
+│   ├── sweep_id.txt            # W&B sweep id  OR  "ax-<run-id>"
+│   ├── trials.json             # per-trial outcomes (status, metrics)
+│   ├── best.json               # best (or representative) trial — Ax only
+│   ├── pareto_frontier.json    # Ax multi-objective only
+│   ├── pareto_trials.json      # Ax multi-objective only — local mirror
 │   └── trials/
-│       └── trial_<wandb_run_id>/
+│       └── trial_<trial_id>/   # trial_id is wandb.run.id (W&B) or trial_NNNN (Ax)
 │           ├── hparams.json
 │           ├── weights.json                    # MLP: serialised weights
-│           ├── model_initializer_autogen.h     # MLP: defines for this trial (debugging)
-│           ├── lut.npz                         # LUT: data + geometry + Mapping (load with FillableBufferLUT.load)
-│           ├── reference.png   # if eval.save_reference_image
-│           ├── inference.png   # if eval.save_inference_image
+│           ├── model_initializer_autogen.h     # MLP: defines for this trial
+│           ├── lut.npz                         # LUT: data + geometry + Mapping
+│           ├── reference.exr
+│           ├── inference.exr
+│           ├── error_map.exr                   # FLIP only
 │           ├── eval_report.json
-│           └── error.txt       # only if the trial failed
-└── summary.json                # per-trial outcomes + best result
+│           └── error.txt                       # only on trial failure
+└── summary.json                # run-level summary (backend, optimizer, trials)
 ```
 
-Each trial folder is named after its W&B run id, so `ls
-sweep/trials/` lines up 1:1 with the run list in the W&B UI.
+Per-trial directories are named after the trial id — `trial_<wandb-run-id>`
+for W&B-driven trials, `trial_<NNNN>` for Ax-driven trials. The mapping
+between trial ids and W&B run ids (in the Ax case) is implicit through
+the per-trial wandb runs all sharing the synthesised group label
+`ax_<run-id>`.
 
 ## Replay Trial Videos
 
-Render a persisted trial along the evaluation trajectory. By default the
-replay resolution uses `evaluation.correctness_resolution` from the run's
-`resolved_config.json`; override either dimension with CLI flags if you want a
-different video size.
+Render a persisted trial along the evaluation trajectory.
 
 ```bash
-uv run visualization/render_video.py output/<run-id>
+uv run visualization/render_video.py output/runs/<run-id>
 ```
 
-Optional flags:
-
-```bash
-uv run visualization/render_video.py output/<run-id> --trial-id <trial-id> --fps 15 --width 1024 --height 1024
-```
-
+Optional flags: `--trial-id <id>`, `--fps 15`, `--width 1024`, `--height 1024`.
 Video output defaults to `<run>/generated/video.mp4` (H.264 via `libx264`).
-The replay renders a 3-panel comparison in this order: reference, inference,
-and an error heatmap. The error panel currently supports squared and absolute
-error, and its transform is implemented as a small pluggable pipeline so flip
-or other modes can be added later.
 
-The replay loads the canonical shader config from `slangtoys/<shader-id>/shader.json`,
-so canonical rendering is available for future side-by-side and error-video tooling.
-
-## Adding a new surrogate backend
+## Adding a new model backend
 
 1. Create `src/pipeline/<name>_stage.py` exporting a class that
-   implements the `SurrogateStage` Protocol from
+   implements the `ModelStage` Protocol from
    [`src/pipeline/surrogate.py`](../src/pipeline/surrogate.py):
 
    ```python
    class MyBackend:
        name = "my-backend"
 
-       def optimize(self, ctx: SurrogateContext) -> SurrogateResult: ...
+       def optimize(self, ctx: ModelContext) -> HpoResult:
+           ...
    ```
+
+   Inside `optimize`, build an `HpoSpec` from `ctx.config.hpo` and call
+   `pipeline.hpo.run_hpo(spec=..., ctx=..., trial_fn=..., backend_name=self.name)`.
+   The runner owns the trial loop, W&B logging, and Ax/W&B selection;
+   your `trial_fn` only does the model-specific build/train/evaluate work.
 
 2. Register it inside `surrogate._bootstrap()`:
 
@@ -334,31 +396,20 @@ so canonical rendering is available for future side-by-side and error-video tool
 
 3. Use the shared `evaluation_stage.run_evaluation(...)` helper to
    evaluate each candidate. It handles renderer construction, metric
-   resolution, image dumps and the eval report. Backends only supply
-   the `attach_inference(renderer)` callback.
+   resolution, image dumps and the eval report.
 
-The `SurrogateContext` already exposes the dataset payload, the device,
-the run paths, the shader config and the inference shader path — most
-backends should not need anything else from the orchestrator.
+The `ModelContext` exposes the dataset payload, device, run paths,
+shader config, target info, evaluation trajectory, and the per-run
+inference shader path. The per-trial `TrialContext` additionally carries
+the active wandb run.
 
-### Adding A New Backend To Video Replay
+### Adding a new backend to video replay
 
 Video replay uses a separate loader registry in `src/visualization/surrogates.py`.
-To support a new backend:
-
-1. Implement `LoadedSurrogate.attach(renderer)` for the backend artifact.
-2. Add a loader function that reads trial files and returns that object.
-3. Register it with:
 
 ```python
 register_surrogate_loader("my-backend", _load_my_backend)
 ```
-
-No CLI changes are required once the loader is registered.
-
-The frame compositor itself lives in `src/renderer/VideoRenderer.py` so future
-replay modes can reuse the same rendering and encoding utilities outside the
-CLI.
 
 ## Reproducibility
 
@@ -367,19 +418,50 @@ CLI.
 - The dataset is dumped to `dataset.npz` regardless of whether it was
   freshly collected or loaded; downstream re-runs can reuse it via
   `dataset_path`.
-- Every trial captures its hyperparameters, weights, generated header
-  and eval report.
-- `summary.json` lists every trial with its status, error metric and
-  trial directory, so failed trials remain visible.
+- Every trial captures its hyperparameters, weights/LUT data, generated
+  header (MLP) and eval report.
+- `summary.json` lists every trial with its status and metrics so failed
+  trials remain visible. The top-level `optimizer` field disambiguates
+  W&B-driven from Ax-driven runs.
 
 ## Error handling
 
 - Pre-flight failures (missing files, invalid config, target function
-  not found, target not float-only) abort with exit code 2 *before* any
+  not found, target not float-only) abort with exit code 2 before any
   output is written.
 - Trial-level failures (compile errors, OOM, training failures) are
   caught at the trial boundary, logged with category
   `LogCategory.COMPILATION`, marked in the W&B run summary and recorded
-  in `summary.json` — the sweep continues to the next sample.
+  in `summary.json`. The HPO loop continues:
+  - W&B: the trial is marked `status: failed` and the sweep continues.
+  - Ax: `client.mark_trial_failed(...)` is called and the GP avoids the
+    failure region for future suggestions.
 - `Ctrl-C` aborts cleanly with exit code 130 and still writes
   `summary.json`.
+
+## Migration from the legacy `optimization` schema
+
+The previous schema lived under a single `optimization` block. The
+mapping to the new schema is:
+
+| Legacy key                            | New key                            |
+|---------------------------------------|------------------------------------|
+| `optimization.backend`                | `model.type`                       |
+| `optimization.model_defaults.*`       | `model.mlp.*`                      |
+| `optimization.lut_defaults.*`         | `model.lut.*`                      |
+| `optimization.wandb.*`                | `logging.wandb.*`                  |
+| `optimization.sweep.method`           | `hpo.strategy`                     |
+| `optimization.sweep.count`            | `hpo.trials`                       |
+| `optimization.sweep.parameters`       | `hpo.parameters` (typed list, not dict) |
+| `optimization.sweep.sweep_id`         | `hpo.wandb.sweep_id`               |
+| `optimization.sweep.early_terminate`  | `hpo.wandb.early_terminate`        |
+| `optimization.objective.{name,k}`     | `hpo.objective.formula.{name,k}`   |
+| (none)                                | `hpo.optimizer` — `"wandb"` or `"ax"` |
+| (none)                                | `hpo.objective.mode` — `"single"` or `"multi"` |
+| (none)                                | `hpo.constraints.{outcome,parameter}` |
+
+W&B sweep parameter dicts (`{values: [...]}` / `{min, max}`) must be
+converted to the typed list form (`{name, type, choices | bounds, scaling, ordered}`).
+The objective name aliases `mse_mean` and `neg_mse` continue to resolve
+to `neg_error` for read-only compatibility with old `resolved_config.json`
+files.

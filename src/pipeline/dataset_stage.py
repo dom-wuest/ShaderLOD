@@ -226,7 +226,7 @@ def _collect_fresh_dataset(
         log_dataset_artifact=False,  # we save locally, not to W&B
     )
 
-    wandb_cfg = pipeline_config.optimization.wandb
+    wandb_cfg = pipeline_config.logging.wandb
     run_name = f"{paths.run_id}_dataset"
 
     logger.info(

@@ -11,23 +11,29 @@
     "random_seed": 7,
     "time_interval": [38.0, 38.0]
   },
-  "optimization": {
-    "backend": "lut",
+  "model": {
+    "type": "lut",
+    "lut": {
+      "resolution": 64,
+      "sampling": "linear",
+      "filling_strategy": "grid"
+    }
+  },
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "grid",
+    "trials": 1,
+    "parameters": [],
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "neg_error" }
+    }
+  },
+  "logging": {
     "wandb": {
       "project": "ma-lsfss",
       "tags": ["pipeline", "lut", "fixed"],
       "mode": "online"
-    },
-    "objective": { "name": "neg_mse" },
-    "sweep": {
-      "method": "grid",
-      "parameters": {},
-      "count": 1
-    },
-    "lut_defaults": {
-      "resolution": 64,
-      "sampling": "linear",
-      "filling_strategy": "grid"
     }
   },
   "evaluation": {

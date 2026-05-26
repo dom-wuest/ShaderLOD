@@ -1,0 +1,25 @@
+{
+  "name": "Ax Bayes — Multi-Objective + Constraint",
+  "experiment": "examples",
+  "logging": {
+    "wandb": { "tags": ["examples", "ax", "bayes", "multi"] }
+  },
+  "hpo": {
+    "optimizer": "ax",
+    "strategy": "bayes",
+    "trials": 5,
+    "parameters": [
+      { "name": "hidden_layers", "type": "int", "choices": [1, 2, 3, 4] },
+      { "name": "hidden_width",  "type": "int", "choices": [16, 32, 48, 64] },
+      { "name": "learning_rate", "type": "float", "bounds": [1e-4, 1e-2], "scaling": "log" },
+      { "name": "frequency_encoding_freqs", "type": "int", "choices": [0, 2, 4, 6] },
+      { "name": "loss", "type": "categorical",
+        "choices": ["L1", "L2", "L2Relative", "MAPE"], "ordered": false }
+    ],
+    "objective": { "mode": "multi" },
+    "constraints": {
+      "outcome": ["speedup >= 1.0"]
+    },
+    "ax": { "parallelism": 1 }
+  }
+}

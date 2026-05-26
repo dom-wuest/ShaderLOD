@@ -1,0 +1,56 @@
+{
+  "name": "HPO Schema Examples",
+  "description": "Reference configs demonstrating each HPO mode (W&B/Ax, single/multi-objective, constrained). Each child only sets the hpo block; everything else is inherited from this parent. Trial counts are kept small (5) so the children double as smoke tests — bump hpo.trials for real experiments.",
+  "shader_id": "Xds3zN",
+  "target_function": "sdSphere",
+  "transitive_globals": false,
+  "render": { "width": 256, "height": 256 },
+  "dataset": {
+    "train_samples": 100000,
+    "validation_samples": 5000,
+    "max_collection_renders": 64,
+    "buffer_dtype": "float32",
+    "random_seed": 7,
+    "time_interval": [38.0, 38.0]
+  },
+  "model": {
+    "type": "mlp",
+    "mlp": {
+      "dtype": "float16",
+      "hidden_layers": 1,
+      "hidden_width": 32,
+      "hidden_act": "leaky_relu",
+      "output_act": "none",
+      "frequency_encoding_freqs": 0,
+      "learning_rate": 5e-4,
+      "grad_scale": 128.0,
+      "batch_size": 4096,
+      "max_iterations": 5000,
+      "early_stopping": { "patience": 5, "min_delta": 1e-7 },
+      "loss": "L2"
+    }
+  },
+  "logging": {
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["examples"],
+      "mode": "online"
+    }
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 10,
+      "time_interval": [35.0, 42.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "mse_gpu",
+    "correctness_resolution": [256, 256],
+    "image_trajectory_point": 0.5,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "warmup_per_step": 5,
+    "measurement_frames": 20
+  }
+}

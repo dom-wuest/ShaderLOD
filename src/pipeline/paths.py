@@ -66,8 +66,19 @@ class RunPaths:
     def sweep_id_file(self) -> Path:
         return self.sweep / "sweep_id.txt"
 
-    def trial_dir(self, wandb_run_id: str) -> Path:
-        return self.trials / f"trial_{wandb_run_id}"
+    @property
+    def pareto_file(self) -> Path:
+        return self.sweep / "pareto_frontier.json"
+
+    @property
+    def best_file(self) -> Path:
+        return self.sweep / "best.json"
+
+    def trial_dir(self, trial_id: str) -> Path:
+        # Trial IDs from Ax already include the "trial_" prefix
+        # (e.g. "trial_0001"); avoid double-prefixing.
+        name = trial_id if trial_id.startswith("trial_") else f"trial_{trial_id}"
+        return self.trials / name
 
     def ensure(self) -> None:
         self.root.mkdir(parents=True, exist_ok=False)

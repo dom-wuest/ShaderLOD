@@ -1,9 +1,9 @@
-"""Tests for the pipeline's metric/objective configuration glue.
+"""Tests for the pipeline's metric/objective configuration glue (new schema).
 
 Covers:
 - FLIP metric strings parse through EvaluationConfig.
 - PSNR-based objectives reject non-MSE metrics at config time.
-- Legacy `mse_mean` / `neg_mse` aliases still resolve.
+- Legacy `mse_mean` / `neg_mse` aliases still resolve (read-only back-compat).
 - Generic `error_*` fields on EvaluationResult.
 """
 
@@ -25,12 +25,27 @@ from training_loop.evaluation import EvaluationResult
 
 
 def _base_config(**overrides) -> dict:
-    cfg = {
+    cfg: dict = {
         "shader_id": "demo",
         "target_function": "f",
-        "optimization": {"backend": "mlp"},
+        "model": {"type": "mlp"},
+        "hpo": {
+            "optimizer": "wandb",
+            "strategy": "bayes",
+            "trials": 1,
+            "parameters": [],
+            "objective": {
+                "mode": "single",
+                "formula": {"name": "neg_error"},
+            },
+        },
     }
-    cfg.update(overrides)
+    # Shallow-merge: overrides at top level replace; "hpo" overrides merge one level deep.
+    for k, v in overrides.items():
+        if k == "hpo" and isinstance(v, dict):
+            cfg["hpo"].update(v)
+        else:
+            cfg[k] = v
     return cfg
 
 
@@ -56,9 +71,11 @@ def test_psnr_objective_rejects_flip_metric() -> None:
         parse_config(
             _base_config(
                 evaluation={"metric": "flip_gpu"},
-                optimization={
-                    "backend": "mlp",
-                    "objective": {"name": "log_speedup_psnr"},
+                hpo={
+                    "objective": {
+                        "mode": "single",
+                        "formula": {"name": "log_speedup_psnr"},
+                    }
                 },
             )
         )
@@ -68,24 +85,26 @@ def test_psnr_objective_accepts_mse_metric() -> None:
     cfg = parse_config(
         _base_config(
             evaluation={"metric": "mse_gpu"},
-            optimization={
-                "backend": "mlp",
-                "objective": {"name": "log_speedup_psnr"},
+            hpo={
+                "objective": {
+                    "mode": "single",
+                    "formula": {"name": "log_speedup_psnr"},
+                }
             },
         )
     )
-    assert cfg.optimization.objective.name == "log_speedup_psnr"
+    assert cfg.hpo.objective.formula_name == "log_speedup_psnr"
 
 
 def test_legacy_objective_aliases_resolve() -> None:
-    """Old configs referencing `neg_mse` or `mse_mean` keep working."""
+    """Old objective names (`neg_mse`, `mse_mean`) keep working in configs."""
     cfg = parse_config(
-        _base_config(optimization={"backend": "mlp", "objective": {"name": "neg_mse"}})
+        _base_config(
+            hpo={"objective": {"mode": "single", "formula": {"name": "neg_mse"}}}
+        )
     )
-    assert (
-        cfg.optimization.objective.name == "neg_mse"
-    )  # config keeps the input verbatim
-    obj = build_objective(cfg.optimization.objective.name)
+    assert cfg.hpo.objective.formula_name == "neg_mse"
+    obj = build_objective(cfg.hpo.objective.formula_name)
     assert obj.name == "neg_error"
     assert obj.evaluate(0.5, 2.0) == pytest.approx(-0.5)
 
@@ -96,7 +115,6 @@ def test_evaluation_result_uses_error_fields() -> None:
     assert "error_std" in field_names
     assert "error_min" in field_names
     assert "error_max" in field_names
-    # The legacy names must not exist anymore (the rename is hard).
     assert "mse_mean" not in field_names
     assert "mse_std" not in field_names
 

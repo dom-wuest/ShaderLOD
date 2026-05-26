@@ -27,6 +27,7 @@ import copy
 import json
 import shutil
 import sys
+import tempfile
 import gc
 import time
 import traceback
@@ -44,11 +45,18 @@ from shader_parsing.types import FLOAT_TYPES, FunctionInfo
 from .config import PipelineConfig, dump_config, load_config
 from .dataset_stage import DatasetPayload, prepare_dataset
 from .errors import PipelineError
-from .experiments import ExperimentDef, ResolvedRun, resolve_all
+from .experiments import (
+    ExperimentDef,
+    ResolvedRun,
+    discover_suite,
+    resolve_all,
+    resolve_run,
+)
 from .paths import RunPaths, SuitePaths, build_run_paths, build_suite_paths
 from .runtime import build_device, log, parse_log_level, setup_logging
 from .shader_check import validate_shader_assets
-from .surrogate import SurrogateContext, SurrogateResult, _bootstrap, get_backend
+from .hpo import HpoResult
+from .surrogate import ModelContext, _bootstrap, get_backend
 from .trajectory import build_trajectory
 
 try:
@@ -342,7 +350,7 @@ def _write_summary(
     paths: RunPaths,
     config: PipelineConfig,
     dataset: DatasetPayload | None,
-    result: SurrogateResult | None,
+    result: HpoResult | None,
     error: str | None,
     total_duration_s: float,
     suite_id: str | None = None,
@@ -353,7 +361,8 @@ def _write_summary(
         "experiment": config.experiment,
         "shader_id": config.shader_id,
         "target_function": config.target_function,
-        "backend": config.optimization.backend,
+        "backend": config.model.type,
+        "optimizer": config.hpo.optimizer,
         "total_duration_s": total_duration_s,
         "error": error,
         "suite_id": suite_id,
@@ -371,9 +380,11 @@ def _write_summary(
     if result is not None:
         summary["sweep"] = {
             "duration_s": result.total_duration_s,
+            "optimizer": result.optimizer,
             "num_trials": len(result.trials),
             "num_succeeded": sum(1 for t in result.trials if t.status == "succeeded"),
             "best_trial_id": result.best_trial_id,
+            "pareto_trial_ids": result.pareto_trial_ids,
             "trials": [asdict(t) for t in result.trials],
         }
     paths.summary.write_text(
@@ -393,7 +404,7 @@ def _persist_evaluation_trajectory(
 
 def _apply_cli_overrides(config: PipelineConfig, args: argparse.Namespace) -> None:
     if args.no_wandb:
-        config.optimization.wandb.mode = "offline"
+        config.logging.wandb.mode = "offline"
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +449,7 @@ def _run_single_target(
 
     pipeline_start = time.time()
     dataset_payload: DatasetPayload | None = None
-    surrogate_result: SurrogateResult | None = None
+    surrogate_result: HpoResult | None = None
     error: str | None = None
     exit_code = 0
     interrupted = False
@@ -496,8 +507,8 @@ def _run_single_target(
 
         # Phase 8: surrogate optimisation.
         _bootstrap()
-        backend = get_backend(config.optimization.backend)
-        ctx = SurrogateContext(
+        backend = get_backend(config.model.type)
+        ctx = ModelContext(
             config=config,
             paths=paths,
             device=device,
@@ -1308,7 +1319,28 @@ def run_pipeline(argv: list[str] | None = None) -> int:
             experiments=experiments,
         )
     else:
-        exit_code = _run_suite([args.config], args, orchestrator, shader_orchestrator)
+        config_path = args.config
+        try:
+            experiments, _ = discover_suite(config_path.parent)
+            resolved = resolve_run(config_path, experiments)
+        except PipelineError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if resolved.experiment is not None:
+            # Materialise the merged config so _run_single_target's
+            # config_copy reflects the fully-resolved input.
+            args.output_root.mkdir(parents=True, exist_ok=True)
+            tmp_dir = Path(
+                tempfile.mkdtemp(prefix="resolved_", dir=str(args.output_root))
+            )
+            config_path = tmp_dir / args.config.name
+            config_path.write_text(
+                json.dumps(resolved.merged, indent=2, default=str),
+                encoding="utf-8",
+            )
+
+        exit_code = _run_suite([config_path], args, orchestrator, shader_orchestrator)
 
     if orchestrator is not None:
         print("[sync] Waiting for uploads to finish…")

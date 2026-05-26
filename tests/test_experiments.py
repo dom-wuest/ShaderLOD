@@ -24,30 +24,35 @@ def _write(path: Path, payload: dict) -> None:
 def test_deep_merge_replaces_lists_and_recurses_into_dicts() -> None:
     parent = {
         "shader_id": "X",
-        "optimization": {
-            "wandb": {"project": "p", "tags": ["a", "b"]},
-            "model_defaults": {"hidden_width": 32, "loss": "L2Relative"},
-        },
+        "model": {"mlp": {"hidden_width": 32, "loss": "L2Relative"}},
+        "logging": {"wandb": {"project": "p", "tags": ["a", "b"]}},
     }
     child = {
         "name": "run-1",
-        "optimization": {"model_defaults": {"hidden_width": 64}},
+        "model": {"mlp": {"hidden_width": 64}},
     }
 
     merged = deep_merge(parent, child)
 
     # Child overrides
     assert merged["name"] == "run-1"
-    assert merged["optimization"]["model_defaults"]["hidden_width"] == 64
+    assert merged["model"]["mlp"]["hidden_width"] == 64
     # Parent fields preserved through deep-merge
-    assert merged["optimization"]["model_defaults"]["loss"] == "L2Relative"
-    assert merged["optimization"]["wandb"]["tags"] == ["a", "b"]
+    assert merged["model"]["mlp"]["loss"] == "L2Relative"
+    assert merged["logging"]["wandb"]["tags"] == ["a", "b"]
     # Inputs untouched
-    assert parent["optimization"]["model_defaults"]["hidden_width"] == 32
+    assert parent["model"]["mlp"]["hidden_width"] == 32
 
 
 def test_resolve_all_classifies_files_and_merges(tmp_path: Path) -> None:
     folder = tmp_path / "suite"
+    parent_hpo = {
+        "optimizer": "wandb",
+        "strategy": "bayes",
+        "trials": 1,
+        "parameters": [],
+        "objective": {"mode": "single", "formula": {"name": "neg_error"}},
+    }
     _write(
         folder / "shuffle.experiment.json",
         {
@@ -55,7 +60,9 @@ def test_resolve_all_classifies_files_and_merges(tmp_path: Path) -> None:
             "description": "Compare shuffle on vs off.",
             "shader_id": "7fBSWy",
             "target_function": "mainImage",
-            "optimization": {"backend": "mlp", "wandb": {"tags": ["shuffle"]}},
+            "model": {"type": "mlp"},
+            "hpo": parent_hpo,
+            "logging": {"wandb": {"tags": ["shuffle"]}},
         },
     )
     _write(
@@ -63,7 +70,7 @@ def test_resolve_all_classifies_files_and_merges(tmp_path: Path) -> None:
         {
             "experiment": "shuffle",
             "name": "shuffle on",
-            "optimization": {"model_defaults": {"shuffle_training_samples": True}},
+            "model": {"mlp": {"shuffle_training_samples": True}},
         },
     )
     _write(
@@ -71,7 +78,7 @@ def test_resolve_all_classifies_files_and_merges(tmp_path: Path) -> None:
         {
             "experiment": "shuffle",
             "name": "shuffle off",
-            "optimization": {"model_defaults": {"shuffle_training_samples": False}},
+            "model": {"mlp": {"shuffle_training_samples": False}},
         },
     )
     _write(
@@ -79,7 +86,8 @@ def test_resolve_all_classifies_files_and_merges(tmp_path: Path) -> None:
         {
             "shader_id": "Xds3zN",
             "target_function": "mainImage",
-            "optimization": {"backend": "mlp"},
+            "model": {"type": "mlp"},
+            "hpo": parent_hpo,
         },
     )
 
@@ -98,12 +106,12 @@ def test_resolve_all_classifies_files_and_merges(tmp_path: Path) -> None:
     assert on_cfg.experiment == "shuffle"
     assert on_cfg.name == "shuffle on"
     assert on_cfg.shader_id == "7fBSWy"
-    assert on_cfg.optimization.model_defaults.shuffle_training_samples is True
+    assert on_cfg.model.mlp.shuffle_training_samples is True
     # Parent tags survive (child didn't replace them).
-    assert on_cfg.optimization.wandb.tags == ["shuffle"]
+    assert on_cfg.logging.wandb.tags == ["shuffle"]
 
     off_cfg = parse_config(by_name["off.json"].merged, source="off.json")
-    assert off_cfg.optimization.model_defaults.shuffle_training_samples is False
+    assert off_cfg.model.mlp.shuffle_training_samples is False
 
     # Standalone keeps its own shader_id and has no experiment.
     standalone_cfg = parse_config(

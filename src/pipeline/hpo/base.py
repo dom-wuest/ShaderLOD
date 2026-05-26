@@ -1,0 +1,137 @@
+"""Core types for the HPO abstraction layer.
+
+Backends (W&B, Ax) all implement :class:`OptimizerBackend`. The runner
+calls :meth:`next_trial`/:meth:`report` in a loop and threads each
+suggestion through a user-supplied trial body that does the actual
+model build / train / evaluate work.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional, Protocol
+
+if TYPE_CHECKING:  # pragma: no cover — import only for typing
+    from ..objectives import ScalarObjective
+    from .constraints import ConstraintsSpec
+    from .parameters import ParameterSpec
+
+
+# ---------------------------------------------------------------------------
+# Suggestion / outcome
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TrialSuggestion:
+    """One trial proposal from the optimizer.
+
+    ``params`` holds the raw values the backend proposed (already typed
+    correctly per :class:`ParameterSpec`). The trial body is responsible
+    for merging these over the model defaults.
+    """
+
+    trial_id: str
+    params: dict[str, Any]
+    # Optimizer-internal handle (e.g. Ax trial_index) used by the backend
+    # to correlate ``report()`` back to ``next_trial()``. Opaque to callers.
+    handle: Any = None
+
+
+@dataclass
+class TrialOutcome:
+    """Result of one trial.
+
+    On success, ``metrics`` must contain ``"error"`` and ``"speedup"``;
+    the runner adds ``"objective_score"`` for single-objective mode.
+    """
+
+    trial_id: str
+    status: str  # "succeeded" | "failed"
+    metrics: dict[str, float] = field(default_factory=dict)
+    error_message: Optional[str] = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Spec the runner hands to the backend
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class HpoSpec:
+    """All optimizer-relevant information for one HPO run.
+
+    Decoupled from :class:`PipelineConfig` so backends do not need to
+    walk the pipeline schema. Built by :func:`pipeline.hpo.runner.build_spec`.
+    """
+
+    optimizer: str  # "wandb" | "ax"
+    strategy: str  # "bayes" | "random" | "grid"
+    trials: int
+    parameters: list["ParameterSpec"]
+    # Objective mode: "single" (scalar score) or "multi" (raw error+speedup).
+    objective_mode: str
+    # When ``objective_mode == "single"``, the formula picked from
+    # :mod:`pipeline.objectives`. None for "multi".
+    objective: Optional["ScalarObjective"]
+    constraints: "ConstraintsSpec"
+    # Backend-specific knob bags. Optimizers ignore the section they don't own.
+    wandb: dict[str, Any] = field(default_factory=dict)
+    ax: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Per-trial context handed to the body
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TrialContext:
+    """Everything the trial body needs that doesn't come from the optimizer.
+
+    Built once per pipeline run and threaded through each trial; the
+    runner replaces ``wandb_run`` per trial so the body can log directly.
+    """
+
+    pipeline_cfg: Any  # PipelineConfig — typed as Any to avoid a cycle.
+    paths: Any  # RunPaths
+    device: Any
+    shader_config: Any
+    canonical_shader_path: Path
+    inference_shader_path: Path
+    shader_dir: Path
+    target_info: Any
+    dataset_payload: Any
+    evaluation_trajectory: Any
+    wandb_run: Any = None  # set per-trial by the runner
+
+
+# ---------------------------------------------------------------------------
+# Backend protocol
+# ---------------------------------------------------------------------------
+
+
+class OptimizerBackend(Protocol):
+    """Optimizer-agnostic interface used by :func:`run_hpo`."""
+
+    name: str  # "wandb" | "ax"
+
+    def initialize(self, spec: HpoSpec, ctx: TrialContext) -> None:
+        """Configure the underlying optimizer. Called once at the start."""
+
+    def next_trial(self) -> Optional[TrialSuggestion]:
+        """Return the next suggestion, or ``None`` when the budget is exhausted."""
+
+    def report(self, outcome: TrialOutcome) -> None:
+        """Hand the trial's outcome back to the optimizer."""
+
+    def best(self) -> Optional[TrialOutcome]:
+        """Return the best trial seen so far (single-obj) or representative point."""
+
+    def pareto(self) -> list[TrialOutcome]:
+        """Multi-objective only — return the Pareto frontier (else ``[]``)."""
+
+    def finalize(self) -> None:
+        """Flush any pending writes (e.g. ``pareto_frontier.json``)."""

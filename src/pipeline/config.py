@@ -1,8 +1,15 @@
 """Pipeline configuration dataclasses.
 
 The pipeline is driven by a single JSON file deserialised into
-:class:`PipelineConfig`. All sections except ``shader_id``,
-``target_function`` and ``optimization`` are optional.
+:class:`PipelineConfig`. The schema splits the old ``optimization`` block
+into three clearer sections:
+
+- ``model``    — what surrogate to build (MLP / LUT / PySR) and its defaults.
+- ``hpo``      — optimizer-agnostic hyperparameter optimisation block
+                 (parameters, objective, constraints, budget).
+- ``logging``  — where to send run logs (W&B project / entity / tags).
+
+See :doc:`docs/pipeline.md` for the field-by-field reference.
 """
 
 from __future__ import annotations
@@ -13,6 +20,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .errors import PipelineError
+from .hpo.constraints import ConstraintsSpec
+from .hpo.parameters import ParameterSpec, parse_parameters
 from .objectives import VALID_OBJECTIVE_NAMES, build_objective
 
 
@@ -28,9 +37,14 @@ VALID_METRIC_NAMES: frozenset[str] = frozenset(
     ["mse_gpu", "mse_cpu", "flip_gpu", "flip_cpu"]
 )
 
+VALID_MODEL_TYPES: frozenset[str] = frozenset(["mlp", "lut", "pysr"])
+VALID_OPTIMIZERS: frozenset[str] = frozenset(["wandb", "ax"])
+VALID_STRATEGIES: frozenset[str] = frozenset(["bayes", "random", "grid"])
+VALID_OBJECTIVE_MODES: frozenset[str] = frozenset(["single", "multi"])
+
 
 # ---------------------------------------------------------------------------
-# Section dataclasses
+# Top-level sections
 # ---------------------------------------------------------------------------
 
 
@@ -52,10 +66,20 @@ class DatasetConfig:
 
 @dataclass
 class WandBConfig:
+    """W&B logging configuration. The pipeline always logs to W&B (online
+    or offline); :class:`HpoConfig.optimizer` controls who *drives* the
+    HPO loop.
+    """
+
     project: str = "ma-lsfss"
     entity: Optional[str] = None
     tags: list[str] = field(default_factory=list)
     mode: str = "online"  # "online" | "offline" | "disabled"
+
+
+@dataclass
+class LoggingConfig:
+    wandb: WandBConfig = field(default_factory=WandBConfig)
 
 
 @dataclass
@@ -65,8 +89,8 @@ class EarlyStoppingConfig:
 
 
 @dataclass
-class ModelDefaults:
-    """Defaults for fields that may also be sampled by the sweep."""
+class MLPDefaults:
+    """Defaults for MLP-trial hyperparameters not sampled by the HPO."""
 
     dtype: str = "float16"
     hidden_layers: int = 1
@@ -79,72 +103,82 @@ class ModelDefaults:
     batch_size: int = 4096
     max_iterations: int = 3_000_000
     early_stopping: EarlyStoppingConfig = field(default_factory=EarlyStoppingConfig)
-    loss: str = "L2Relative"  # mapped to rtxns::mlp::<loss><float, fan_out>
+    loss: str = "L2Relative"
     shuffle_training_samples: bool = True
 
 
 @dataclass
-class SweepConfig:
-    """W&B sweep configuration (forwarded to ``wandb.sweep``).
-
-    ``parameters`` follows the W&B sweep schema verbatim, e.g.
-    ``{"hidden_width": {"values": [16, 32, 64]}}``.
-
-    Note: ``metric`` is ignored at runtime — the pipeline always derives the
-    W&B sweep metric from ``OptimizationConfig.objective``.
-    """
-
-    method: str = "bayes"
-    metric: dict[str, Any] = field(
-        default_factory=lambda: {"goal": "minimize", "name": "eval/error_mean"}
-    )
-    parameters: dict[str, Any] = field(default_factory=dict)
-    count: int = 1
-    sweep_id: Optional[str] = None  # attach to existing sweep when set
-    early_terminate: Optional[dict[str, Any]] = None
-
-
-@dataclass
-class ObjectiveConfig:
-    """Sweep optimisation objective combining quality (error) and speed (speedup).
-
-    ``name`` selects the formula (see :mod:`pipeline.objectives`); ``k`` is the
-    scale factor used only by ``log_speedup_scaled``. All objectives are
-    maximised — ``neg_error`` returns ``-error``, effectively minimising the
-    configured error metric (MSE or FLIP).
-
-    Valid names: see ``pipeline.objectives.VALID_OBJECTIVE_NAMES``.
-    """
-
-    name: str = "neg_error"
-    k: float = 50.0
-
-
-@dataclass
 class LUTDefaults:
-    """Defaults for the LUT surrogate backend.
+    """Defaults for the LUT backend.
 
-    ``resolution`` can be a single integer (same for every input dimension)
-    or a list of per-dimension values.  ``domain`` is optional: when set it
-    overrides the per-dimension min/max derived from the training dataset.
+    ``resolution`` can be a single integer (same for every input dim) or a
+    list of per-dimension values. ``domain`` is optional: when set it
+    overrides the per-dimension min/max derived from the dataset.
     """
 
     resolution: list[int] | int = 16
     sampling: str = "linear"  # "nn" | "linear"
-    filling_strategy: str = "grid"  # currently only "grid"
-    domain: list[tuple[float, float]] | None = None  # override dataset domain
-    max_size_bytes: int = 2 * 1024**3  # safety guard against giant LUT allocations
-    fill_batch_size: int = 1 << 20  # cells dispatched per fill command
+    filling_strategy: str = "grid"
+    domain: list[tuple[float, float]] | None = None
+    max_size_bytes: int = 2 * 1024**3
+    fill_batch_size: int = 1 << 20
 
 
 @dataclass
-class OptimizationConfig:
-    backend: str = "mlp"  # "mlp" | "pysr" | "lut"
-    wandb: WandBConfig = field(default_factory=WandBConfig)
-    sweep: SweepConfig = field(default_factory=SweepConfig)
-    model_defaults: ModelDefaults = field(default_factory=ModelDefaults)
-    lut_defaults: LUTDefaults = field(default_factory=LUTDefaults)
-    objective: ObjectiveConfig = field(default_factory=ObjectiveConfig)
+class ModelConfig:
+    """Surrogate-model choice and per-backend defaults."""
+
+    type: str = "mlp"  # "mlp" | "lut" | "pysr"
+    mlp: MLPDefaults = field(default_factory=MLPDefaults)
+    lut: LUTDefaults = field(default_factory=LUTDefaults)
+
+
+# ---------------------------------------------------------------------------
+# HPO section
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ObjectiveSpec:
+    """How the optimizer scalarises a trial.
+
+    - ``mode == "single"`` — ``formula`` is one of
+      :data:`pipeline.objectives.VALID_OBJECTIVE_NAMES`.
+    - ``mode == "multi"`` — Ax-only; hard-wired to *minimise error* +
+      *maximise speedup*; ``formula`` is None.
+    """
+
+    mode: str = "single"
+    # Name from objectives._REGISTRY (with backwards-compat aliases).
+    formula_name: str = "neg_error"
+    # Optional hyperparameter for parameterised objectives (LogSpeedupScaled, Additive).
+    formula_k: float = 50.0
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"mode": self.mode}
+        if self.mode == "single":
+            out["formula"] = {"name": self.formula_name, "k": self.formula_k}
+        return out
+
+
+@dataclass
+class HpoConfig:
+    """Hyperparameter-optimisation configuration (optimizer-agnostic)."""
+
+    optimizer: str = "wandb"  # "wandb" | "ax"
+    strategy: str = "bayes"  # "bayes" | "random" | "grid"
+    trials: int = 1
+    parameters: list[ParameterSpec] = field(default_factory=list)
+    objective: ObjectiveSpec = field(default_factory=ObjectiveSpec)
+    constraints: ConstraintsSpec = field(default_factory=ConstraintsSpec)
+    # Backend-specific knob bags. Each backend ignores the section it doesn't own.
+    ax: dict[str, Any] = field(default_factory=dict)
+    wandb: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Evaluation / sync / trajectory (unchanged from prior schema)
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -159,46 +193,45 @@ class TrajectoryConfig:
 @dataclass
 class EvaluationConfig:
     trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
-    metric: str = "mse_gpu"  # "mse_gpu" | "mse_cpu"
-    correctness_resolution: tuple[int, int] | None = (
-        None  # defaults to render resolution
-    )
-    image_trajectory_point: float = 0.0  # [0, 1] → selects still-image frame
+    metric: str = "mse_gpu"  # mse_gpu | mse_cpu | flip_gpu | flip_cpu
+    correctness_resolution: tuple[int, int] | None = None
+    image_trajectory_point: float = 0.0
     save_reference_image: bool = True
     save_inference_image: bool = True
-    warmup_per_step: int = 10  # discarded renders before measuring each step
-    measurement_frames: int = 50  # timed renders per step (performance phase)
+    warmup_per_step: int = 10
+    measurement_frames: int = 50
 
 
 @dataclass
 class SyncConfig:
-    """Optional B2 cloud sync settings.  Run upload is enabled by default; dataset upload is not."""
-
     enabled: bool = True
     upload_dataset: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Top-level container
+# ---------------------------------------------------------------------------
 
 
 @dataclass
 class PipelineConfig:
     shader_id: str
-    # str → single target; list[str] → run each; None → auto-discover all suitable functions
     target_function: str | list[str] | None = None
     transitive_globals: bool = False
-    # Human-readable display name (plots, W&B). Falls back to run_id if None.
     name: Optional[str] = None
-    # Name of the experiment this run belongs to (parent .experiment.json stem).
-    # Populated by the suite resolver; ignored when running a single config directly.
     experiment: Optional[str] = None
     render: RenderConfig = field(default_factory=RenderConfig)
     dataset: Optional[DatasetConfig] = None
-    dataset_path: Optional[str] = None  # absolute or relative .npz to reuse
-    optimization: OptimizationConfig = field(default_factory=OptimizationConfig)
+    dataset_path: Optional[str] = None
+    model: ModelConfig = field(default_factory=ModelConfig)
+    hpo: HpoConfig = field(default_factory=HpoConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
 
 
 # ---------------------------------------------------------------------------
-# (de)serialisation
+# Section builders
 # ---------------------------------------------------------------------------
 
 
@@ -241,6 +274,12 @@ def _build_wandb(d: dict[str, Any]) -> WandBConfig:
     )
 
 
+def _build_logging(d: dict[str, Any]) -> LoggingConfig:
+    if not isinstance(d, dict):
+        raise PipelineError("'logging' must be an object")
+    return LoggingConfig(wandb=_build_wandb(d.get("wandb", {})))
+
+
 def _build_early_stop(d: dict[str, Any]) -> EarlyStoppingConfig:
     return EarlyStoppingConfig(
         patience=int(d.get("patience", 18)),
@@ -256,31 +295,8 @@ def _validate_loss(name: str) -> str:
     return name
 
 
-def _build_objective(d: dict[str, Any]) -> ObjectiveConfig:
-    name = str(d.get("name", "neg_error"))
-    if name not in VALID_OBJECTIVE_NAMES:
-        raise PipelineError(
-            f"Unknown objective '{name}'. Valid values: {sorted(VALID_OBJECTIVE_NAMES)}"
-        )
-    return ObjectiveConfig(name=name, k=float(d.get("k", 50.0)))
-
-
-def _validate_objective_for_metric(objective_name: str, metric_name: str) -> None:
-    """Reject objective/metric pairs whose math is incompatible (e.g. PSNR+FLIP)."""
-    obj = build_objective(objective_name, {"k": 50.0})
-    required = obj.requires_metric
-    if required is None:
-        return
-    if not any(metric_name.startswith(prefix) for prefix in required):
-        raise PipelineError(
-            f"Objective '{objective_name}' requires evaluation.metric to start "
-            f"with one of {list(required)}, got '{metric_name}'. PSNR-based "
-            f"objectives are only meaningful for MSE-family metrics."
-        )
-
-
-def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
-    return ModelDefaults(
+def _build_mlp_defaults(d: dict[str, Any]) -> MLPDefaults:
+    return MLPDefaults(
         dtype=str(d.get("dtype", "float16")),
         hidden_layers=int(d.get("hidden_layers", 1)),
         hidden_width=int(d.get("hidden_width", 32)),
@@ -297,29 +313,16 @@ def _build_defaults(d: dict[str, Any]) -> ModelDefaults:
     )
 
 
-def _build_sweep(d: dict[str, Any]) -> SweepConfig:
-    return SweepConfig(
-        method=str(d.get("method", "bayes")),
-        metric=dict(d.get("metric", {"goal": "minimize", "name": "eval/error_mean"})),
-        parameters=dict(d.get("parameters", {})),
-        count=int(d.get("count", 1)),
-        sweep_id=d.get("sweep_id"),
-        early_terminate=d.get("early_terminate"),
-    )
-
-
 def _build_lut_defaults(d: dict[str, Any]) -> LUTDefaults:
     raw_res = d.get("resolution", 16)
     if isinstance(raw_res, int):
         resolution: list[int] | int = raw_res
     elif isinstance(raw_res, list):
         if not raw_res or not all(isinstance(r, int) for r in raw_res):
-            raise PipelineError(
-                "lut_defaults.resolution must be an int or a list of ints"
-            )
+            raise PipelineError("model.lut.resolution must be an int or a list of ints")
         resolution = [int(r) for r in raw_res]
     else:
-        raise PipelineError("lut_defaults.resolution must be an int or a list of ints")
+        raise PipelineError("model.lut.resolution must be an int or a list of ints")
 
     raw_domain = d.get("domain")
     domain: list[tuple[float, float]] | None = None
@@ -327,7 +330,7 @@ def _build_lut_defaults(d: dict[str, Any]) -> LUTDefaults:
         if not isinstance(raw_domain, list) or not all(
             isinstance(e, (list, tuple)) and len(e) == 2 for e in raw_domain
         ):
-            raise PipelineError("lut_defaults.domain must be a list of [lo, hi] pairs")
+            raise PipelineError("model.lut.domain must be a list of [lo, hi] pairs")
         domain = [(float(e[0]), float(e[1])) for e in raw_domain]
 
     return LUTDefaults(
@@ -340,15 +343,127 @@ def _build_lut_defaults(d: dict[str, Any]) -> LUTDefaults:
     )
 
 
-def _build_optimization(d: dict[str, Any]) -> OptimizationConfig:
-    return OptimizationConfig(
-        backend=str(d.get("backend", "mlp")),
-        wandb=_build_wandb(d.get("wandb", {})),
-        sweep=_build_sweep(d.get("sweep", {})),
-        model_defaults=_build_defaults(d.get("model_defaults", {})),
-        lut_defaults=_build_lut_defaults(d.get("lut_defaults", {})),
-        objective=_build_objective(d.get("objective", {})),
+def _build_model(d: dict[str, Any]) -> ModelConfig:
+    if not isinstance(d, dict):
+        raise PipelineError("'model' must be an object")
+    model_type = str(d.get("type", "mlp"))
+    if model_type not in VALID_MODEL_TYPES:
+        raise PipelineError(
+            f"Unknown model.type '{model_type}'. Valid: {sorted(VALID_MODEL_TYPES)}"
+        )
+    return ModelConfig(
+        type=model_type,
+        mlp=_build_mlp_defaults(d.get("mlp", {})),
+        lut=_build_lut_defaults(d.get("lut", {})),
     )
+
+
+def _build_objective(d: dict[str, Any]) -> ObjectiveSpec:
+    mode = str(d.get("mode", "single"))
+    if mode not in VALID_OBJECTIVE_MODES:
+        raise PipelineError(
+            f"Unknown hpo.objective.mode '{mode}'. "
+            f"Valid: {sorted(VALID_OBJECTIVE_MODES)}"
+        )
+    if mode == "multi":
+        if "formula" in d:
+            raise PipelineError(
+                "hpo.objective.mode='multi' does not take a formula — multi-objective "
+                "runs always optimise raw error and speedup."
+            )
+        return ObjectiveSpec(mode="multi", formula_name="", formula_k=0.0)
+
+    formula = d.get("formula", {})
+    if not isinstance(formula, dict):
+        raise PipelineError("hpo.objective.formula must be an object")
+    name = str(formula.get("name", "neg_error"))
+    if name not in VALID_OBJECTIVE_NAMES:
+        raise PipelineError(
+            f"Unknown objective formula '{name}'. "
+            f"Valid: {sorted(VALID_OBJECTIVE_NAMES)}"
+        )
+    return ObjectiveSpec(
+        mode="single",
+        formula_name=name,
+        formula_k=float(formula.get("k", 50.0)),
+    )
+
+
+def _validate_objective_for_metric(objective_name: str, metric_name: str) -> None:
+    """Reject objective/metric pairs whose math is incompatible (e.g. PSNR+FLIP)."""
+    obj = build_objective(objective_name, {"k": 50.0})
+    required = obj.requires_metric
+    if required is None:
+        return
+    if not any(metric_name.startswith(prefix) for prefix in required):
+        raise PipelineError(
+            f"Objective '{objective_name}' requires evaluation.metric to start "
+            f"with one of {list(required)}, got '{metric_name}'. PSNR-based "
+            f"objectives are only meaningful for MSE-family metrics."
+        )
+
+
+def _build_hpo(d: dict[str, Any]) -> HpoConfig:
+    if not isinstance(d, dict):
+        raise PipelineError("'hpo' must be an object")
+
+    optimizer = str(d.get("optimizer", "wandb"))
+    if optimizer not in VALID_OPTIMIZERS:
+        raise PipelineError(
+            f"Unknown hpo.optimizer '{optimizer}'. Valid: {sorted(VALID_OPTIMIZERS)}"
+        )
+    strategy = str(d.get("strategy", "bayes"))
+    if strategy not in VALID_STRATEGIES:
+        raise PipelineError(
+            f"Unknown hpo.strategy '{strategy}'. Valid: {sorted(VALID_STRATEGIES)}"
+        )
+    trials = int(d.get("trials", 1))
+    if trials < 1:
+        raise PipelineError("hpo.trials must be >= 1")
+
+    parameters = parse_parameters(d.get("parameters"))
+    objective = _build_objective(d.get("objective", {}))
+    constraints = ConstraintsSpec.from_dict(
+        d.get("constraints"), {p.name for p in parameters}
+    )
+
+    ax_raw = d.get("ax", {})
+    if ax_raw is not None and not isinstance(ax_raw, dict):
+        raise PipelineError("hpo.ax must be an object when present")
+    wandb_raw = d.get("wandb", {})
+    if wandb_raw is not None and not isinstance(wandb_raw, dict):
+        raise PipelineError("hpo.wandb must be an object when present")
+
+    cfg = HpoConfig(
+        optimizer=optimizer,
+        strategy=strategy,
+        trials=trials,
+        parameters=parameters,
+        objective=objective,
+        constraints=constraints,
+        ax=dict(ax_raw or {}),
+        wandb=dict(wandb_raw or {}),
+    )
+    _validate_hpo(cfg)
+    return cfg
+
+
+def _validate_hpo(cfg: HpoConfig) -> None:
+    if cfg.objective.mode == "multi" and cfg.optimizer != "ax":
+        raise PipelineError(
+            "hpo.objective.mode='multi' requires optimizer='ax'. "
+            "W&B sweeps support only a single scalar objective."
+        )
+    if not cfg.constraints.empty and cfg.optimizer != "ax":
+        raise PipelineError(
+            "hpo.constraints require optimizer='ax'. "
+            "W&B sweeps do not support outcome or parameter constraints."
+        )
+    if cfg.strategy == "grid" and cfg.optimizer != "wandb":
+        raise PipelineError(
+            "hpo.strategy='grid' requires optimizer='wandb'. "
+            "Ax does not support grid search natively."
+        )
 
 
 def _build_trajectory(d: dict[str, Any]) -> TrajectoryConfig:
@@ -405,6 +520,11 @@ def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
     )
 
 
+# ---------------------------------------------------------------------------
+# Top-level parse + load
+# ---------------------------------------------------------------------------
+
+
 def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConfig:
     """Validate a pre-loaded config dict and build a :class:`PipelineConfig`.
 
@@ -418,7 +538,6 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
             f"Config must include 'shader_id' at the root (in {source})."
         )
 
-    # target_function: string | list[str] | absent (None → auto-discover)
     raw_tf = raw.get("target_function")
     if raw_tf is None:
         target_function: str | list[str] | None = None
@@ -438,9 +557,11 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
             f"(for auto-discovery); got {type(raw_tf).__name__}"
         )
 
-    optimization_raw = raw.get("optimization")
-    if not isinstance(optimization_raw, dict):
-        raise PipelineError("Config must include an 'optimization' section.")
+    if "hpo" not in raw:
+        raise PipelineError("Config must include an 'hpo' section.")
+    hpo_raw = raw["hpo"]
+    if not isinstance(hpo_raw, dict):
+        raise PipelineError("'hpo' must be an object.")
 
     sync_raw = raw.get("sync")
     if isinstance(sync_raw, dict):
@@ -468,15 +589,18 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
         render=_build_render(raw.get("render", {})),
         dataset=_build_dataset(raw["dataset"]) if raw.get("dataset") else None,
         dataset_path=raw.get("dataset_path"),
-        optimization=_build_optimization(optimization_raw),
+        model=_build_model(raw.get("model", {})),
+        hpo=_build_hpo(hpo_raw),
+        logging=_build_logging(raw.get("logging", {})),
         evaluation=_build_evaluation(raw.get("evaluation", {})),
         sync=sync,
     )
 
     # Cross-section validation: some objectives bake in metric-specific math.
-    _validate_objective_for_metric(
-        cfg.optimization.objective.name, cfg.evaluation.metric
-    )
+    if cfg.hpo.objective.mode == "single":
+        _validate_objective_for_metric(
+            cfg.hpo.objective.formula_name, cfg.evaluation.metric
+        )
 
     return cfg
 
@@ -498,5 +622,17 @@ def load_config(path: Path | str) -> PipelineConfig:
 def dump_config(config: PipelineConfig, path: Path | str) -> None:
     """Write the resolved (defaults-filled) config to disk for reproducibility."""
     Path(path).write_text(
-        json.dumps(asdict(config), indent=2, default=str), encoding="utf-8"
+        json.dumps(_to_serialisable(config), indent=2, default=str),
+        encoding="utf-8",
     )
+
+
+def _to_serialisable(config: PipelineConfig) -> dict[str, Any]:
+    """Custom serialiser — handles the nested ParameterSpec / ConstraintsSpec
+    which don't round-trip through ``asdict`` cleanly.
+    """
+    raw = asdict(config)
+    raw["hpo"]["parameters"] = [p.to_dict() for p in config.hpo.parameters]
+    raw["hpo"]["objective"] = config.hpo.objective.to_dict()
+    raw["hpo"]["constraints"] = config.hpo.constraints.to_dict()
+    return raw

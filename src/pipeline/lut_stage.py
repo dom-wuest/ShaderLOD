@@ -1,12 +1,11 @@
 """LUT surrogate backend.
 
-Fills a multi-dimensional lookup table on the GPU by evaluating the target
-function on a regular grid (one cell per thread, dispatched in batches via
-a uniform offset), uploads the resulting buffer as a ``BufferLUT`` /
-``LerpBufferLUT``, and evaluates it against the canonical shader.
-
-Like the MLP backend, W&B is used to log each trial. No training loop runs;
-a "trial" is one combination of (resolution, sampling, filling_strategy).
+Fills a multi-dimensional lookup table on the GPU by evaluating the
+target function on a regular grid (one cell per thread, dispatched in
+batches via a uniform offset), uploads the resulting buffer as a
+``BufferLUT`` / ``LerpBufferLUT``, and evaluates it against the canonical
+shader. Each "trial" is one combination of (resolution, sampling,
+filling_strategy). The runner owns per-trial failure isolation.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from typing import Any
 
 import numpy as np
 import slangpy as spy
-import wandb
 from slangpy.experimental.gridarg import grid
 
 from adapter.BufferLUTAttachment import BufferLUTAttachment
@@ -29,19 +27,26 @@ from lut_buffer import (
     FillableBufferLUT,
     LUTGeometry,
     Mapping,
-    SHADER_DIR as LUT_SHADER_DIR,
     size_bytes,
 )
 from renderer.Renderer import FragmentRenderer
 from shader_parsing.generator import ShaderVariantGenerator
 
 from .config import LUTDefaults, PipelineConfig
-from .objectives import build_objective, sweep_metric_for_objective
 from .dataset_stage import DatasetPayload
 from .errors import TrialFailure
 from .evaluation_stage import run_evaluation
+from .hpo import (
+    HpoResult,
+    HpoSpec,
+    TrialContext,
+    TrialOutcome,
+    TrialSuggestion,
+    run_hpo,
+)
+from .objectives import build_objective
 from .runtime import log
-from .surrogate import SurrogateContext, SurrogateResult, TrialOutcome
+from .surrogate import ModelContext
 
 
 # ---------------------------------------------------------------------------
@@ -57,17 +62,17 @@ class _LUTHParams:
     domain: list[tuple[float, float]] | None
 
     @classmethod
-    def merge(cls, defaults: LUTDefaults, sweep: dict[str, Any]) -> "_LUTHParams":
-        raw_res = sweep.get("resolution", defaults.resolution)
+    def merge(cls, defaults: LUTDefaults, sample: dict[str, Any]) -> "_LUTHParams":
+        raw_res = sample.get("resolution", defaults.resolution)
         if isinstance(raw_res, (list, tuple)):
             resolution: list[int] | int = [int(r) for r in raw_res]
         else:
             resolution = int(raw_res)
         return cls(
             resolution=resolution,
-            sampling=str(sweep.get("sampling", defaults.sampling)),
+            sampling=str(sample.get("sampling", defaults.sampling)),
             filling_strategy=str(
-                sweep.get("filling_strategy", defaults.filling_strategy)
+                sample.get("filling_strategy", defaults.filling_strategy)
             ),
             domain=defaults.domain,
         )
@@ -77,7 +82,7 @@ class _LUTHParams:
         if isinstance(self.resolution, list):
             if len(self.resolution) != input_dim:
                 raise TrialFailure(
-                    f"lut_defaults.resolution has {len(self.resolution)} entries "
+                    f"model.lut.resolution has {len(self.resolution)} entries "
                     f"but target function has input_dim={input_dim}."
                 )
             return self.resolution
@@ -100,12 +105,7 @@ def _dispatch_batched_fill(
     logger,
     trial_id: str,
 ) -> None:
-    """Dispatch the auto-generated fill function in batches.
-
-    The shader takes ``(lut, mapping, thread_id, offset)`` where the effective
-    cell index is ``thread_id + offset``. Threads with ``idx >= n_cells``
-    early-exit, so the final batch may over-dispatch safely.
-    """
+    """Dispatch the auto-generated fill function in batches."""
     batch = max(1, min(int(batch_size), n_cells))
     n_batches = math.ceil(n_cells / batch)
     cmd = device.create_command_encoder()
@@ -127,140 +127,6 @@ def _dispatch_batched_fill(
     )
 
 
-# ---------------------------------------------------------------------------
-# LUTStage
-# ---------------------------------------------------------------------------
-
-
-class LUTStage:
-    """Fill + evaluate a LUT surrogate for one target function."""
-
-    name = "lut"
-
-    def optimize(self, ctx: SurrogateContext) -> SurrogateResult:
-        logger = log()
-        sweep_cfg = ctx.config.optimization.sweep
-        wandb_cfg = ctx.config.optimization.wandb
-        ctx.paths.sweep.mkdir(exist_ok=True)
-        ctx.paths.trials.mkdir(exist_ok=True)
-
-        # The fill shader only depends on the target function signature, so we
-        # generate it once per run. Inference variants are per-trial because
-        # sampling mode may be swept.
-        generator = ShaderVariantGenerator()
-        fill_shader_path = ctx.paths.shaders / f"{ctx.config.shader_id}_lut_fill.slang"
-        generator.generate_lut_fill(
-            ctx.canonical_shader_path, ctx.target_info, fill_shader_path
-        )
-        logger.info(
-            f"Generated LUT fill shader: {fill_shader_path}",
-            category=LogCategory.COMPILATION,
-        )
-
-        is_fixed_run = not sweep_cfg.parameters and not sweep_cfg.sweep_id
-
-        outcomes: list[TrialOutcome] = []
-        start = time.time()
-
-        if is_fixed_run:
-            group = ctx.paths.root.name
-            logger.info(
-                f"No sweep parameters — running {sweep_cfg.count} fixed LUT trial(s) "
-                f"(group={group})",
-                category=LogCategory.TRAINING,
-            )
-            for _ in range(sweep_cfg.count):
-                outcome = _run_lut_trial(
-                    ctx,
-                    fill_shader_path=fill_shader_path,
-                    generator=generator,
-                    wandb_cfg=wandb_cfg,
-                    extra_tags=["fixed-trial"],
-                    group=group,
-                )
-                outcomes.append(outcome)
-        else:
-            sweep_id = sweep_cfg.sweep_id
-            if sweep_id:
-                logger.info(
-                    f"Attaching to existing W&B sweep {sweep_id}",
-                    category=LogCategory.TRAINING,
-                )
-            else:
-                sweep_definition: dict[str, Any] = {
-                    "method": sweep_cfg.method,
-                    "metric": sweep_metric_for_objective(
-                        build_objective(
-                            ctx.config.optimization.objective.name,
-                            {"k": ctx.config.optimization.objective.k},
-                        )
-                    ),
-                    "parameters": dict(sweep_cfg.parameters),
-                }
-                if sweep_cfg.early_terminate:
-                    sweep_definition["early_terminate"] = dict(
-                        sweep_cfg.early_terminate
-                    )
-                sweep_id = wandb.sweep(
-                    sweep_definition,
-                    project=wandb_cfg.project,
-                    entity=wandb_cfg.entity,
-                )
-                logger.info(
-                    f"Created W&B sweep {sweep_id}", category=LogCategory.TRAINING
-                )
-            ctx.paths.sweep_id_file.write_text(sweep_id, encoding="utf-8")
-
-            def _trial_entry() -> None:
-                outcome = _run_lut_trial(
-                    ctx,
-                    fill_shader_path=fill_shader_path,
-                    generator=generator,
-                    wandb_cfg=wandb_cfg,
-                )
-                outcomes.append(outcome)
-
-            wandb.agent(
-                sweep_id,
-                function=_trial_entry,
-                project=wandb_cfg.project,
-                entity=wandb_cfg.entity,
-                count=sweep_cfg.count,
-            )
-
-        duration = time.time() - start
-
-        succeeded = [o for o in outcomes if o.status == "succeeded"]
-        best = (
-            max(
-                succeeded,
-                key=lambda o: (
-                    o.objective_score
-                    if o.objective_score is not None
-                    else float("-inf")
-                ),
-            )
-            if succeeded
-            else None
-        )
-        logger.info(
-            f"LUT {'fixed' if is_fixed_run else 'sweep'} complete: "
-            f"{len(succeeded)}/{len(outcomes)} trials succeeded in {duration:.1f}s.",
-            category=LogCategory.TRAINING,
-        )
-        return SurrogateResult(
-            backend=self.name,
-            trials=outcomes,
-            best_trial_id=best.trial_id if best else None,
-            total_duration_s=duration,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Single trial
-# ---------------------------------------------------------------------------
-
-
 def _derive_domain(
     X: np.ndarray,
     hp: _LUTHParams,
@@ -274,13 +140,13 @@ def _derive_domain(
     if hp.domain is not None:
         if len(hp.domain) != input_dim:
             raise TrialFailure(
-                f"lut_defaults.domain has {len(hp.domain)} entries "
+                f"model.lut.domain has {len(hp.domain)} entries "
                 f"but target function has input_dim={input_dim}."
             )
         for lo, hi in hp.domain:
             if hi <= lo:
                 raise TrialFailure(
-                    f"lut_defaults.domain entry [{lo}, {hi}] is invalid (hi <= lo)."
+                    f"model.lut.domain entry [{lo}, {hi}] is invalid (hi <= lo)."
                 )
         return list(hp.domain)
 
@@ -294,36 +160,39 @@ def _derive_domain(
     return domain
 
 
-def _run_lut_trial(
-    ctx: SurrogateContext,
-    *,
-    fill_shader_path: Path,
-    generator: ShaderVariantGenerator,
-    wandb_cfg,
-    extra_tags: list[str] | None = None,
-    group: str | None = None,
-) -> TrialOutcome:
-    logger = log()
-    pipeline_cfg: PipelineConfig = ctx.config
-    defaults = pipeline_cfg.optimization.lut_defaults
-    payload: DatasetPayload = ctx.dataset_payload
+# ---------------------------------------------------------------------------
+# Trial body
+# ---------------------------------------------------------------------------
 
-    run = wandb.init(
-        project=wandb_cfg.project,
-        entity=wandb_cfg.entity,
-        mode=wandb_cfg.mode,
-        dir=str(ctx.paths.root),
-        tags=list(wandb_cfg.tags)
-        + (extra_tags if extra_tags is not None else ["sweep-trial"]),
-        group=group,
-        reinit=True,
-    )
-    trial_dir = ctx.paths.trial_dir(run.id)
-    trial_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        sweep_sample = dict(run.config) if run.config else {}
-        hp = _LUTHParams.merge(defaults, sweep_sample)
+class _LUTStageState:
+    """Per-stage state shared by every trial.
+
+    The fill shader only depends on the target function signature, so it
+    is generated once per HPO run rather than per trial.
+    """
+
+    def __init__(
+        self,
+        *,
+        fill_shader_path: Path,
+        generator: ShaderVariantGenerator,
+    ) -> None:
+        self.fill_shader_path = fill_shader_path
+        self.generator = generator
+
+
+def _make_lut_trial_body(state: _LUTStageState):
+    def _body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutcome:
+        logger = log()
+        pipeline_cfg: PipelineConfig = ctx.pipeline_cfg
+        defaults = pipeline_cfg.model.lut
+        payload: DatasetPayload = ctx.dataset_payload
+        run = ctx.wandb_run
+        trial_id = suggestion.trial_id
+        trial_dir = ctx.paths.trial_dir(trial_id)
+
+        hp = _LUTHParams.merge(defaults, suggestion.params)
 
         if hp.sampling not in ("nn", "linear"):
             raise TrialFailure(
@@ -337,8 +206,6 @@ def _run_lut_trial(
         X = payload.train_array[:, :fan_in].astype(np.float32)
         domain = _derive_domain(X, hp, fan_in)
 
-        # Write hparams before any fallible geometry/GPU operations so failed
-        # trials always have a readable hparams.json.
         hparams_dict: dict[str, Any] = {
             "resolution": hp.resolution,
             "resolutions": resolutions,
@@ -352,7 +219,6 @@ def _run_lut_trial(
             json.dumps(hparams_dict, indent=2), encoding="utf-8"
         )
 
-        # Convert uint32 overflow in LUTGeometry to a consistent TrialFailure.
         try:
             geom = LUTGeometry(
                 resolutions=resolutions,
@@ -365,15 +231,11 @@ def _run_lut_trial(
         lut_bytes = size_bytes(geom)
         lut_mib = lut_bytes / (1024**2)
 
-        # Amend hparams with size info now that geometry is available.
         hparams_dict["size_bytes"] = lut_bytes
         (trial_dir / "hparams.json").write_text(
             json.dumps(hparams_dict, indent=2), encoding="utf-8"
         )
 
-        run.summary["trial/dir"] = str(trial_dir)
-        run.summary["trial/shader_id"] = pipeline_cfg.shader_id
-        run.summary["trial/target_function"] = pipeline_cfg.target_function
         run.summary["lut/n_cells"] = geom.n_cells
         run.summary["lut/size_bytes"] = lut_bytes
         run.summary["lut/size_mib"] = lut_mib
@@ -382,7 +244,7 @@ def _run_lut_trial(
         run.summary["lut/dtype"] = geom.dtype_label
 
         logger.info(
-            f"[trial {run.id}] LUT: res={resolutions} sampling={hp.sampling} "
+            f"[trial {trial_id}] LUT: res={resolutions} sampling={hp.sampling} "
             f"strategy={hp.filling_strategy} fan_in={fan_in} fan_out={fan_out} "
             f"n_cells={geom.n_cells} size={lut_mib:.2f} MiB",
             category=LogCategory.TRAINING,
@@ -392,12 +254,11 @@ def _run_lut_trial(
             raise TrialFailure(
                 f"LUT size {lut_mib:.2f} MiB exceeds max_size_bytes "
                 f"({defaults.max_size_bytes / (1024**2):.2f} MiB). "
-                "Lower the resolution or raise lut_defaults.max_size_bytes."
+                "Lower the resolution or raise model.lut.max_size_bytes."
             )
 
         mapping = Mapping.from_domain(domain, clamp=True)
 
-        # --- Fill LUT ---
         if hp.filling_strategy == "nn_dataset":
             raise TrialFailure(
                 "filling_strategy='nn_dataset' is temporarily unavailable on the "
@@ -408,7 +269,9 @@ def _run_lut_trial(
                 f"Unknown filling_strategy '{hp.filling_strategy}'. Use 'grid'."
             )
 
-        fill_module = spy.Module.load_from_file(ctx.device, fill_shader_path.as_posix())
+        fill_module = spy.Module.load_from_file(
+            ctx.device, state.fill_shader_path.as_posix()
+        )
         fill_fn_name = f"fill_lut_{ctx.target_info.name}"
 
         fill_lut = FillableBufferLUT(ctx.device, geom)
@@ -422,33 +285,30 @@ def _run_lut_trial(
             n_cells=geom.n_cells,
             batch_size=defaults.fill_batch_size,
             logger=logger,
-            trial_id=run.id,
+            trial_id=trial_id,
         )
         fill_duration = time.time() - fill_start
         run.summary["lut/fill_duration_s"] = fill_duration
         logger.info(
-            f"[trial {run.id}] LUT filled in {fill_duration:.2f}s",
+            f"[trial {trial_id}] LUT filled in {fill_duration:.2f}s",
             category=LogCategory.TRAINING,
         )
 
-        # --- Persist LUT (data + geometry + mapping) ---
         lut_path = trial_dir / "lut.npz"
         fill_lut.save(lut_path, mapping=mapping)
         run.summary["lut/npz_path"] = str(lut_path)
 
-        # --- Generate per-trial inference shader ---
         inf_shader_path = (
             ctx.paths.shaders
-            / f"{pipeline_cfg.shader_id}_lut_infer_{hp.sampling}_{run.id}.slang"
+            / f"{pipeline_cfg.shader_id}_lut_infer_{hp.sampling}_{trial_id}.slang"
         )
-        generator.generate_lut_inference(
+        state.generator.generate_lut_inference(
             ctx.canonical_shader_path,
             ctx.target_info,
             inf_shader_path,
             sampling=hp.sampling,
         )
 
-        # --- Inference attachment ---
         ro_lut = (
             fill_lut.to_lerp_buffer_lut()
             if hp.sampling == "linear"
@@ -469,62 +329,105 @@ def _run_lut_trial(
             attach_inference=_attach,
             output_dir=trial_dir,
             wandb_run=run,
-            eval_run_name=run.id,
+            eval_run_name=trial_id,
         )
 
-        objective_cfg = pipeline_cfg.optimization.objective
-        objective = build_objective(objective_cfg.name, {"k": objective_cfg.k})
-        objective_score = objective.evaluate(
-            float(eval_result.error_mean), float(eval_result.speedup_ratio)
-        )
-        run.summary[f"eval/objectives/{objective.name}"] = objective_score
-        run.summary["eval/error_mean"] = float(eval_result.error_mean)
-        run.summary["eval/error_std"] = float(eval_result.error_std)
+        metrics: dict[str, float] = {
+            "error": float(eval_result.error_mean),
+            "speedup": float(eval_result.speedup_ratio),
+            "error_std": float(eval_result.error_std),
+            "reference_time_ms_mean": float(eval_result.reference_time_ms_mean),
+            "inference_time_ms_mean": float(eval_result.inference_time_ms_mean),
+        }
         run.summary["eval/metric_name"] = eval_result.metric_name
-        run.summary["eval/speedup_ratio"] = float(eval_result.speedup_ratio)
-        run.summary["perf/reference/time_ms_mean"] = float(
-            eval_result.reference_time_ms_mean
-        )
-        run.summary["perf/inference/time_ms_mean"] = float(
-            eval_result.inference_time_ms_mean
-        )
-        run.summary["status"] = "succeeded"
+        run.summary["perf/reference/time_ms_mean"] = metrics["reference_time_ms_mean"]
+        run.summary["perf/inference/time_ms_mean"] = metrics["inference_time_ms_mean"]
 
-        outcome = TrialOutcome(
-            trial_id=run.id,
+        logger.info(
+            f"[trial {trial_id}] succeeded — "
+            f"{eval_result.metric_name}={metrics['error']:.6g}  "
+            f"speedup={metrics['speedup']:.3f}x",
+            category=LogCategory.TRAINING,
+        )
+        return TrialOutcome(
+            trial_id=trial_id,
             status="succeeded",
-            error_mean=float(eval_result.error_mean),
-            speedup_ratio_mean=float(eval_result.speedup_ratio),
-            objective_score=objective_score,
+            metrics=metrics,
             extra={
                 "fill_duration_s": fill_duration,
                 "size_bytes": lut_bytes,
                 "n_cells": geom.n_cells,
             },
         )
-        logger.info(
-            f"[trial {run.id}] succeeded — "
-            f"{eval_result.metric_name}={outcome.error_mean:.6g}",
-            category=LogCategory.TRAINING,
-        )
-        return outcome
 
-    except (TrialFailure, Exception) as exc:  # noqa: BLE001
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        message = f"{type(exc).__name__}: {exc}"
-        logger.error(
-            f"[trial {run.id}] FAILED — {message}",
+    return _body
+
+
+# ---------------------------------------------------------------------------
+# Stage entry point
+# ---------------------------------------------------------------------------
+
+
+class LUTStage:
+    """Hand off LUT trials to :func:`run_hpo`."""
+
+    name = "lut"
+
+    def optimize(self, ctx: ModelContext) -> HpoResult:
+        logger = log()
+
+        generator = ShaderVariantGenerator()
+        fill_shader_path = ctx.paths.shaders / f"{ctx.config.shader_id}_lut_fill.slang"
+        generator.generate_lut_fill(
+            ctx.canonical_shader_path, ctx.target_info, fill_shader_path
+        )
+        logger.info(
+            f"Generated LUT fill shader: {fill_shader_path}",
             category=LogCategory.COMPILATION,
         )
-        run.summary["status"] = "failed"
-        run.summary["error"] = message
-        (trial_dir / "error.txt").write_text(message, encoding="utf-8")
-        return TrialOutcome(
-            trial_id=run.id,
-            status="failed",
-            error_mean=None,
-            extra={"error": message},
+        state = _LUTStageState(fill_shader_path=fill_shader_path, generator=generator)
+
+        spec = _build_hpo_spec(ctx.config)
+        trial_ctx = TrialContext(
+            pipeline_cfg=ctx.config,
+            paths=ctx.paths,
+            device=ctx.device,
+            shader_config=ctx.shader_config,
+            canonical_shader_path=ctx.canonical_shader_path,
+            inference_shader_path=ctx.inference_shader_path,
+            shader_dir=ctx.shader_dir,
+            target_info=ctx.target_info,
+            dataset_payload=ctx.dataset_payload,
+            evaluation_trajectory=ctx.evaluation_trajectory,
         )
-    finally:
-        run.finish()
+        return run_hpo(
+            spec=spec,
+            ctx=trial_ctx,
+            trial_fn=_make_lut_trial_body(state),
+            backend_name=self.name,
+        )
+
+
+def _build_hpo_spec(config: PipelineConfig) -> HpoSpec:
+    """Mirror of mlp_stage._build_hpo_spec — duplicated to avoid a cycle.
+
+    Both backends produce the same HpoSpec shape from ``config.hpo``;
+    keeping the duplication local trades 20 lines for cleaner imports.
+    """
+    hpo = config.hpo
+    objective = None
+    if hpo.objective.mode == "single":
+        objective = build_objective(
+            hpo.objective.formula_name, {"k": hpo.objective.formula_k}
+        )
+    return HpoSpec(
+        optimizer=hpo.optimizer,
+        strategy=hpo.strategy,
+        trials=hpo.trials,
+        parameters=list(hpo.parameters),
+        objective_mode=hpo.objective.mode,
+        objective=objective,
+        constraints=hpo.constraints,
+        wandb=dict(hpo.wandb),
+        ax=dict(hpo.ax),
+    )
