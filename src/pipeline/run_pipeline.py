@@ -1320,14 +1320,19 @@ def run_pipeline(argv: list[str] | None = None) -> int:
         )
     else:
         config_path = args.config
-        try:
-            experiments, _ = discover_suite(config_path.parent)
-            resolved = resolve_run(config_path, experiments)
-        except PipelineError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
+        # Skip experiment resolution when invoked as a subprocess by
+        # _run_suite_multiprocess — those configs are already pre-merged and
+        # live in a resolved_configs/ folder without the parent experiment file.
+        resolved: ResolvedRun | None = None
+        if args.suite_id is None:
+            try:
+                experiments, _ = discover_suite(config_path.parent)
+                resolved = resolve_run(config_path, experiments)
+            except PipelineError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
 
-        if resolved.experiment is not None:
+        if resolved is not None and resolved.experiment is not None:
             # Materialise the merged config so _run_single_target's
             # config_copy reflects the fully-resolved input.
             args.output_root.mkdir(parents=True, exist_ok=True)
