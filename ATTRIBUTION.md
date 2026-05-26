@@ -43,5 +43,11 @@ The following files are provided by NVIDIA Corporation and are subject to the NV
 
 The following files are provided by NVIDIA Corporation and are subject to the NVIDIA Falcor License:
 - `src/common/shaders/reduction.cs.slang` 
+- `src/flip/shaders/`
+  - `ColorHelpers.slang`
+  - `flip.hlsli`
+  - `FLIPPass.cs.slang`
+  - `MathConstants.slang`
+  - `ToneMappers.slang`
 
 **Copyright**: Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved. 
