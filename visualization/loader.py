@@ -18,6 +18,56 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from pipeline.objectives import build_objective  # noqa: E402
 
+
+def extract_objective_dict(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Return ``{name, k}`` from a config dict, supporting both schemas.
+
+    New schema reads ``hpo.objective.formula``; legacy schema reads
+    ``optimization.objective``. Multi-objective configs return None
+    (no single-objective formula to score against).
+    """
+    hpo = config.get("hpo")
+    if isinstance(hpo, dict):
+        obj = hpo.get("objective") or {}
+        if isinstance(obj, dict):
+            if obj.get("mode") == "multi":
+                return None
+            formula = obj.get("formula") or {}
+            if isinstance(formula, dict) and formula:
+                return {
+                    "name": str(formula.get("name") or "neg_error"),
+                    "k": float(formula.get("k") or 50.0),
+                }
+    legacy = (config.get("optimization") or {}).get("objective") or {}
+    if isinstance(legacy, dict) and legacy:
+        return {
+            "name": str(legacy.get("name") or "neg_error"),
+            "k": float(legacy.get("k") or 50.0),
+        }
+    if isinstance(legacy, str) and legacy:
+        return {"name": legacy, "k": 50.0}
+    return None
+
+
+def extract_model_section(config: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return ``(backend, defaults_dict)`` for the model section.
+
+    Supports both new (``model.type``/``model.mlp``/``model.lut``) and
+    legacy (``optimization.backend``/``optimization.model_defaults``/
+    ``optimization.lut_defaults``) schemas.
+    """
+    model_section = config.get("model") or {}
+    optimization = config.get("optimization") or {}
+    backend = (model_section.get("type") or optimization.get("backend") or "").lower()
+    if backend == "lut":
+        defaults = model_section.get("lut") or optimization.get("lut_defaults") or {}
+    elif backend == "mlp":
+        defaults = model_section.get("mlp") or optimization.get("model_defaults") or {}
+    else:
+        defaults = {}
+    return backend, defaults
+
+
 # Optional sync support (zero mandatory dependency — module may not be installed)
 try:
     from sync.orchestrator import RunSyncOrchestrator  # type: ignore[import]
@@ -116,6 +166,18 @@ class RunData:
     wandb_entity: str | None
     wandb_project: str | None
 
+    # HPO optimizer that drove the trials ("wandb" | "ax" | None for legacy runs).
+    # When optimizer == "ax", sweep_id is a synthesized "ax-<run-id>" token, not
+    # a real W&B sweep identifier; W&B run-name lookup is skipped accordingly.
+    optimizer: str | None = None
+
+    # HPO strategy ("bayes" | "random" | "grid") and objective mode
+    # ("single" | "multi"), both read from hpo.{strategy,objective.mode}.
+    strategy: str | None = None
+    objective_mode: str | None = None
+    outcome_constraints: list[str] = field(default_factory=list)
+    input_constraints: list[str] = field(default_factory=list)
+
     name: str | None = None
     experiment: str | None = None
 
@@ -158,6 +220,12 @@ class RunIndexData:
     # Configured texture metric for this run (mse_gpu | mse_cpu | flip_gpu | flip_cpu).
     # Read from the run's config; used by dashboards to label the active error metric.
     metric_name: str | None = None
+    # HPO metadata pulled from the run's config.hpo block.
+    optimizer: str | None = None  # "wandb" | "ax"
+    strategy: str | None = None  # "bayes" | "random" | "grid"
+    objective_mode: str | None = None  # "single" | "multi"
+    outcome_constraints: list[str] = field(default_factory=list)
+    input_constraints: list[str] = field(default_factory=list)
     name: str | None = None
     experiment: str | None = None
 
@@ -185,6 +253,28 @@ def _pick_error_value(d: dict[str, Any], suffix: str) -> Any:
     if val is None:
         val = d.get(f"mse_{suffix}")
     return val
+
+
+def _pick_trial_metric(ts: dict[str, Any], key: str) -> Any:
+    """Read a trial metric from the new `metrics` sub-dict, fall back to legacy flat keys.
+
+    The HPO refactor moved per-trial metrics under
+    ``sweep.trials[i].metrics.{error,speedup,objective_score,...}``. Older runs
+    stored them at the trial top level as ``error_mean`` / ``mse_mean`` /
+    ``speedup_ratio_mean`` / ``objective_score``.
+    """
+    metrics = ts.get("metrics") or {}
+    if key in metrics:
+        return metrics[key]
+    if key == "error":
+        return (
+            ts.get("error_mean")
+            if ts.get("error_mean") is not None
+            else ts.get("mse_mean")
+        )
+    if key == "speedup":
+        return ts.get("speedup_ratio_mean")
+    return ts.get(key)
 
 
 _RUN_TIMESTAMP_RE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|\d{8})_(?P<time>\d{6})")
@@ -512,21 +602,35 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
     objective_name = "neg_error"
     objective_k = 50.0
     metric_name: str | None = None
+    strategy: str | None = None
+    objective_mode: str | None = None
+    outcome_constraints: list[str] = []
+    input_constraints: list[str] = []
+    optimizer_from_cfg: str | None = None
     for cfg_name in ("resolved_config.json", "config.json"):
         cfg_path = run_dir / cfg_name
         if cfg_path.exists():
             try:
                 with open(cfg_path) as _f:
                     cfg = json.load(_f)
-                objective_raw = (cfg.get("optimization") or {}).get("objective") or {}
-                if isinstance(objective_raw, dict):
+                objective_raw = extract_objective_dict(cfg)
+                if objective_raw:
                     objective_name = str(objective_raw.get("name") or "neg_error")
                     objective_k = float(objective_raw.get("k") or 50.0)
-                elif objective_raw:
-                    objective_name = str(objective_raw)
                 eval_cfg = cfg.get("evaluation") or {}
                 if isinstance(eval_cfg.get("metric"), str):
                     metric_name = eval_cfg["metric"]
+                hpo_cfg = cfg.get("hpo") or {}
+                if isinstance(hpo_cfg.get("optimizer"), str):
+                    optimizer_from_cfg = hpo_cfg["optimizer"]
+                if isinstance(hpo_cfg.get("strategy"), str):
+                    strategy = hpo_cfg["strategy"]
+                obj_cfg = hpo_cfg.get("objective") or {}
+                if isinstance(obj_cfg.get("mode"), str):
+                    objective_mode = obj_cfg["mode"]
+                cons_cfg = hpo_cfg.get("constraints") or {}
+                outcome_constraints = [str(c) for c in (cons_cfg.get("outcome") or [])]
+                input_constraints = [str(c) for c in (cons_cfg.get("input") or [])]
             except Exception:
                 pass
             break
@@ -538,10 +642,10 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
     for trial in trials:
         if trial.get("status") != "succeeded":
             continue
-        obj = trial.get("objective_score")
+        obj = _pick_trial_metric(trial, "objective_score")
         if obj is None:
-            error = _pick_error_value(trial, "mean")
-            speedup = trial.get("speedup_ratio_mean")
+            error = _pick_trial_metric(trial, "error")
+            speedup = _pick_trial_metric(trial, "speedup")
             if error is not None and speedup is not None:
                 try:
                     obj = build_objective(objective_name, {"k": objective_k}).evaluate(
@@ -571,14 +675,21 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         started_at=_parse_datetime(run_dir.name),
         total_duration_s=summary.get("total_duration_s"),
         status="failure" if summary.get("error") else "success",
-        error_mean=_pick_error_value(best_trial, "mean") if best_trial else None,
-        speedup_ratio_mean=best_trial.get("speedup_ratio_mean") if best_trial else None,
+        error_mean=_pick_trial_metric(best_trial, "error") if best_trial else None,
+        speedup_ratio_mean=_pick_trial_metric(best_trial, "speedup")
+        if best_trial
+        else None,
         best_trial_id=best_trial.get("trial_id") if best_trial else None,
         suite_id=summary.get("suite_id"),
         is_local=True,
         objective_name=objective_name,
         objective_k=objective_k,
         metric_name=metric_name,
+        optimizer=optimizer_from_cfg or summary.get("optimizer"),
+        strategy=strategy,
+        objective_mode=objective_mode,
+        outcome_constraints=outcome_constraints,
+        input_constraints=input_constraints,
         name=summary.get("name"),
         experiment=summary.get("experiment"),
     )
@@ -805,20 +916,38 @@ def load_run(run_dir: str | Path) -> RunData:
     wandb_dir = run_dir / "wandb"
 
     # ── Objective config ──────────────────────────────────────────────────
-    opt_cfg = config.get("optimization", {}) or {}
-    objective_raw = opt_cfg.get("objective") or {}
-    if isinstance(objective_raw, dict):
-        objective_name: str = str(objective_raw.get("name") or "neg_error")
-        objective_k: float = float(objective_raw.get("k") or 50.0)
-    else:
-        objective_name = str(objective_raw) if objective_raw else "neg_error"
+    # New schema: hpo.objective.{mode, formula:{name,k}}.
+    # Legacy schema (read-only fallback): optimization.objective.{name,k}.
+    hpo_cfg = config.get("hpo") or {}
+    objective_cfg = (
+        hpo_cfg.get("objective") if isinstance(hpo_cfg, dict) else {}
+    ) or {}
+    formula_raw = objective_cfg.get("formula") or {}
+    if isinstance(formula_raw, dict) and formula_raw:
+        objective_name = str(formula_raw.get("name") or "neg_error")
+        objective_k = float(formula_raw.get("k") or 50.0)
+    elif isinstance(objective_cfg, dict) and objective_cfg.get("mode") == "multi":
+        # Multi-objective: no scalar formula. The dashboard treats this as
+        # "no per-trial objective score" — handled downstream.
+        objective_name = "neg_error"
         objective_k = 50.0
+    else:
+        # Legacy fallback for resolved_config.json files written by older runs.
+        opt_cfg = config.get("optimization", {}) or {}
+        legacy_obj = opt_cfg.get("objective") or {}
+        if isinstance(legacy_obj, dict):
+            objective_name = str(legacy_obj.get("name") or "neg_error")
+            objective_k = float(legacy_obj.get("k") or 50.0)
+        else:
+            objective_name = str(legacy_obj) if legacy_obj else "neg_error"
+            objective_k = 50.0
 
     # ── Per-trial data ────────────────────────────────────────────────────
     trials: list[TrialData] = []
     for ts in summary.get("sweep", {}).get("trials", []):
         trial_id = ts["trial_id"]
-        trial_dir = run_dir / "sweep" / "trials" / f"trial_{trial_id}"
+        dir_name = trial_id if trial_id.startswith("trial_") else f"trial_{trial_id}"
+        trial_dir = run_dir / "sweep" / "trials" / dir_name
 
         with open(trial_dir / "hparams.json") as f:
             hparams = json.load(f)
@@ -854,11 +983,11 @@ def load_run(run_dir: str | Path) -> RunData:
         error_map_exr = trial_dir / "error_map.exr"
         error_map_path: Path | None = error_map_exr if error_map_exr.exists() else None
 
-        trial_error = _pick_error_value(ts, "mean")
-        trial_speedup = ts.get("speedup_ratio_mean")
+        trial_error = _pick_trial_metric(ts, "error")
+        trial_speedup = _pick_trial_metric(ts, "speedup")
 
         # Read stored objective_score; compute from metrics when absent (old runs).
-        obj_score: float | None = ts.get("objective_score")
+        obj_score: float | None = _pick_trial_metric(ts, "objective_score")
         if obj_score is None and trial_error is not None and trial_speedup is not None:
             try:
                 obj_score = build_objective(
@@ -903,7 +1032,15 @@ def load_run(run_dir: str | Path) -> RunData:
         wandb_entity = meta.get("entity")
         wandb_project = meta.get("project")
 
-    if wandb_entity and wandb_project and sweep_id:
+    optimizer = summary.get("optimizer") or summary.get("sweep", {}).get("optimizer")
+
+    # Only resolve W&B run names from a real W&B sweep id. Ax-driven runs use
+    # a synthesised "ax-<run-id>" token in sweep_id_file; the W&B API would
+    # return 404 for it, so skip the lookup.
+    is_real_wandb_sweep = bool(
+        sweep_id and not sweep_id.startswith("ax-") and optimizer != "ax"
+    )
+    if wandb_entity and wandb_project and sweep_id and is_real_wandb_sweep:
         run_names = _fetch_wandb_run_names(wandb_entity, wandb_project, sweep_id)
         for trial in trials:
             trial.wandb_run_name = run_names.get(trial.trial_id)
@@ -934,6 +1071,21 @@ def load_run(run_dir: str | Path) -> RunData:
         sweep_id=sweep_id,
         wandb_entity=wandb_entity,
         wandb_project=wandb_project,
+        optimizer=optimizer,
+        strategy=hpo_cfg.get("strategy") if isinstance(hpo_cfg, dict) else None,
+        objective_mode=objective_cfg.get("mode")
+        if isinstance(objective_cfg, dict)
+        else None,
+        outcome_constraints=[
+            str(c) for c in ((hpo_cfg.get("constraints") or {}).get("outcome") or [])
+        ]
+        if isinstance(hpo_cfg, dict)
+        else [],
+        input_constraints=[
+            str(c) for c in ((hpo_cfg.get("constraints") or {}).get("input") or [])
+        ]
+        if isinstance(hpo_cfg, dict)
+        else [],
         name=summary.get("name") or config.get("name"),
         experiment=summary.get("experiment") or config.get("experiment"),
     )

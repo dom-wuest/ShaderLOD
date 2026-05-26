@@ -89,6 +89,58 @@ def _metric_short_label(metric_name: str | None) -> str | None:
     return head or None
 
 
+_METHOD_LABELS = {"bayes": "BO", "random": "RNG", "grid": "GRID"}
+_OPT_LABELS = {"wandb": "W&B", "ax": "Ax"}
+
+
+def _method_label(strategy: str | None, objective_mode: str | None) -> str:
+    base = _METHOD_LABELS.get((strategy or "").lower(), (strategy or "").upper() or "—")
+    if base == "BO" and (objective_mode or "").lower() == "multi":
+        return "MOBO"
+    return base
+
+
+def _optimizer_label(optimizer: str | None) -> str:
+    return _OPT_LABELS.get((optimizer or "").lower(), optimizer or "—")
+
+
+def _objective_cell(run: Any) -> str:
+    """'<METHOD>[ constrained] (<OPT>) : <formula>' — formula omitted for multi.
+
+    Legacy runs without hpo.{strategy,optimizer} fall back to just the formula
+    so the cell doesn't read "— (—) : <formula>".
+    """
+    strategy = getattr(run, "strategy", None)
+    optimizer = getattr(run, "optimizer", None)
+    objective_mode = getattr(run, "objective_mode", None)
+
+    formula = _fmt_objective(
+        {
+            "name": getattr(run, "objective_name", None),
+            "k": getattr(run, "objective_k", 50.0),
+        },
+        None,
+    )
+
+    if not strategy and not optimizer:
+        return (
+            formula
+            if (objective_mode or "").lower() != "multi"
+            else "(multi-objective)"
+        )
+
+    parts = [_method_label(strategy, objective_mode)]
+    if getattr(run, "outcome_constraints", None) or getattr(
+        run, "input_constraints", None
+    ):
+        parts.append("constrained")
+    parts.append(f"({_optimizer_label(optimizer)})")
+    head = " ".join(parts)
+    if (objective_mode or "").lower() == "multi":
+        return head
+    return f"{head} : {formula}"
+
+
 def _fmt_objective(obj: Any, metric_name: str | None = None) -> str:
     if obj is None:
         return "—"
@@ -724,13 +776,17 @@ def _config_sections(run: RunData) -> list:
     """Return [run-config Details, dataset-stats Details] for the config panel."""
     signature = _signature_details(run)
     config = run.config
+    # New schema: model.{type, mlp, lut}; legacy fallback: optimization.{backend, model_defaults, lut_defaults}.
+    model_section = config.get("model") or {}
     optimization = config.get("optimization", {}) or {}
     evaluation = config.get("evaluation", {}) or {}
-    backend = (optimization.get("backend") or run.backend or "").lower()
+    backend = (
+        model_section.get("type") or optimization.get("backend") or run.backend or ""
+    ).lower()
     varied_keys = set(run.varied_hparam_keys)
 
     if backend == "lut":
-        model_cfg = optimization.get("lut_defaults", {}) or {}
+        model_cfg = model_section.get("lut") or optimization.get("lut_defaults") or {}
         model_rows = [
             _config_item(
                 "resolution",
@@ -748,7 +804,7 @@ def _config_sections(run: RunData) -> list:
             _config_item("domain", model_cfg.get("domain")),
         ]
     else:
-        model_cfg = optimization.get("model_defaults", {}) or {}
+        model_cfg = model_section.get("mlp") or optimization.get("model_defaults") or {}
         model_rows = [
             _config_item(
                 "hidden layers",
@@ -825,8 +881,11 @@ def _parse_sort_value(column_id: str, value: Any) -> Any:
         return value
     if column_id == "total_duration_s" and isinstance(value, str):
         return float(value.rstrip("s"))
-    if column_id in {"best_mse", "best_speedup"} and isinstance(value, str):
-        return float(value)
+    if column_id in {"error", "speedup"} and isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
     return value
 
 
@@ -1264,7 +1323,9 @@ def _run_metric_name(run: RunData) -> str | None:
 
 def _overview_panel_children(run: RunData) -> list:
     """Key run stats for the top-left overview panel."""
-    objective_raw = (run.config.get("optimization") or {}).get("objective")
+    from loader import extract_objective_dict
+
+    objective_raw = extract_objective_dict(run.config)
     signature = _signature_details(run)
     metric_name = _run_metric_name(run)
 
@@ -1276,13 +1337,33 @@ def _overview_panel_children(run: RunData) -> list:
     except Exception:
         pass
 
+    objective_mode = (getattr(run, "objective_mode", None) or "").lower()
+    objective_value = (
+        "(multi-objective)"
+        if objective_mode == "multi"
+        else _fmt_objective(objective_raw, None)
+    )
     items: list[tuple[str, str]] = [
         ("shader", _fmt_scalar(run.shader_id)),
         ("target", signature["signature"]),
         ("trials", str(len(run.trials))),
         ("best", _fmt_scalar(run.best_trial_id) if run.best_trial_id else "—"),
-        ("objective", _fmt_objective(objective_raw, metric_name)),
+        ("objective", objective_value),
+        ("metric", _metric_short_label(metric_name) or "—"),
+        ("optimizer", _optimizer_label(getattr(run, "optimizer", None))),
+        (
+            "method",
+            _method_label(
+                getattr(run, "strategy", None), getattr(run, "objective_mode", None)
+            ),
+        ),
     ]
+    input_cons = getattr(run, "input_constraints", None) or []
+    outcome_cons = getattr(run, "outcome_constraints", None) or []
+    if input_cons:
+        items.append(("input constraints", ", ".join(input_cons)))
+    if outcome_cons:
+        items.append(("output constraints", ", ".join(outcome_cons)))
     if suite_id:
         items.insert(1, ("suite", str(suite_id)))
     if run.experiment:
@@ -1495,13 +1576,10 @@ def _run_row(run: RunIndexData) -> dict:
         "experiment": run.experiment or "—",
         "total_duration_s": _fmt_duration(run.total_duration_s),
         "status": _fmt_status(run.status),
-        "best_error": _fmt_sci(run.error_mean) if is_success else "—",
-        "best_speedup": _fmt_ratio(run.speedup_ratio_mean) if is_success else "—",
-        "objective": _fmt_objective(
-            {"name": run.objective_name, "k": run.objective_k}, run.metric_name
-        )
-        if is_success
-        else "—",
+        "error": _fmt_sci(run.error_mean) if is_success else "—",
+        "speedup": _fmt_ratio(run.speedup_ratio_mean) if is_success else "—",
+        "objective": _objective_cell(run) if is_success else "—",
+        "metric": _metric_short_label(run.metric_name) or "—",
         "backend": run.backend,
         "is_local": run.is_local,
     }
@@ -1544,9 +1622,10 @@ def _make_run_table(
             {"name": "experiment", "id": "experiment"},
             {"name": "total duration", "id": "total_duration_s"},
             {"name": "success / failure", "id": "status"},
-            {"name": "best error", "id": "best_error"},
-            {"name": "best speedup", "id": "best_speedup"},
+            {"name": "error", "id": "error"},
+            {"name": "speedup", "id": "speedup"},
             {"name": "objective", "id": "objective"},
+            {"name": "metric", "id": "metric"},
             {"name": "backend", "id": "backend"},
         ],
         tooltip_data=tooltip_data or None,
@@ -1954,7 +2033,8 @@ _COMPARE_IGNORE_KEYS = (
     "started_at",
     "output_dir",
     "_meta",
-    "optimization.wandb.tags",
+    "optimization.wandb.tags",  # legacy schema
+    "logging.wandb.tags",
 )
 
 
@@ -1979,13 +2059,18 @@ def _is_ignored_config_key(key: str) -> bool:
 # from the equality check; if the remaining values are all identical, the key
 # is dropped from the diff entirely.
 _BACKEND_SCOPED_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("optimization.model_defaults.", ("mlp",)),
-    ("optimization.lut_defaults.", ("lut",)),
+    ("optimization.model_defaults.", ("mlp",)),  # legacy schema
+    ("optimization.lut_defaults.", ("lut",)),  # legacy schema
+    ("model.mlp.", ("mlp",)),
+    ("model.lut.", ("lut",)),
 )
 
 # Prefixes that should be compared *within each backend group separately* — the
 # key is included if it differs within at least one group.
-_PER_BACKEND_PREFIXES: tuple[str, ...] = ("optimization.sweep.parameters.",)
+_PER_BACKEND_PREFIXES: tuple[str, ...] = (
+    "optimization.sweep.parameters.",  # legacy schema
+    "hpo.parameters.",
+)
 
 
 def _key_backend_scope(key: str) -> tuple[str, ...] | None:
@@ -2349,7 +2434,9 @@ def _compare_metric_grid_children(
         bt = _best_trial_of(r)
         return _fmt_sci(bt.error_mean) if bt else "—"
 
-    def _best_hparam(backend: str, defaults_key: str, field: str, fmt: Any):
+    def _best_hparam(
+        backend: str, model_key: str, defaults_key: str, field: str, fmt: Any
+    ):
         """Return the best trial's value for ``field`` — hparams override defaults."""
 
         def _read(r: RunData) -> str:
@@ -2358,20 +2445,26 @@ def _compare_metric_grid_children(
             bt = _best_trial_of(r)
             if bt is not None and field in bt.hparams:
                 return fmt(bt.hparams.get(field))
-            defaults = (r.config.get("optimization") or {}).get(defaults_key) or {}
+            # New schema: model.<model_key>; legacy: optimization.<defaults_key>.
+            model_section = r.config.get("model") or {}
+            defaults = (
+                model_section.get(model_key)
+                or (r.config.get("optimization") or {}).get(defaults_key)
+                or {}
+            )
             return fmt(defaults.get(field))
 
         return _read
 
     def _model_default(field: str, *, fmt: Any = _fmt_scalar):
-        return _best_hparam("mlp", "model_defaults", field, fmt)
+        return _best_hparam("mlp", "mlp", "model_defaults", field, fmt)
 
     def _lut_default(field: str, *, fmt: Any = _fmt_scalar):
-        return _best_hparam("lut", "lut_defaults", field, fmt)
+        return _best_hparam("lut", "lut", "lut_defaults", field, fmt)
 
     rows: list[html.Div] = [
-        _row("Speedup", "speedup", _best_speedup),
-        _row("Error", "error", _best_error),
+        _row("speedup", "speedup", _best_speedup),
+        _row("error", "error", _best_error),
     ]
 
     if has_mlp:
@@ -2829,13 +2922,12 @@ def _build_compare_view(run_paths: list[str]) -> list:
         ]
 
     # Objective consistency check — pareto still renders, but with a warning note.
+    from loader import extract_objective_dict
+
     objectives = []
     for r in runs:
-        obj = (r.config.get("optimization") or {}).get("objective")
-        if isinstance(obj, dict):
-            objectives.append((obj.get("name"), obj.get("k")))
-        else:
-            objectives.append((obj, None))
+        obj = extract_objective_dict(r.config) or {}
+        objectives.append((obj.get("name"), obj.get("k")))
     objectives_consistent = len(set(objectives)) <= 1
 
     section_style: dict = {
@@ -2869,7 +2961,7 @@ def _build_compare_view(run_paths: list[str]) -> list:
                     ),
                     html.Button(
                         "Clear",
-                        id="compare-clear-btn",
+                        id={"type": "compare-clear-btn", "idx": 0},
                         n_clicks=0,
                         style={
                             "marginLeft": "12px",
@@ -3605,18 +3697,23 @@ def build_app(
     @app.callback(
         Output("compare-selection-store", "data"),
         Input({"type": "compare-run-cell", "idx": ALL, "metric": ALL}, "n_clicks"),
-        Input("compare-clear-btn", "n_clicks"),
+        Input({"type": "compare-clear-btn", "idx": ALL}, "n_clicks"),
         Input("view-mode-store", "data"),
         Input("selected-runs-store", "data"),
         State("compare-selection-store", "data"),
         prevent_initial_call=True,
     )
     def update_compare_selection(
-        cell_clicks, _clear_clicks, mode, _selected_runs, current
+        cell_clicks, clear_clicks, mode, _selected_runs, current
     ):
         triggered = ctx.triggered_id
         # Reset selection whenever we (re)enter compare mode or the run set changes.
-        if triggered in ("view-mode-store", "selected-runs-store", "compare-clear-btn"):
+        if triggered in ("view-mode-store", "selected-runs-store"):
+            return None
+        if isinstance(triggered, dict) and triggered.get("type") == "compare-clear-btn":
+            # Ignore the initial mount pulse so we don't clear before any click.
+            if not clear_clicks or not any(c for c in clear_clicks if c):
+                return no_update
             return None
         if isinstance(triggered, dict) and triggered.get("type") == "compare-run-cell":
             # Ignore the initial "click=0" pulse that fires when buttons first mount.

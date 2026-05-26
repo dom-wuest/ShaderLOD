@@ -725,11 +725,13 @@ def _make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
     """Scatter of objective score per trial with best-so-far frontier line."""
     fig = go.Figure()
 
-    objective_raw = (run.config.get("optimization") or {}).get("objective") or {}
-    if isinstance(objective_raw, dict):
-        objective_name = str(objective_raw.get("name") or "neg_error")
-    else:
-        objective_name = str(objective_raw) if objective_raw else "neg_error"
+    from loader import extract_objective_dict
+
+    objective_dict = extract_objective_dict(run.config) or {
+        "name": "neg_error",
+        "k": 50.0,
+    }
+    objective_name = str(objective_dict.get("name") or "neg_error")
 
     # Legacy: "mse_mean" was a minimisation objective. All current objectives in
     # the registry are maximisation. We keep the alias readable but always treat
@@ -855,9 +857,8 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
     columns = [{"name": "trial_id", "id": "trial_id"}]
     for key in varied:
         columns.append({"name": key, "id": key})
-    error_col_label = f"{_metric_label_for_run(run).lower()}_mean"
     columns += [
-        {"name": error_col_label, "id": "error_mean"},
+        {"name": "error", "id": "error_mean"},
         {"name": "speedup", "id": "speedup"},
         {"name": "objective", "id": "objective"},
         {
