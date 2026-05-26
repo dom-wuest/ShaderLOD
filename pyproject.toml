@@ -3,8 +3,9 @@ name = "learned-surrogates-for-shader-subroutines"
 version = "0.3.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
+    "ax-platform>=1.2.4",
     "colored>=2.3.2",
     "dash>=4.1.0",
     "flip-evaluator>=1.7",
