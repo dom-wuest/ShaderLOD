@@ -303,13 +303,66 @@ def _parse_run_id(run_id: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+_TRIAL_WANDB_DIR_CACHE: dict[Path, dict[str, Path]] = {}
+
+
+def _build_trial_to_wandb_dir_map(wandb_dir: Path) -> dict[str, Path]:
+    """Map ``trial_id`` → wandb run subdir for one run.
+
+    W&B sweep agents name their dirs ``run-<ts>-<trial_id>``, so the legacy
+    glob ``run-*-<trial_id>`` works. Fixed configs (no parameter sweep) and
+    the Ax optimizer instead let W&B pick a random run id, so the trial
+    can only be recovered from each run's ``wandb-summary.json`` field
+    ``trial/id``. We build both sides here and cache per ``wandb_dir``.
+    """
+    if not wandb_dir.exists():
+        return {}
+    cached = _TRIAL_WANDB_DIR_CACHE.get(wandb_dir)
+    if cached is not None:
+        return cached
+
+    mapping: dict[str, Path] = {}
+    for run_subdir in wandb_dir.iterdir():
+        if not run_subdir.is_dir() or not run_subdir.name.startswith("run-"):
+            continue
+        # Legacy: W&B sweep agent encodes trial_id as the run id suffix.
+        suffix = run_subdir.name.rsplit("-", 1)[-1]
+        if suffix.startswith("trial_"):
+            mapping.setdefault(suffix, run_subdir)
+            continue
+        # Otherwise read the per-run summary for the trial/id we logged.
+        summary_path = run_subdir / "files" / "wandb-summary.json"
+        if not summary_path.exists():
+            continue
+        try:
+            with open(summary_path) as f:
+                summary = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        tid = summary.get("trial/id")
+        if isinstance(tid, str) and tid:
+            mapping.setdefault(tid, run_subdir)
+
+    _TRIAL_WANDB_DIR_CACHE[wandb_dir] = mapping
+    return mapping
+
+
+def _find_wandb_run_dir(wandb_dir: Path, trial_id: str) -> Path | None:
+    """Locate the wandb run subdir for a trial, handling sweep / fixed / Ax layouts."""
+    # Fast path: legacy sweep-style naming.
+    matches = list(wandb_dir.glob(f"run-*-{trial_id}"))
+    if matches:
+        return matches[0]
+    return _build_trial_to_wandb_dir_map(wandb_dir).get(trial_id)
+
+
 def _load_wandb_history(wandb_dir: Path, trial_id: str) -> TrainingHistory | None:
     """Parse per-epoch train/val loss from the local W&B protobuf binary."""
-    matches = list(wandb_dir.glob(f"run-*-{trial_id}"))
-    if not matches:
+    run_subdir = _find_wandb_run_dir(wandb_dir, trial_id)
+    if run_subdir is None:
         return None
 
-    wandb_files = list(matches[0].glob("*.wandb"))
+    wandb_files = list(run_subdir.glob("*.wandb"))
     if not wandb_files:
         return None
 
@@ -361,10 +414,10 @@ def _load_wandb_history(wandb_dir: Path, trial_id: str) -> TrainingHistory | Non
 
 def _read_wandb_run_meta(wandb_dir: Path, trial_id: str) -> dict[str, str]:
     """Read entity and project name from the 'run' record in the W&B binary."""
-    matches = list(wandb_dir.glob(f"run-*-{trial_id}"))
-    if not matches:
+    run_subdir = _find_wandb_run_dir(wandb_dir, trial_id)
+    if run_subdir is None:
         return {}
-    wandb_files = list(matches[0].glob("*.wandb"))
+    wandb_files = list(run_subdir.glob("*.wandb"))
     if not wandb_files:
         return {}
 

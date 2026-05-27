@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from pipeline.objectives import build_objective  # noqa: E402
 from loader import OutputIndexData, RunIndexData, load_output_index  # noqa: E402
-from loader import RunData, _run_index_from_summary  # noqa: E402
+from loader import RunData, _find_wandb_run_dir, _run_index_from_summary  # noqa: E402
 from sweep_dashboard import (  # noqa: E402
     _build_table,
     _compute_error_map_image,
@@ -1198,15 +1198,16 @@ def _load_trial_wandb_summaries(run: RunData) -> dict[str, dict]:
     if not wandb_dir.exists():
         return result
     for trial in run.trials:
-        for match in wandb_dir.glob(f"run-*-{trial.trial_id}"):
-            summary_path = match / "files" / "wandb-summary.json"
-            if summary_path.exists():
-                try:
-                    with open(summary_path) as f:
-                        result[trial.trial_id] = json.load(f)
-                except Exception:
-                    pass
-            break
+        match = _find_wandb_run_dir(wandb_dir, trial.trial_id)
+        if match is None:
+            continue
+        summary_path = match / "files" / "wandb-summary.json"
+        if summary_path.exists():
+            try:
+                with open(summary_path) as f:
+                    result[trial.trial_id] = json.load(f)
+            except Exception:
+                pass
     return result
 
 
