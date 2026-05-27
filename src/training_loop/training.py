@@ -11,6 +11,7 @@ import slangpy as spy
 import wandb
 from slangpy.experimental.gridarg import grid
 
+from common import ParallelReducer
 from rtxns.NeuralModules import CoopVecModule
 from training_buffer.TrainingSampleBuffer import TrainingSampleBuffer
 from training_loop.batch_provider import DatasetBatchProvider
@@ -193,6 +194,7 @@ def _evaluate_dataset_loss(
     dataset: TrainingSampleBuffer,
     sample_count: int,
     sample_loss_buffer: spy.NDBuffer,
+    reducer: ParallelReducer,
 ) -> float:
     cmd = device.create_command_encoder()
     eval_dataset_loss_fn.append_to(
@@ -203,10 +205,11 @@ def _evaluate_dataset_loss(
         sampleIndex=grid((sample_count,)),
     )
     device.submit_command_buffer(cmd.finish())
-    device.wait()
 
-    loss_np = sample_loss_buffer.to_numpy()[:sample_count]
-    return float(np.mean(loss_np))
+    loss_sum = float(
+        reducer.reduce_buffer_sum(sample_loss_buffer, count=sample_count)[0]
+    )
+    return loss_sum / sample_count
 
 
 def train_model(
@@ -326,11 +329,19 @@ def train_model(
             )
         )
 
-    max_loss_samples = max(training_sample_count, validation_sample_count)
-    sample_loss_buffer = spy.NDBuffer(device, "float", shape=(max_loss_samples,))
+    # The batch provider wrap-pads the final batch up to batch_size, so the
+    # per-epoch loss buffer must hold one slot per scheduled sample slot, not
+    # per unique training sample.
+    num_batches_per_epoch = math.ceil(training_sample_count / config.batch_size)
+    train_sample_loss_buffer = spy.NDBuffer(
+        device, "float", shape=(num_batches_per_epoch * config.batch_size,)
+    )
+    validation_sample_loss_buffer = spy.NDBuffer(
+        device, "float", shape=(validation_sample_count,)
+    )
+    reducer = ParallelReducer(device)
 
     rng = np.random.default_rng(seed=config.random_seed)
-    num_batches_per_epoch = math.ceil(training_sample_count / config.batch_size)
     loss_scale = config.grad_scale / config.batch_size
 
     run.define_metric("train/epoch")
@@ -363,6 +374,7 @@ def train_model(
 
         train_start = time.time()
         batches_run = 0
+        samples_written_this_epoch = 0
         last_learning_rate = 0.0
 
         cmd = device.create_command_encoder()
@@ -387,6 +399,7 @@ def train_model(
                 model,
                 train_dataset,
                 epoch_index_buffer,
+                train_sample_loss_buffer,
                 batchOffset=batch_offset,
                 lossScale=loss_scale,
                 sampleSlot=grid((batch_count,)),
@@ -408,25 +421,17 @@ def train_model(
 
             optimizer_step += 1
             batches_run += 1
+            samples_written_this_epoch += int(batch_count)
 
         device.submit_command_buffer(cmd.finish())
-        device.wait()
 
+        train_loss_sum = float(
+            reducer.reduce_buffer_sum(
+                train_sample_loss_buffer, count=samples_written_this_epoch
+            )[0]
+        )
+        train_loss = train_loss_sum / samples_written_this_epoch
         train_duration_s = time.time() - train_start
-
-        train_eval_start = time.time()
-        train_eval_dataset, train_eval_count = (
-            batch_provider.get_training_eval_dataset()
-        )
-        train_loss = _evaluate_dataset_loss(
-            device=device,
-            eval_dataset_loss_fn=eval_dataset_loss_fn,
-            model=model,
-            dataset=train_eval_dataset,
-            sample_count=train_eval_count,
-            sample_loss_buffer=sample_loss_buffer,
-        )
-        train_eval_duration_s = time.time() - train_eval_start
 
         validation_start = time.time()
         validation_eval_dataset, validation_eval_count = (
@@ -438,7 +443,8 @@ def train_model(
             model=model,
             dataset=validation_eval_dataset,
             sample_count=validation_eval_count,
-            sample_loss_buffer=sample_loss_buffer,
+            sample_loss_buffer=validation_sample_loss_buffer,
+            reducer=reducer,
         )
         validation_duration_s = time.time() - validation_start
 
@@ -455,7 +461,6 @@ def train_model(
             "train/learning_rate_last": last_learning_rate,
             "train/epoch_duration_s": epoch_duration_s,
             "train/training_duration_s": train_duration_s,
-            "train/loss_eval_duration_s": train_eval_duration_s,
             "validation/loss": validation_loss,
             "validation/num_samples": int(validation_sample_count),
             "validation/duration_s": validation_duration_s,

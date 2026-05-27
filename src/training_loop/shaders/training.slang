@@ -93,6 +93,7 @@ void TrainBatch<
     Model model,
     TrainingSampleBuffer<float, NumInputs + NumOutputs> dataset,
     NDBuffer<uint, 1> epochIndices,
+    RWNDBuffer<float, 1> sampleLoss,
     uint batchOffset,
     uint sampleSlot,
     float lossScale)
@@ -112,6 +113,13 @@ void TrainBatch<
         predictedF[i] = predicted[i].toFloat();
 
     var targetF = rtxns::CoopVecFromArray<float, NumOutputs>(target);
+    var lossValue = Loss.value(targetF, predictedF, CoopVec<float, NumOutputs>(1.0f));
+    float lossScalar = 0.0f;
+    [ForceUnroll]
+    for (int i = 0; i < NumOutputs; ++i)
+        lossScalar += lossValue[i];
+    sampleLoss[batchOffset + sampleSlot] = lossScalar / float(NumOutputs);
+
     var lossDeriv = Loss.deriv(targetF, predictedF, CoopVec<float, NumOutputs>(lossScale));
 
     CoopVec<half, NumOutputs> lossDerivT = CoopVec<half, NumOutputs>(0.0h);
