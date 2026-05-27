@@ -212,6 +212,126 @@ def test_rgba_gaussian(device: spy.Device) -> None:
     np.testing.assert_allclose(gpu_sum, expected_sum)
 
 
+def _make_float_ndbuffer(device: spy.Device, values: np.ndarray) -> spy.NDBuffer:
+    assert values.dtype == np.float32 and values.ndim == 1
+    buf = spy.NDBuffer(device, "float", shape=(values.shape[0],))
+    buf.copy_from_numpy(values)
+    return buf
+
+
+def test_channels_specialization_shared_across_textures_and_buffers(
+    input_texture: spy.Texture, device: spy.Device
+) -> None:
+    reducer = ParallelReducer(device)
+
+    rgba_expected = _sum_over_pixels(input_texture.to_numpy())
+    rgba_first = reducer.reduce_texture_sum(input_texture)
+
+    gray_width, gray_height = 37, 41
+    gray_values = np.random.default_rng(3).random(
+        (gray_height, gray_width), dtype=np.float32
+    )
+    gray_texture = device.create_texture(
+        width=gray_width,
+        height=gray_height,
+        format=spy.Format.r32_float,
+        usage=spy.TextureUsage.shader_resource,
+        data=gray_values,
+    )
+    gray_expected = _sum_over_pixels(gray_values)
+    gray_sum = reducer.reduce_texture_sum(gray_texture)
+
+    buf_values = np.random.default_rng(5).random(12345, dtype=np.float32)
+    buf = _make_float_ndbuffer(device, buf_values)
+    buf_expected = buf_values.astype(np.float64).sum()
+    buf_sum = reducer.reduce_buffer_sum(buf)
+
+    rgba_second = reducer.reduce_texture_sum(input_texture)
+
+    np.testing.assert_allclose(rgba_first, rgba_expected)
+    np.testing.assert_allclose(gray_sum, gray_expected)
+    np.testing.assert_allclose(buf_sum[0], buf_expected)
+    np.testing.assert_allclose(rgba_second, rgba_expected)
+
+    # Exactly one context per channel count, shared across texture and buffer paths.
+    assert set(reducer._contexts.keys()) == {1, 4}
+
+
+@pytest.mark.parametrize("n", [1, 5, 1023, 1024, 1025, 100_000, 1_048_577, 5_000_000])
+def test_reduce_buffer_sum_matches_high_precision_numpy(
+    device: spy.Device, n: int
+) -> None:
+    values = np.random.default_rng(11 + n).random(n, dtype=np.float32)
+    buf = _make_float_ndbuffer(device, values)
+
+    reducer = ParallelReducer(device)
+    gpu_sum = reducer.reduce_buffer_sum(buf)
+
+    expected = values.astype(np.float64).sum()
+    np.testing.assert_allclose(gpu_sum[0], expected)
+
+
+@pytest.mark.parametrize("count", [1, 1023, 1024, 1025])
+def test_reduce_buffer_sum_with_count_ignores_tail(
+    device: spy.Device, count: int
+) -> None:
+    n = 5000
+    values = np.random.default_rng(31 + count).random(n, dtype=np.float32)
+    poisoned = values.copy()
+    poisoned[count:] = 1e30  # detect any over-read into the unwritten tail
+    buf = _make_float_ndbuffer(device, poisoned)
+
+    reducer = ParallelReducer(device)
+    gpu_sum = reducer.reduce_buffer_sum(buf, count=count)
+
+    expected = values[:count].astype(np.float64).sum()
+    np.testing.assert_allclose(gpu_sum[0], expected)
+
+
+def test_reduce_buffer_sum_default_after_count_call(device: spy.Device) -> None:
+    n = 5000
+    values = np.random.default_rng(99).random(n, dtype=np.float32)
+    buf = _make_float_ndbuffer(device, values)
+
+    reducer = ParallelReducer(device)
+    partial = reducer.reduce_buffer_sum(buf, count=1000)
+    full = reducer.reduce_buffer_sum(buf)
+
+    np.testing.assert_allclose(partial[0], values[:1000].astype(np.float64).sum())
+    np.testing.assert_allclose(full[0], values.astype(np.float64).sum())
+
+
+def test_reduce_buffer_sum_rejects_invalid_count(device: spy.Device) -> None:
+    buf = _make_float_ndbuffer(device, np.zeros(10, dtype=np.float32))
+    reducer = ParallelReducer(device)
+
+    with pytest.raises(ValueError):
+        reducer.reduce_buffer_sum(buf, count=0)
+    with pytest.raises(ValueError):
+        reducer.reduce_buffer_sum(buf, count=-1)
+    with pytest.raises(ValueError):
+        reducer.reduce_buffer_sum(buf, count=11)
+
+
+def test_reduce_buffer_sum_reuse_grows_buffers(device: spy.Device) -> None:
+    reducer = ParallelReducer(device)
+    small_values = np.random.default_rng(112).random(500, dtype=np.float32)
+    small_buf = _make_float_ndbuffer(device, small_values)
+    small_sum = reducer.reduce_buffer_sum(small_buf)
+    small_expected = small_values.astype(np.float64).sum()
+    np.testing.assert_allclose(small_sum[0], small_expected)
+
+    large_values = np.random.default_rng(221).random(2_500_000, dtype=np.float32)
+    large_buf = _make_float_ndbuffer(device, large_values)
+    large_sum = reducer.reduce_buffer_sum(large_buf)
+    large_expected = large_values.astype(np.float64).sum()
+    np.testing.assert_allclose(large_sum[0], large_expected)
+
+    # Run small again to make sure the grown buffers still produce the right answer.
+    small_sum_again = reducer.reduce_buffer_sum(small_buf)
+    np.testing.assert_allclose(small_sum_again[0], small_expected)
+
+
 def test_single_gaussian_channel(device: spy.Device) -> None:
     width, height = 1920, 1080
     x = np.linspace(-1, 1, width)

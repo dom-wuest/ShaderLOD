@@ -78,11 +78,17 @@ class ParallelReducer:
             self._contexts[channel_count] = context
         return context
 
-    def _ensure_buffers(self, *, context: _ReductionContext, tile_count: int) -> None:
+    def _ensure_buffers(
+        self,
+        *,
+        context: _ReductionContext,
+        tile_count: int,
+        level0_count: int | None = None,
+    ) -> None:
         if context.buffers is not None and tile_count <= context.max_tile_count:
             return
 
-        level0_count = max(1, tile_count)
+        level0_count = max(1, tile_count if level0_count is None else level0_count)
         level1_count = max(1, (level0_count + 1023) // 1024)
 
         context.buffers = [
@@ -143,6 +149,74 @@ class ParallelReducer:
 
         # TODO: This reads back the entire buffer, which is overkill since we only need the first element.
         # We could optimize this by using a staging buffer or similar approach to read back just the first element.
+        reduced_np = (
+            context.buffers[buffer_idx]
+            .to_numpy()
+            .view(np.float32)
+            .reshape(-1, channel_count)
+        )
+        return reduced_np[0].copy()
+
+    def reduce_buffer_sum(
+        self, input_buffer: spy.NDBuffer, count: int | None = None
+    ) -> np.ndarray:
+        """Return sum over the first `count` elements of a 1-D float NDBuffer as float32.
+
+        If `count` is None, all elements are summed.
+        """
+        if input_buffer.dtype.name != "float":
+            raise ValueError(
+                f"reduce_buffer_sum requires a float NDBuffer, got dtype "
+                f"{input_buffer.dtype.name!r}"
+            )
+        if len(input_buffer.shape) != 1:
+            raise ValueError(
+                f"reduce_buffer_sum requires a 1-D NDBuffer, got shape "
+                f"{input_buffer.shape}"
+            )
+
+        buffer_size = int(input_buffer.shape[0])
+        if count is None:
+            elems = buffer_size
+        else:
+            if count <= 0 or count > buffer_size:
+                raise ValueError(
+                    f"reduce_buffer_sum count must satisfy 0 < count <= "
+                    f"{buffer_size}, got {count}"
+                )
+            elems = int(count)
+
+        channel_count = 1
+        context = self._get_context(channel_count)
+        # Size the ping-pong buffers to hold the first-pass output (ceil(N/1024)).
+        # Subsequent passes shrink by 1024x each, so this is always sufficient.
+        level0_count = max(1, (elems + 1023) // 1024)
+        self._ensure_buffers(
+            context=context, tile_count=level0_count, level0_count=level0_count
+        )
+
+        assert context.buffers is not None
+
+        # First pass: reduce user buffer into our level-0 ping-pong buffer.
+        context.final_kernel.dispatch(
+            thread_count=[elems, 1, 1],
+            gElems=elems,
+            gInput=input_buffer.storage,
+            gResult=context.buffers[0],
+        )
+        elems = (elems + 1023) // 1024
+        buffer_idx = 0
+
+        while elems > 1:
+            context.final_kernel.dispatch(
+                thread_count=[elems, 1, 1],
+                gElems=elems,
+                gInput=context.buffers[buffer_idx],
+                gResult=context.buffers[1 - buffer_idx],
+            )
+            buffer_idx = 1 - buffer_idx
+            elems = (elems + 1023) // 1024
+
         reduced_np = (
             context.buffers[buffer_idx]
             .to_numpy()
