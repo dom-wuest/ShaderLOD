@@ -284,4 +284,4 @@ def all_objectives(k: float = 50.0) -> list[ScalarObjective]:
 
 def sweep_metric_for_objective(obj: ScalarObjective) -> dict[str, str]:
     """Return the W&B sweep metric dict for the given objective (always maximise)."""
-    return {"goal": "maximize", "name": f"eval/objectives/{obj.name}"}
+    return {"goal": "maximize", "name": "eval/objective_score"}
