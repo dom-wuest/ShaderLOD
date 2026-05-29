@@ -26,6 +26,7 @@ import numpy as np
 
 from ax.api.client import Client
 from ax.api.configs import RangeParameterConfig
+from ax.service.utils.best_point import is_row_feasible
 
 
 OUT_DIR = Path(__file__).parent / "out"
@@ -77,7 +78,16 @@ def main() -> None:
         )
 
     arr = np.array(history)
-    feasible = arr[:, 4] >= QUALITY_FLOOR
+    data_df = client._experiment.lookup_data().df
+    oc = client._experiment.optimization_config
+    assert oc, "Missing optimization_config"
+    feas_per_trial = (
+        data_df.assign(_f=is_row_feasible(data_df, oc))
+        .groupby("trial_index")["_f"]
+        .all()
+        .sort_index()
+    )
+    feasible = feas_per_trial.to_numpy()
 
     front_f1, front_f2 = [], []
     for _, metrics, _, _ in frontier:

@@ -26,6 +26,7 @@ from matplotlib.patches import Circle
 
 from ax.api.client import Client
 from ax.api.configs import RangeParameterConfig
+from ax.service.utils.best_point import is_row_feasible
 
 
 OUT_DIR = Path(__file__).parent / "out"
@@ -94,7 +95,18 @@ def main() -> None:
     GZ = np.vectorize(branin)(GX, GY)
 
     arr = np.array(history)
-    feasible = (arr[:, 0] + arr[:, 1] <= SUM_LIMIT) & (arr[:, 3] <= BUDGET_LIMIT)
+    # Parameter constraints are enforced at generation, so only the outcome
+    # constraint (budget <= BUDGET_LIMIT) can flag a trial as infeasible.
+    data_df = client._experiment.lookup_data().df
+    oc = client._experiment.optimization_config
+    assert oc, "Missing optimization_config"
+    feas_per_trial = (
+        data_df.assign(_f=is_row_feasible(data_df, oc))
+        .groupby("trial_index")["_f"]
+        .all()
+        .sort_index()
+    )
+    feasible = feas_per_trial.to_numpy()
 
     fig, ax = plt.subplots(figsize=(8, 7))
     cs = ax.contourf(GX, GY, np.log1p(GZ), levels=25, cmap="viridis", alpha=0.85)
