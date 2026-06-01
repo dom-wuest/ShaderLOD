@@ -120,8 +120,8 @@ def run_hpo(
 
     # Persist the per-trial summary for the dashboard (single + multi-obj).
     _write_trials_summary(ctx.paths.sweep, outcomes)
-    if pareto:
-        _write_pareto_summary(ctx.paths.sweep, pareto)
+    if spec.objective_mode == "multi":
+        _write_pareto_frontier(ctx.paths.sweep, pareto)
 
     return HpoResult(
         backend=backend_name,
@@ -218,6 +218,7 @@ def _run_one_trial(
             outcome = trial_fn(suggestion, per_trial_ctx)
             if outcome.status == "succeeded":
                 _decorate_objective_score(outcome, spec)
+                _apply_feasibility(outcome, spec)
             _write_run_summary(run, outcome, suggestion, trial_dir, ctx)
         except TrialFailure as exc:
             outcome = _failure_outcome(suggestion, str(exc), trial_dir)
@@ -254,13 +255,27 @@ def _decorate_objective_score(outcome: TrialOutcome, spec: HpoSpec) -> None:
     outcome.metrics["objective_score"] = float(spec.objective.evaluate(error, speedup))
 
 
+def _apply_feasibility(outcome: TrialOutcome, spec: HpoSpec) -> None:
+    """Downgrade a finished trial to ``constraint_violated`` if it is infeasible.
+
+    Runs after :func:`_decorate_objective_score` so ``objective_score`` is
+    available for a ``score_min`` constraint.
+    """
+    if spec.constraints.empty:
+        return
+    violations = spec.constraints.violations(outcome.metrics)
+    if violations:
+        outcome.status = "constraint_violated"
+        outcome.extra["violated_constraints"] = violations
+
+
 def _failure_outcome(
     suggestion: TrialSuggestion, message: str, trial_dir: Path
 ) -> TrialOutcome:
     (trial_dir / "error.txt").write_text(message, encoding="utf-8")
     return TrialOutcome(
         trial_id=suggestion.trial_id,
-        status="failed",
+        status="error",
         error_message=message,
         extra={"error": message},
     )
@@ -279,9 +294,16 @@ def _write_run_summary(
     run.summary["trial/shader_id"] = pipeline_cfg.shader_id
     run.summary["trial/target_function"] = pipeline_cfg.target_function
     run.summary["status"] = outcome.status
-    if outcome.status == "failed":
+    if outcome.status == "error":
         run.summary["error"] = outcome.error_message or "unknown"
         return
+    # "succeeded" and "constraint_violated" both carry metrics; log them so the
+    # infeasible trial is still plottable. ``feasible`` flags which is which.
+    run.summary["feasible"] = outcome.status == "succeeded"
+    if outcome.status == "constraint_violated":
+        run.summary["violated_constraints"] = outcome.extra.get(
+            "violated_constraints", []
+        )
     metrics = outcome.metrics
     if "error" in metrics:
         run.summary["eval/error_mean"] = float(metrics["error"])
@@ -316,13 +338,14 @@ def _write_trials_summary(sweep_dir: Path, outcomes: list[TrialOutcome]) -> None
     )
 
 
-def _write_pareto_summary(sweep_dir: Path, pareto: list[TrialOutcome]) -> None:
+def _write_pareto_frontier(sweep_dir: Path, pareto: list[TrialOutcome]) -> None:
+    """Canonical multi-objective frontier file (empty entries if none feasible)."""
     payload = {
         "entries": [
             {"trial_id": o.trial_id, "metrics": o.metrics, "extra": o.extra}
             for o in pareto
         ]
     }
-    (sweep_dir / "pareto_trials.json").write_text(
+    (sweep_dir / "pareto_frontier.json").write_text(
         json.dumps(payload, indent=2, default=str), encoding="utf-8"
     )

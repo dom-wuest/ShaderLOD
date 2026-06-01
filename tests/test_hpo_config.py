@@ -9,11 +9,7 @@ import pytest
 
 from pipeline.config import parse_config
 from pipeline.errors import PipelineError
-from pipeline.hpo.constraints import (
-    ConstraintsSpec,
-    OutcomeConstraint,
-    ParameterConstraint,
-)
+from pipeline.hpo.constraints import ConstraintsSpec
 from pipeline.hpo.parameters import ParameterSpec
 
 
@@ -102,34 +98,51 @@ def test_parameter_spec_log_scaling_requires_positive_bounds() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_outcome_constraint_parse_speedup_geq() -> None:
-    c = OutcomeConstraint.parse("speedup >= 1.0")
-    assert c.metric == "speedup" and c.op == ">=" and c.rhs == 1.0
+def test_constraints_outcome_ax_strings_and_metrics() -> None:
+    spec = ConstraintsSpec.from_dict(
+        {"speedup_min": 1.0, "error_max": 0.01}, objective_mode="multi"
+    )
+    assert spec.outcome_ax_strings() == ["speedup >= 1.0", "error <= 0.01"]
+    assert spec.constrained_metrics == {"speedup", "error"}
+    assert not spec.empty
 
 
-def test_outcome_constraint_rejects_unknown_metric() -> None:
-    with pytest.raises(PipelineError, match="unknown metric"):
-        OutcomeConstraint.parse("magic >= 1.0")
+def test_constraints_score_min_metric_is_objective_score() -> None:
+    spec = ConstraintsSpec.from_dict({"score_min": 0.5}, objective_mode="single")
+    assert spec.outcome_ax_strings() == ["objective_score >= 0.5"]
+    assert spec.constrained_metrics == {"objective_score"}
 
 
-def test_outcome_constraint_rejects_malformed_string() -> None:
-    with pytest.raises(PipelineError, match="not of the form"):
-        OutcomeConstraint.parse("speedup is big")
+def test_constraints_empty_by_default() -> None:
+    assert ConstraintsSpec.from_dict(None, objective_mode="single").empty
+    assert ConstraintsSpec.from_dict({}, objective_mode="multi").empty
 
 
-def test_parameter_constraint_accepts_linear_sum() -> None:
-    c = ParameterConstraint.parse("a + b <= 100", {"a", "b"})
-    assert c.referenced_names == ["a", "b"]
+def test_constraints_reject_unknown_key() -> None:
+    with pytest.raises(PipelineError, match="unknown key"):
+        ConstraintsSpec.from_dict({"magic_min": 1.0}, objective_mode="single")
 
 
-def test_parameter_constraint_rejects_nonlinear() -> None:
-    with pytest.raises(PipelineError, match="not linear"):
-        ParameterConstraint.parse("a * b <= 100", {"a", "b"})
+def test_constraints_reject_non_numeric() -> None:
+    with pytest.raises(PipelineError, match="must be a number"):
+        ConstraintsSpec.from_dict({"speedup_min": "big"}, objective_mode="single")
 
 
-def test_parameter_constraint_rejects_unknown_identifier() -> None:
-    with pytest.raises(PipelineError, match="unknown identifier"):
-        ParameterConstraint.parse("a + z <= 100", {"a", "b"})
+def test_constraints_score_min_rejected_in_multi() -> None:
+    with pytest.raises(PipelineError, match="single-objective"):
+        ConstraintsSpec.from_dict({"score_min": 0.5}, objective_mode="multi")
+
+
+def test_constraints_feasibility_and_violations() -> None:
+    spec = ConstraintsSpec(speedup_min=1.0, error_max=0.01)
+    assert spec.is_feasible({"speedup": 1.2, "error": 0.005})
+    assert not spec.is_feasible({"speedup": 0.9, "error": 0.005})
+    assert spec.violations({"speedup": 0.9, "error": 0.02}) == [
+        "speedup >= 1.0",
+        "error <= 0.01",
+    ]
+    # Missing metric counts as a violation.
+    assert spec.violations({}) == ["speedup >= 1.0", "error <= 0.01"]
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +160,7 @@ def test_wandb_rejects_outcome_constraints() -> None:
         parse_config(
             _cfg(
                 optimizer="wandb",
-                constraints={"outcome": ["speedup >= 1.0"]},
+                constraints={"speedup_min": 1.0},
             )
         )
 
@@ -162,12 +175,13 @@ def test_ax_multi_objective_with_constraints_parses() -> None:
         _cfg(
             optimizer="ax",
             objective={"mode": "multi"},
-            constraints={"outcome": ["speedup >= 1.0"]},
+            constraints={"speedup_min": 1.0},
         )
     )
     assert cfg.hpo.optimizer == "ax"
     assert cfg.hpo.objective.mode == "multi"
     assert not cfg.hpo.constraints.empty
+    assert cfg.hpo.constraints.speedup_min == 1.0
 
 
 def test_ax_multi_rejects_formula() -> None:
@@ -195,9 +209,15 @@ def test_parameter_name_uniqueness_enforced() -> None:
         )
 
 
-def test_constraints_spec_from_dict_with_parameter_constraint() -> None:
-    spec = ConstraintsSpec.from_dict(
-        {"parameter": ["a + b <= 100"]}, parameter_names={"a", "b"}
+def test_ax_single_objective_with_score_and_outcome_constraints_parses() -> None:
+    cfg = parse_config(
+        _cfg(
+            optimizer="ax",
+            objective={"mode": "single", "formula": {"name": "neg_error"}},
+            constraints={"score_min": 0.5, "speedup_min": 1.0},
+        )
     )
-    assert not spec.empty
-    assert spec.parameter[0].raw == "a + b <= 100"
+    assert cfg.hpo.constraints.score_min == 0.5
+    assert cfg.hpo.constraints.speedup_min == 1.0
+    # speedup must be reported to Ax so it can model the extra constraint.
+    assert cfg.hpo.constraints.constrained_metrics == {"objective_score", "speedup"}

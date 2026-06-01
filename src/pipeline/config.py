@@ -439,9 +439,7 @@ def _build_hpo(d: dict[str, Any]) -> HpoConfig:
 
     parameters = parse_parameters(d.get("parameters"))
     objective = _build_objective(d.get("objective", {}))
-    constraints = ConstraintsSpec.from_dict(
-        d.get("constraints"), {p.name for p in parameters}
-    )
+    constraints = ConstraintsSpec.from_dict(d.get("constraints"), objective.mode)
 
     ax_raw = d.get("ax", {})
     if ax_raw is not None and not isinstance(ax_raw, dict):

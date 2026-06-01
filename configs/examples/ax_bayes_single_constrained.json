@@ -7,7 +7,7 @@
   "hpo": {
     "optimizer": "ax",
     "strategy": "bayes",
-    "trials": 5,
+    "trials": 10,
     "parameters": [
       { "name": "hidden_layers", "type": "int", "choices": [1, 2, 3, 4] },
       { "name": "hidden_width",  "type": "int", "choices": [16, 32, 48, 64] },
@@ -21,7 +21,7 @@
       "formula": { "name": "speedup_minus1_log_error" }
     },
     "constraints": {
-      "outcome": ["speedup >= 1.0"]
+      "speedup_min": 1.0
     },
     "ax": { "parallelism": 1 }
   }

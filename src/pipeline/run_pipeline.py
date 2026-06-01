@@ -345,6 +345,24 @@ def _generate_variants(
     return collect_path, infer_path
 
 
+def _run_status(result: HpoResult | None, error: str | None) -> str:
+    """Run-level status: ``succeeded`` | ``constraint_violated`` | ``error``.
+
+    Mirrors the trial vocabulary one level up. A run succeeds if any trial is
+    feasible; it is ``constraint_violated`` if trials evaluated but none were
+    feasible; and ``error`` if all trials errored or the run failed before
+    trials began (dataset/shadertoy load, etc. — ``error`` field set).
+    """
+    if result is None or not result.trials:
+        return "error"
+    statuses = {t.status for t in result.trials}
+    if "succeeded" in statuses:
+        return "succeeded"
+    if "constraint_violated" in statuses:
+        return "constraint_violated"
+    return "error"
+
+
 def _write_summary(
     *,
     paths: RunPaths,
@@ -364,6 +382,7 @@ def _write_summary(
         "backend": config.model.type,
         "optimizer": config.hpo.optimizer,
         "total_duration_s": total_duration_s,
+        "status": _run_status(result, error),
         "error": error,
         "suite_id": suite_id,
     }
@@ -378,13 +397,23 @@ def _write_summary(
             "npz_path": str(dataset.npz_path),
         }
     if result is not None:
+        by_id = {t.trial_id: t for t in result.trials}
         summary["sweep"] = {
             "duration_s": result.total_duration_s,
             "optimizer": result.optimizer,
             "num_trials": len(result.trials),
             "num_succeeded": sum(1 for t in result.trials if t.status == "succeeded"),
+            "num_constraint_violated": sum(
+                1 for t in result.trials if t.status == "constraint_violated"
+            ),
+            "num_error": sum(1 for t in result.trials if t.status == "error"),
             "best_trial_id": result.best_trial_id,
             "pareto_trial_ids": result.pareto_trial_ids,
+            "pareto": [
+                {"trial_id": tid, "metrics": by_id[tid].metrics}
+                for tid in result.pareto_trial_ids
+                if tid in by_id
+            ],
             "trials": [asdict(t) for t in result.trials],
         }
     paths.summary.write_text(
@@ -787,13 +816,21 @@ def _write_suite_summary_from_runs(
                 shader_id_val = run_data.get("shader_id", "")
                 config_name = shader_to_config.get(shader_id_val, "unknown")
                 error = run_data.get("error")
-                status = "success" if error is None else "failure"
+                # Prefer the run-level status (succeeded/constraint_violated/error);
+                # only a feasible run counts as a suite success. Fall back to the
+                # error field for summaries written before run-level status existed.
+                run_status = run_data.get("status")
+                if run_status is not None:
+                    status = "success" if run_status == "succeeded" else "failure"
+                else:
+                    status = "success" if error is None else "failure"
                 run_summaries.append(
                     {
                         "config": config_name,
                         "target_function": run_data.get("target_function"),
                         "run_id": run_data.get("run_id", ""),
                         "status": status,
+                        "run_status": run_status,
                         "exit_code": 0 if status == "success" else 1,
                         "error": error,
                     }

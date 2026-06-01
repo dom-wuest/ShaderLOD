@@ -19,7 +19,7 @@ from .base import (
     TrialSuggestion,
 )
 from .parameters import ParameterSpec, parse_parameters
-from .constraints import ConstraintsSpec, OutcomeConstraint, ParameterConstraint
+from .constraints import ConstraintsSpec
 from .runner import HpoResult, TrialFn, build_optimizer, run_hpo
 
 __all__ = [
@@ -27,8 +27,6 @@ __all__ = [
     "HpoResult",
     "HpoSpec",
     "OptimizerBackend",
-    "OutcomeConstraint",
-    "ParameterConstraint",
     "ParameterSpec",
     "TrialContext",
     "TrialFn",

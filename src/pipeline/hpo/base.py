@@ -45,13 +45,60 @@ class TrialOutcome:
 
     On success, ``metrics`` must contain ``"error"`` and ``"speedup"``;
     the runner adds ``"objective_score"`` for single-objective mode.
+
+    ``status`` is one of:
+
+    - ``"succeeded"`` — finished evaluation, all constraints satisfied.
+      Eligible for best-trial selection and the Pareto frontier.
+    - ``"constraint_violated"`` — finished evaluation (metrics present) but
+      violates ≥1 outcome constraint. Excluded from best/Pareto, still plottable.
+    - ``"error"`` — technical crash / compile error; no metrics.
+
+    The trial body only ever returns ``"succeeded"`` or raises; the runner
+    downgrades to ``"constraint_violated"`` (post-feasibility check) or builds
+    an ``"error"`` outcome from the exception.
     """
 
     trial_id: str
-    status: str  # "succeeded" | "failed"
+    status: str  # "succeeded" | "constraint_violated" | "error"
     metrics: dict[str, float] = field(default_factory=dict)
     error_message: Optional[str] = None
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Pareto frontier (multi-objective) — optimizer-agnostic
+# ---------------------------------------------------------------------------
+
+
+def pareto_frontier(outcomes: list["TrialOutcome"]) -> list["TrialOutcome"]:
+    """Feasible non-dominated set over *minimise error, maximise speedup*.
+
+    Only ``status == "succeeded"`` (feasible) trials are considered. A trial is
+    dominated when another feasible trial is at least as good on both axes and
+    strictly better on at least one. Returns the survivors in input order.
+
+    Computed from observed metrics rather than via Ax's
+    ``get_pareto_frontier`` because the latter returns an empty frontier when an
+    outcome constraint references a metric that is also an objective (e.g.
+    ``speedup >= 1.0`` with a maximise-speedup objective).
+    """
+    feasible = [o for o in outcomes if o.status == "succeeded"]
+
+    def dominates(a: "TrialOutcome", b: "TrialOutcome") -> bool:
+        a_err = float(a.metrics.get("error", float("inf")))
+        a_spd = float(a.metrics.get("speedup", float("-inf")))
+        b_err = float(b.metrics.get("error", float("inf")))
+        b_spd = float(b.metrics.get("speedup", float("-inf")))
+        no_worse = a_err <= b_err and a_spd >= b_spd
+        strictly_better = a_err < b_err or a_spd > b_spd
+        return no_worse and strictly_better
+
+    return [
+        cand
+        for cand in feasible
+        if not any(other is not cand and dominates(other, cand) for other in feasible)
+    ]
 
 
 # ---------------------------------------------------------------------------

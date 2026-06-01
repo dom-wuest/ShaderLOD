@@ -154,14 +154,15 @@ sweeps and Ax adaptive experimentation by flipping `optimizer`.
 | `trials`       | int     | `1`       | Total trial count |
 | `parameters`   | list    | `[]`      | Typed parameter specs — see [hpo.parameters](#hpoparameters) |
 | `objective`    | object  | single neg_error | See [hpo.objective](#hpoobjective) |
-| `constraints`  | object  | `{}`      | Outcome + parameter constraints (Ax-only) |
+| `constraints`  | object  | `{}`      | Outcome constraints (Ax-only) — see [hpo.constraints](#hpoconstraints) |
 | `ax`           | object  | `{}`      | Ax-specific knobs (e.g. `parallelism`). Ignored by W&B. |
 | `wandb`        | object  | `{}`      | W&B-specific knobs: `sweep_id`, `early_terminate`. Ignored by Ax. |
 
 **Cross-section validation** runs at config-load time:
 
 - `objective.mode == "multi"` requires `optimizer == "ax"`.
-- Non-empty `constraints.outcome` / `constraints.parameter` requires `optimizer == "ax"`.
+- Any non-empty `constraints` requires `optimizer == "ax"`.
+- `constraints.score_min` requires `objective.mode == "single"`.
 - `strategy == "grid"` requires `optimizer == "wandb"`. (Ax has no native grid.)
 - PSNR-based objectives still require an MSE metric (preserved from prior schema).
 
@@ -225,23 +226,32 @@ and `speedup` (maximise) directly, and returns a Pareto frontier.
 
 #### hpo.constraints
 
-Outcome and parameter constraints (Ax-only). Both lists are simple strings
-parsed by the pipeline before being handed to Ax verbatim.
+Up to three explicit, optional outcome constraints (Ax-only). All are numeric
+thresholds; omit a key to disable that constraint, omit the whole block for none.
 
 ```jsonc
 "constraints": {
-  "outcome":   ["speedup >= 1.0", "error <= 0.05"],
-  "parameter": ["lut_res_x + lut_res_y <= 256"]
+  "speedup_min": 1.0,    // require speedup >= 1.0
+  "error_max":   0.05,   // require error   <= 0.05
+  "score_min":   0.5     // single-objective only: objective_score >= 0.5
 }
 ```
 
-- **Outcome**: `"<metric> <op> <number>"` where `<metric>` is `error` or
-  `speedup` and `<op>` ∈ `<=, >=, <, >, ==`. Trials whose outputs violate
-  the constraint are still recorded but excluded from the feasible best /
-  Pareto frontier.
-- **Parameter**: linear inequality in declared parameter names, e.g.
-  `"a + b <= 100"`. Non-linear forms (`x * y`, division, exponents) are
-  rejected.
+| Key           | Constraint               | Valid in          |
+|---------------|--------------------------|-------------------|
+| `speedup_min` | `speedup >= value`       | single + multi    |
+| `error_max`   | `error <= value`         | single + multi    |
+| `score_min`   | `objective_score >= value` | **single only** |
+
+- In **multi-objective** runs `speedup`/`error` are the objectives, so
+  `speedup_min`/`error_max` constrain them directly; `score_min` is rejected
+  (there is no scalar score).
+- In **single-objective** runs the objective is `objective_score`; `score_min`
+  constrains it, and `speedup_min`/`error_max` are reported to Ax as extra
+  metrics so it can model the constraint.
+- Trials that finish evaluation but violate a constraint get
+  `status: constraint_violated` — recorded and plottable, but excluded from the
+  feasible best / Pareto frontier. See [Trial status](#run-output).
 
 #### hpo.wandb
 
@@ -334,9 +344,8 @@ output/runs/<shader-id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/
 ├── sweep/
 │   ├── sweep_id.txt            # W&B sweep id  OR  "ax-<run-id>"
 │   ├── trials.json             # per-trial outcomes (status, metrics)
-│   ├── best.json               # best (or representative) trial — Ax only
-│   ├── pareto_frontier.json    # Ax multi-objective only
-│   ├── pareto_trials.json      # Ax multi-objective only — local mirror
+│   ├── best.json               # best trial — Ax single-objective only
+│   ├── pareto_frontier.json    # feasible Pareto frontier — multi-objective only
 │   └── trials/
 │       └── trial_<trial_id>/   # trial_id is wandb.run.id (W&B) or trial_NNNN (Ax)
 │           ├── hparams.json
@@ -421,8 +430,22 @@ register_surrogate_loader("my-backend", _load_my_backend)
 - Every trial captures its hyperparameters, weights/LUT data, generated
   header (MLP) and eval report.
 - `summary.json` lists every trial with its status and metrics so failed
-  trials remain visible. The top-level `optimizer` field disambiguates
-  W&B-driven from Ax-driven runs.
+  and infeasible trials remain visible. The top-level `optimizer` field
+  disambiguates W&B-driven from Ax-driven runs.
+
+### Trial and run status
+
+Both trials (`sweep.trials[].status`) and the run (top-level `status`) use the
+same three-state vocabulary:
+
+| Status                | Trial meaning                                  | Run meaning                              |
+|-----------------------|------------------------------------------------|------------------------------------------|
+| `succeeded`           | Finished, all constraints satisfied. Eligible for best / Pareto. | ≥1 trial `succeeded`. |
+| `constraint_violated` | Finished with metrics but violates a constraint. Plotted, excluded from best / Pareto. | Trials evaluated but none feasible. |
+| `error`               | Technical crash / compile error; no metrics.   | All trials errored, or a pre-trial failure. |
+
+For multi-objective runs `best_trial_id` is `null` (the Pareto frontier is the
+result); `sweep.pareto` / `pareto_frontier.json` hold the feasible frontier.
 
 ## Error handling
 
@@ -431,37 +454,11 @@ register_surrogate_loader("my-backend", _load_my_backend)
   output is written.
 - Trial-level failures (compile errors, OOM, training failures) are
   caught at the trial boundary, logged with category
-  `LogCategory.COMPILATION`, marked in the W&B run summary and recorded
-  in `summary.json`. The HPO loop continues:
-  - W&B: the trial is marked `status: failed` and the sweep continues.
+  `LogCategory.COMPILATION`, marked with `status: error` in the W&B run
+  summary and recorded in `summary.json`. The HPO loop continues:
+  - W&B: the trial is recorded as `status: error` and the sweep continues.
   - Ax: `client.mark_trial_failed(...)` is called and the GP avoids the
-    failure region for future suggestions.
+    failure region for future suggestions. (A `constraint_violated` trial is
+    *completed* with its real metrics instead, so Ax learns the boundary.)
 - `Ctrl-C` aborts cleanly with exit code 130 and still writes
   `summary.json`.
-
-## Migration from the legacy `optimization` schema
-
-The previous schema lived under a single `optimization` block. The
-mapping to the new schema is:
-
-| Legacy key                            | New key                            |
-|---------------------------------------|------------------------------------|
-| `optimization.backend`                | `model.type`                       |
-| `optimization.model_defaults.*`       | `model.mlp.*`                      |
-| `optimization.lut_defaults.*`         | `model.lut.*`                      |
-| `optimization.wandb.*`                | `logging.wandb.*`                  |
-| `optimization.sweep.method`           | `hpo.strategy`                     |
-| `optimization.sweep.count`            | `hpo.trials`                       |
-| `optimization.sweep.parameters`       | `hpo.parameters` (typed list, not dict) |
-| `optimization.sweep.sweep_id`         | `hpo.wandb.sweep_id`               |
-| `optimization.sweep.early_terminate`  | `hpo.wandb.early_terminate`        |
-| `optimization.objective.{name,k}`     | `hpo.objective.formula.{name,k}`   |
-| (none)                                | `hpo.optimizer` — `"wandb"` or `"ax"` |
-| (none)                                | `hpo.objective.mode` — `"single"` or `"multi"` |
-| (none)                                | `hpo.constraints.{outcome,parameter}` |
-
-W&B sweep parameter dicts (`{values: [...]}` / `{min, max}`) must be
-converted to the typed list form (`{name, type, choices | bounds, scaling, ordered}`).
-The objective name aliases `mse_mean` and `neg_mse` continue to resolve
-to `neg_error` for read-only compatibility with old `resolved_config.json`
-files.

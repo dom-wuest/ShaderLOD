@@ -1,8 +1,8 @@
 {
   "name": "HPO Schema Examples",
   "description": "Reference configs demonstrating each HPO mode (W&B/Ax, single/multi-objective, constrained). Each child only sets the hpo block; everything else is inherited from this parent. Trial counts are kept small (5) so the children double as smoke tests — bump hpo.trials for real experiments.",
-  "shader_id": "Xds3zN",
-  "target_function": "sdSphere",
+  "shader_id": "7fBSWy",
+  "target_function": "sceneProbe",
   "transitive_globals": false,
   "render": { "width": 256, "height": 256 },
   "dataset": {

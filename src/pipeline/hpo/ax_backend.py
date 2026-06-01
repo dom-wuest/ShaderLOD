@@ -16,7 +16,13 @@ import json
 from typing import Any, Optional
 
 from ..errors import PipelineError
-from .base import HpoSpec, OptimizerBackend, TrialContext, TrialOutcome, TrialSuggestion
+from .base import (
+    HpoSpec,
+    TrialContext,
+    TrialOutcome,
+    TrialSuggestion,
+    pareto_frontier,
+)
 
 # Metric name reported to Ax in single-objective mode. Ax minimises by
 # default; ``"-objective_score"`` would minimise our maximised score, so
@@ -64,11 +70,7 @@ class AxBackend:
         client = Client()
 
         ax_parameters = [p.to_ax_config() for p in spec.parameters]
-        ax_parameter_constraints = spec.constraints.parameter_ax_strings() or None
-        client.configure_experiment(
-            parameters=ax_parameters,
-            parameter_constraints=ax_parameter_constraints,
-        )
+        client.configure_experiment(parameters=ax_parameters)
 
         objective_str = self._objective_string(spec)
         outcome_constraints = spec.constraints.outcome_ax_strings() or None
@@ -84,8 +86,9 @@ class AxBackend:
             self._known_metrics.update({"error", "speedup"})
         else:
             self._known_metrics.add(_SINGLE_OBJECTIVE_METRIC)
-        for c in spec.constraints.outcome:
-            self._known_metrics.add(c.metric)
+        # Constrained metrics must also be reported (e.g. a single-objective run
+        # that additionally constrains speedup/error).
+        self._known_metrics.update(spec.constraints.constrained_metrics)
 
         if spec.strategy == "random":
             # Sobol-only generation strategy: skip the Bayesian phase entirely.
@@ -138,15 +141,17 @@ class AxBackend:
 
     def report(self, outcome: TrialOutcome) -> None:
         assert self._client is not None
-        ax_index, _ = self._pending.pop(outcome.trial_id, (None, None))  # type: ignore[assignment]
+        ax_index, params = self._pending.pop(outcome.trial_id, (None, None))  # type: ignore[assignment]
         if ax_index is None:
             # Defensive: a backend that reported an unknown trial — log and skip.
             return
         outcome.extra.setdefault("ax_index", int(ax_index))
-        if outcome.status == "succeeded":
-            raw_data = self._raw_data_for_ax(outcome)
-            self._client.complete_trial(trial_index=ax_index, raw_data=raw_data)
-        else:
+        if params is not None:
+            outcome.extra.setdefault("params", dict(params))
+        # "succeeded" and "constraint_violated" both produced real metrics —
+        # feed them to Ax so it learns the constraint boundary from the
+        # violating values. Only a technical "error" has no usable metrics.
+        if outcome.status == "error":
             try:
                 self._client.mark_trial_failed(trial_index=ax_index)
             except Exception:  # noqa: BLE001 — older Ax variants may differ
@@ -155,6 +160,9 @@ class AxBackend:
                 self._client.complete_trial(
                     trial_index=ax_index, raw_data=self._failure_sentinel()
                 )
+        else:
+            raw_data = self._raw_data_for_ax(outcome)
+            self._client.complete_trial(trial_index=ax_index, raw_data=raw_data)
         self._completed.append(outcome)
 
     def _raw_data_for_ax(self, outcome: TrialOutcome) -> dict[str, float]:
@@ -186,37 +194,23 @@ class AxBackend:
 
     def best(self) -> Optional[TrialOutcome]:
         assert self._spec is not None
+        if self._spec.objective_mode == "multi":
+            # MOBO has no single best — the Pareto frontier is the result.
+            return None
         succeeded = [o for o in self._completed if o.status == "succeeded"]
         if not succeeded:
             return None
-        if self._spec.objective_mode == "multi":
-            # Representative point: maximum speedup amongst feasible trials.
-            return max(succeeded, key=lambda o: o.metrics.get("speedup", float("-inf")))
         return max(
             succeeded, key=lambda o: o.metrics.get("objective_score", float("-inf"))
         )
 
     def pareto(self) -> list[TrialOutcome]:
-        assert self._spec is not None and self._client is not None
+        assert self._spec is not None
         if self._spec.objective_mode != "multi":
             return []
-        try:
-            frontier = self._client.get_pareto_frontier(use_model_predictions=False)
-        except Exception:  # noqa: BLE001
-            return []
-        # Frontier entries are (params, metrics, idx, arm_name); we already have
-        # outcomes recorded by trial_id, so match on Ax index.
-        ax_index_to_outcome: dict[int, TrialOutcome] = {}
-        for outcome in self._completed:
-            handle = outcome.extra.get("ax_index")
-            if handle is not None:
-                ax_index_to_outcome[int(handle)] = outcome
-        result: list[TrialOutcome] = []
-        for _, _, ax_idx, _ in frontier:
-            mapped = ax_index_to_outcome.get(int(ax_idx))
-            if mapped is not None:
-                result.append(mapped)
-        return result
+        # Computed from observed metrics — Ax's get_pareto_frontier returns an
+        # empty set when a constraint is placed on an objective metric.
+        return pareto_frontier(self._completed)
 
     def finalize(self) -> None:
         if self._client is None or self._spec is None or self._ctx is None:
@@ -224,7 +218,8 @@ class AxBackend:
         sweep_dir = self._ctx.paths.sweep
         sweep_dir.mkdir(exist_ok=True)
 
-        # Best (always, single + multi).
+        # Best is single-objective only (best() returns None for MOBO, where the
+        # Pareto frontier — written by the runner — is the result instead).
         best_outcome = self.best()
         if best_outcome is not None:
             (sweep_dir / "best.json").write_text(
@@ -239,26 +234,3 @@ class AxBackend:
                 ),
                 encoding="utf-8",
             )
-
-        # Pareto frontier (multi-obj only).
-        if self._spec.objective_mode != "multi":
-            return
-        try:
-            frontier = self._client.get_pareto_frontier(use_model_predictions=False)
-        except Exception:  # noqa: BLE001 — finalize must not crash the run
-            return
-        entries: list[dict[str, Any]] = []
-        for params, metrics, ax_idx, _ in frontier:
-            entries.append(
-                {
-                    "ax_index": int(ax_idx),
-                    "params": dict(params),
-                    "metrics": {
-                        k: float(v[0]) if isinstance(v, tuple) else float(v)
-                        for k, v in metrics.items()
-                    },
-                }
-            )
-        (sweep_dir / "pareto_frontier.json").write_text(
-            json.dumps({"entries": entries}, indent=2), encoding="utf-8"
-        )
