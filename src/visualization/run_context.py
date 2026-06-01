@@ -50,11 +50,21 @@ def _resolve_trial_id(summary: dict[str, Any], requested_trial_id: str | None) -
         raise ValueError("summary.json does not contain a sweep section")
 
     best_trial_id = sweep.get("best_trial_id")
-    if not isinstance(best_trial_id, str) or not best_trial_id:
-        raise ValueError(
-            "No trial id was provided and summary.json has no sweep.best_trial_id"
-        )
-    return best_trial_id
+    if isinstance(best_trial_id, str) and best_trial_id:
+        return best_trial_id
+
+    # Multi-objective runs leave best_trial_id unset — there is no single best,
+    # so fall back to a representative point from the Pareto frontier.
+    pareto_ids = sweep.get("pareto_trial_ids")
+    if isinstance(pareto_ids, list) and pareto_ids:
+        first = pareto_ids[0]
+        if isinstance(first, str) and first:
+            return first
+
+    raise ValueError(
+        "No trial id was provided and summary.json has neither "
+        "sweep.best_trial_id nor a sweep.pareto_trial_ids entry"
+    )
 
 
 def _resolve_default_render_size(resolved_config: dict[str, Any]) -> tuple[int, int]:

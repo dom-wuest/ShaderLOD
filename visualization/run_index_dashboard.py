@@ -29,6 +29,7 @@ from pipeline.objectives import build_objective  # noqa: E402
 from loader import OutputIndexData, RunIndexData, load_output_index  # noqa: E402
 from loader import RunData, _find_wandb_run_dir, _run_index_from_summary  # noqa: E402
 from sweep_dashboard import (  # noqa: E402
+    _add_constraint_shapes,
     _build_table,
     _compute_error_map_image,
     _encode_image,
@@ -40,6 +41,7 @@ from sweep_dashboard import (  # noqa: E402
     _make_pareto_figure,
     _make_training_figure,
     _render_stored_scalar_exr,
+    _score_objective_for_run,
     _styles_with_selection,
 )
 
@@ -130,15 +132,51 @@ def _objective_cell(run: Any) -> str:
         )
 
     parts = [_method_label(strategy, objective_mode)]
-    if getattr(run, "outcome_constraints", None) or getattr(
-        run, "input_constraints", None
-    ):
+    if _has_constraints(run):
         parts.append("constrained")
     parts.append(f"({_optimizer_label(optimizer)})")
     head = " ".join(parts)
     if (objective_mode or "").lower() == "multi":
         return head
     return f"{head} : {formula}"
+
+
+def _has_constraints(run: Any) -> bool:
+    return any(
+        getattr(run, key, None) is not None
+        for key in ("speedup_min", "error_max", "score_min")
+    )
+
+
+def _fmt_constraints(run: Any) -> str:
+    """'speedup ≥ 1.0 · error ≤ 0.01 · score ≥ 0.5' for the active constraints."""
+    parts: list[str] = []
+    sp = getattr(run, "speedup_min", None)
+    er = getattr(run, "error_max", None)
+    sc = getattr(run, "score_min", None)
+    if sp is not None:
+        parts.append(f"speedup ≥ {sp:g}")
+    if er is not None:
+        parts.append(f"error ≤ {er:g}")
+    if sc is not None:
+        parts.append(f"score ≥ {sc:g}")
+    return " · ".join(parts)
+
+
+def _shared_constraints(runs: list[Any]) -> dict[str, float | None] | None:
+    """Constraint values common to *all* runs, or None when they disagree.
+
+    Used so the comparison Pareto plot only shades a constraint region when
+    every compared run actually shares that constraint.
+    """
+    keys = ("speedup_min", "error_max", "score_min")
+    out: dict[str, float | None] = {}
+    for key in keys:
+        values = {getattr(r, key, None) for r in runs}
+        if len(values) != 1:
+            return None
+        out[key] = next(iter(values))
+    return out
 
 
 def _fmt_objective(obj: Any, metric_name: str | None = None) -> str:
@@ -220,8 +258,18 @@ def _fmt_duration(value: float | None) -> str:
     return "—" if value is None else f"{value:.1f}s"
 
 
+_STATUS_LABELS = {
+    "succeeded": "Succeeded",
+    "success": "Succeeded",
+    "constraint_violated": "Constraint violated",
+    "error": "Error",
+    "failure": "Error",
+    "remote": "Remote",
+}
+
+
 def _fmt_status(value: str) -> str:
-    return value.capitalize()
+    return _STATUS_LABELS.get((value or "").lower(), (value or "").capitalize())
 
 
 def _fmt_count(value: int | float | None) -> str:
@@ -1359,12 +1407,12 @@ def _overview_panel_children(run: RunData) -> list:
             ),
         ),
     ]
-    input_cons = getattr(run, "input_constraints", None) or []
-    outcome_cons = getattr(run, "outcome_constraints", None) or []
-    if input_cons:
-        items.append(("input constraints", ", ".join(input_cons)))
-    if outcome_cons:
-        items.append(("output constraints", ", ".join(outcome_cons)))
+    constraints_str = _fmt_constraints(run)
+    if constraints_str:
+        items.append(("constraints", constraints_str))
+    run_status = getattr(run, "status", None)
+    if run_status:
+        items.append(("status", _fmt_status(run_status)))
     if suite_id:
         items.insert(1, ("suite", str(suite_id)))
     if run.experiment:
@@ -1566,7 +1614,7 @@ def _image_comparison_children(
 
 
 def _run_row(run: RunIndexData) -> dict:
-    is_success = run.status == "success"
+    is_success = (run.status or "").lower() in ("success", "succeeded")
     return {
         "run_path": str(run.run_dir),
         "name": run.name or run.run_id,
@@ -1622,7 +1670,7 @@ def _make_run_table(
             {"name": "date + time", "id": "started_at"},
             {"name": "experiment", "id": "experiment"},
             {"name": "total duration", "id": "total_duration_s"},
-            {"name": "success / failure", "id": "status"},
+            {"name": "status", "id": "status"},
             {"name": "error", "id": "error"},
             {"name": "speedup", "id": "speedup"},
             {"name": "objective", "id": "objective"},
@@ -1661,13 +1709,18 @@ def _make_run_table(
             Any,
             [
                 {
-                    "if": {"filter_query": '{status} = "Failure"'},
+                    "if": {"filter_query": '{status} = "Error"'},
                     "backgroundColor": "#fff5f5",
                     "color": "#7f1d1d",
                 },
                 {
-                    "if": {"filter_query": '{status} = "Success"'},
+                    "if": {"filter_query": '{status} = "Succeeded"'},
                     "backgroundColor": "#f7fff7",
+                },
+                {
+                    "if": {"filter_query": '{status} = "Constraint violated"'},
+                    "backgroundColor": "#fffbeb",
+                    "color": "#92400e",
                 },
                 {
                     "if": {"filter_query": '{status} = "Remote"'},
@@ -2743,6 +2796,7 @@ def _make_compare_pareto_figure(
     all_points: list[tuple[float, float]] = []
     y_values: list[float] = []
 
+    x_values: list[float] = []
     for idx, r in enumerate(runs):
         color = _compare_run_color(idx)
         is_selected = selected_idx is None or selected_idx == idx
@@ -2756,36 +2810,52 @@ def _make_compare_pareto_figure(
         if not valid_trials:
             continue
         best_id = r.best_trial_id
-        # Plot non-best as circles
-        xs_circle = [t.error_mean for t in valid_trials if t.trial_id != best_id]
-        ys_circle = [t.speedup_ratio for t in valid_trials if t.trial_id != best_id]
-        hovers_circle = [
-            f"{_run_label(r)} · {t.trial_id}<br>error={t.error_mean:.3e}<br>speedup={t.speedup_ratio:.3f}×"
-            for t in valid_trials
-            if t.trial_id != best_id
-        ]
-        if xs_circle:
+        feasible = [t for t in valid_trials if t.status != "constraint_violated"]
+        violated = [t for t in valid_trials if t.status == "constraint_violated"]
+
+        # Feasible, non-best → circles.
+        circle_trials = [t for t in feasible if t.trial_id != best_id]
+        if circle_trials:
             fig.add_trace(
                 go.Scatter(
-                    x=xs_circle,
-                    y=ys_circle,
+                    x=[t.error_mean for t in circle_trials],
+                    y=[t.speedup_ratio for t in circle_trials],
                     mode="markers",
-                    marker=dict(
-                        symbol="circle",
-                        size=9,
-                        color=color,
-                        line=dict(color=color, width=0),
-                    ),
+                    marker=dict(symbol="circle", size=9, color=color),
                     opacity=circle_opacity,
                     name=_run_label(r),
                     legendgroup=r.run_id,
-                    hovertext=hovers_circle,
+                    hovertext=[
+                        f"{_run_label(r)} · {t.trial_id}<br>error={t.error_mean:.3e}"
+                        f"<br>speedup={t.speedup_ratio:.3f}×"
+                        for t in circle_trials
+                    ],
                     hoverinfo="text",
                     showlegend=True,
                 )
             )
-        # Plot best as star
-        best_trial = next((t for t in valid_trials if t.trial_id == best_id), None)
+        # Constraint-violated → x markers (dimmed).
+        if violated:
+            fig.add_trace(
+                go.Scatter(
+                    x=[t.error_mean for t in violated],
+                    y=[t.speedup_ratio for t in violated],
+                    mode="markers",
+                    marker=dict(symbol="x", size=9, color=color),
+                    opacity=circle_opacity * 0.6,
+                    name=_run_label(r) + " (violated)",
+                    legendgroup=r.run_id,
+                    showlegend=not circle_trials,
+                    hovertext=[
+                        f"{_run_label(r)} · {t.trial_id}<br>error={t.error_mean:.3e}"
+                        f"<br>speedup={t.speedup_ratio:.3f}×<br><b>constraint violated</b>"
+                        for t in violated
+                    ],
+                    hoverinfo="text",
+                )
+            )
+        # Best (feasible) → star.
+        best_trial = next((t for t in feasible if t.trial_id == best_id), None)
         if best_trial is not None:
             fig.add_trace(
                 go.Scatter(
@@ -2801,7 +2871,7 @@ def _make_compare_pareto_figure(
                     opacity=star_opacity,
                     name=_run_label(r) + " (best)",
                     legendgroup=r.run_id,
-                    showlegend=not xs_circle,  # avoid duplicate legend
+                    showlegend=not circle_trials,  # avoid duplicate legend
                     hovertext=[
                         f"{_run_label(r)} · best {best_trial.trial_id}"
                         f"<br>error={best_trial.error_mean:.3e}"
@@ -2811,10 +2881,13 @@ def _make_compare_pareto_figure(
                 )
             )
         for t in valid_trials:
-            all_points.append((t.error_mean, t.speedup_ratio))
             y_values.append(t.speedup_ratio)
+            x_values.append(t.error_mean)
+        # Frontier is over feasible points only.
+        for t in feasible:
+            all_points.append((t.error_mean, t.speedup_ratio))
 
-    if not all_points:
+    if not x_values:
         fig.add_annotation(
             text="No error / speedup data available",
             xref="paper",
@@ -2836,20 +2909,31 @@ def _make_compare_pareto_figure(
     y_lower = max(y_min - y_pad, 0.0)
     y_upper = y_max + y_pad
 
-    fig.add_shape(
-        type="rect",
-        xref="paper",
-        yref="y",
-        x0=0,
-        x1=1,
-        y0=y_lower,
-        y1=1.0,
-        fillcolor="rgba(239, 68, 68, 0.08)",
-        line=dict(width=0),
-        layer="below",
-    )
+    # Faint grey 1× reference line.
+    fig.add_hline(y=1.0, line_width=1.0, line_dash="dot", line_color="#cbd5e1")
 
-    # Pareto frontier across union of points (minimize error, maximize speedup).
+    # Constraint regions: only when every compared run shares them (common in a
+    # suite). Otherwise we keep the per-trial × markers but skip the shading.
+    shared = _shared_constraints(runs)
+    if shared is not None and any(v is not None for v in shared.values()):
+        score_obj = None
+        if shared.get("score_min") is not None and all(
+            (getattr(r, "objective_mode", None) or "").lower() != "multi" for r in runs
+        ):
+            score_obj = _score_objective_for_run(runs[0])
+        _add_constraint_shapes(
+            fig,
+            speedup_min=shared.get("speedup_min"),
+            error_max=shared.get("error_max"),
+            score_min=shared.get("score_min"),
+            score_objective=score_obj,
+            x_min=min(x_values) * 0.8,
+            x_max=max(x_values) * 1.25,
+            y_lower=y_lower,
+            y_upper=y_upper,
+        )
+
+    # Pareto frontier across union of feasible points (min error, max speedup).
     sorted_pts = sorted(all_points, key=lambda p: p[0])
     pareto_x: list[float] = []
     pareto_y: list[float] = []
@@ -2871,10 +2955,6 @@ def _make_compare_pareto_figure(
                 showlegend=True,
             )
         )
-
-    fig.add_hline(
-        y=1.0, line_width=1.2, line_dash="dash", line_color="#ef4444", opacity=0.7
-    )
 
     _ax = dict(
         showline=True,
@@ -3091,7 +3171,12 @@ def _build_compare_view(run_paths: list[str]) -> list:
 
 
 def _detail_layout(run_path: str | None):
-    """Return 19-tuple consumed by render_selected_run callback."""
+    """Return 20-tuple consumed by render_selected_run callback.
+
+    The last element is the Objective tab's ``style`` — ``{"display": "none"}``
+    hides the tab for multi-objective runs (the graph stays mounted so its
+    callback outputs remain valid).
+    """
     _ph = _placeholder_figure
     if not run_path:
         return (
@@ -3114,6 +3199,7 @@ def _detail_layout(run_path: str | None):
             _ph("Select a run to inspect it here"),  # detail-pareto-chart.figure
             _ph("Select a run to inspect it here"),  # detail-objective-chart.figure
             _ph("Select a run to inspect it here"),  # detail-duration-chart.figure
+            {},  # detail-objective-tab.style
         )
 
     run_id = Path(run_path).name
@@ -3143,6 +3229,7 @@ def _detail_layout(run_path: str | None):
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
+            {},  # detail-objective-tab.style
         )
 
     run = _get_run(run_path)
@@ -3174,6 +3261,9 @@ def _detail_layout(run_path: str | None):
         _make_pareto_figure(run, None),
         _make_objective_figure(run, None),
         _make_duration_breakdown_figure(run),
+        {"display": "none"}
+        if (getattr(run, "objective_mode", None) or "").lower() == "multi"
+        else {},  # detail-objective-tab.style
     )
 
 
@@ -3459,6 +3549,7 @@ def build_app(
                                     ),
                                     dcc.Tab(
                                         label="Objective",
+                                        id="detail-objective-tab",
                                         children=[
                                             dcc.Graph(
                                                 id="detail-objective-chart",
@@ -3842,6 +3933,7 @@ def build_app(
         Output("detail-pareto-chart", "figure"),
         Output("detail-objective-chart", "figure"),
         Output("detail-duration-chart", "figure"),
+        Output("detail-objective-tab", "style"),
         Input("selected-run-store", "data"),
     )
     def render_selected_run(run_path):

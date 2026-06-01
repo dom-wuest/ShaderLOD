@@ -95,7 +95,7 @@ class TrainingHistory:
 @dataclass
 class TrialData:
     trial_id: str
-    status: str  # "succeeded" | "failed"
+    status: str  # "succeeded" | "constraint_violated" | "error"
     hparams: dict[str, Any]
 
     # Aggregate eval metrics (from summary.json + eval_report.json).
@@ -175,8 +175,15 @@ class RunData:
     # ("single" | "multi"), both read from hpo.{strategy,objective.mode}.
     strategy: str | None = None
     objective_mode: str | None = None
-    outcome_constraints: list[str] = field(default_factory=list)
-    input_constraints: list[str] = field(default_factory=list)
+    # Run-level status: "succeeded" | "constraint_violated" | "error" (None for
+    # legacy summaries without the field — callers fall back to the error field).
+    status: str | None = None
+    # Trial ids forming the feasible Pareto frontier (multi-objective only).
+    pareto_trial_ids: list[str] = field(default_factory=list)
+    # Active outcome constraints (new flat schema; None when inactive).
+    speedup_min: float | None = None
+    error_max: float | None = None
+    score_min: float | None = None
 
     name: str | None = None
     experiment: str | None = None
@@ -224,8 +231,10 @@ class RunIndexData:
     optimizer: str | None = None  # "wandb" | "ax"
     strategy: str | None = None  # "bayes" | "random" | "grid"
     objective_mode: str | None = None  # "single" | "multi"
-    outcome_constraints: list[str] = field(default_factory=list)
-    input_constraints: list[str] = field(default_factory=list)
+    # Active outcome constraints (new flat schema; None when inactive).
+    speedup_min: float | None = None
+    error_max: float | None = None
+    score_min: float | None = None
     name: str | None = None
     experiment: str | None = None
 
@@ -647,6 +656,42 @@ def _format_datetime(value: datetime | None) -> str:
     return "—" if value is None else value.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _read_constraints(
+    hpo_cfg: Any,
+) -> tuple[float | None, float | None, float | None]:
+    """Read the flat outcome constraints (speedup_min, error_max, score_min).
+
+    Defensive: reads the three optional floats directly so legacy/odd configs
+    can't raise. Returns (None, None, None) when no constraints are set.
+    """
+    if not isinstance(hpo_cfg, dict):
+        return None, None, None
+    cons = hpo_cfg.get("constraints") or {}
+    if not isinstance(cons, dict):
+        return None, None, None
+
+    def _f(key: str) -> float | None:
+        v = cons.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return float(v)
+
+    return _f("speedup_min"), _f("error_max"), _f("score_min")
+
+
+def _resolve_run_status(summary: dict[str, Any]) -> str:
+    """Run-level status with backward compatibility.
+
+    Prefers the new top-level ``status`` ("succeeded" | "constraint_violated" |
+    "error"); falls back to the legacy error-field derivation for summaries
+    written before run-level status existed.
+    """
+    status = summary.get("status")
+    if isinstance(status, str) and status:
+        return status
+    return "error" if summary.get("error") else "succeeded"
+
+
 def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexData:
     sweep = summary.get("sweep", {}) or {}
     trials = sweep.get("trials", []) or []
@@ -657,8 +702,9 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
     metric_name: str | None = None
     strategy: str | None = None
     objective_mode: str | None = None
-    outcome_constraints: list[str] = []
-    input_constraints: list[str] = []
+    speedup_min: float | None = None
+    error_max: float | None = None
+    score_min: float | None = None
     optimizer_from_cfg: str | None = None
     for cfg_name in ("resolved_config.json", "config.json"):
         cfg_path = run_dir / cfg_name
@@ -681,9 +727,7 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
                 obj_cfg = hpo_cfg.get("objective") or {}
                 if isinstance(obj_cfg.get("mode"), str):
                     objective_mode = obj_cfg["mode"]
-                cons_cfg = hpo_cfg.get("constraints") or {}
-                outcome_constraints = [str(c) for c in (cons_cfg.get("outcome") or [])]
-                input_constraints = [str(c) for c in (cons_cfg.get("input") or [])]
+                speedup_min, error_max, score_min = _read_constraints(hpo_cfg)
             except Exception:
                 pass
             break
@@ -727,7 +771,7 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         backend=summary.get("backend", "mlp"),
         started_at=_parse_datetime(run_dir.name),
         total_duration_s=summary.get("total_duration_s"),
-        status="failure" if summary.get("error") else "success",
+        status=_resolve_run_status(summary),
         error_mean=_pick_trial_metric(best_trial, "error") if best_trial else None,
         speedup_ratio_mean=_pick_trial_metric(best_trial, "speedup")
         if best_trial
@@ -741,8 +785,9 @@ def _run_index_from_summary(run_dir: Path, summary: dict[str, Any]) -> RunIndexD
         optimizer=optimizer_from_cfg or summary.get("optimizer"),
         strategy=strategy,
         objective_mode=objective_mode,
-        outcome_constraints=outcome_constraints,
-        input_constraints=input_constraints,
+        speedup_min=speedup_min,
+        error_max=error_max,
+        score_min=score_min,
         name=summary.get("name"),
         experiment=summary.get("experiment"),
     )
@@ -1110,6 +1155,8 @@ def load_run(run_dir: str | Path) -> RunData:
     else:
         best_trial_id = summary.get("sweep", {}).get("best_trial_id")
 
+    _constraints = _read_constraints(hpo_cfg)
+
     return RunData(
         run_id=summary["run_id"],
         run_dir=run_dir,
@@ -1129,16 +1176,13 @@ def load_run(run_dir: str | Path) -> RunData:
         objective_mode=objective_cfg.get("mode")
         if isinstance(objective_cfg, dict)
         else None,
-        outcome_constraints=[
-            str(c) for c in ((hpo_cfg.get("constraints") or {}).get("outcome") or [])
-        ]
-        if isinstance(hpo_cfg, dict)
-        else [],
-        input_constraints=[
-            str(c) for c in ((hpo_cfg.get("constraints") or {}).get("input") or [])
-        ]
-        if isinstance(hpo_cfg, dict)
-        else [],
+        status=_resolve_run_status(summary),
+        pareto_trial_ids=[
+            str(t) for t in (summary.get("sweep", {}).get("pareto_trial_ids") or [])
+        ],
+        speedup_min=_constraints[0],
+        error_max=_constraints[1],
+        score_min=_constraints[2],
         name=summary.get("name") or config.get("name"),
         experiment=summary.get("experiment") or config.get("experiment"),
     )

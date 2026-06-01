@@ -588,6 +588,125 @@ def _make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
     return fig
 
 
+# Red used for infeasible constraint regions / markers.
+_CONSTRAINT_RED = "#ef4444"
+_CONSTRAINT_FILL = "rgba(239, 68, 68, 0.10)"
+
+
+def _constraint_marker(status: str | None) -> str | None:
+    """Marker symbol for a trial by status, or None to skip (no metrics).
+
+    ``succeeded`` → circle, ``constraint_violated`` → x (drawn dimmed by the
+    caller), ``error``/unknown → None.
+    """
+    if status == "constraint_violated":
+        return "x"
+    if status in (None, "error"):
+        return None
+    return "circle"
+
+
+def _add_constraint_shapes(
+    fig: go.Figure,
+    *,
+    speedup_min: float | None,
+    error_max: float | None,
+    score_min: float | None,
+    score_objective: Any = None,
+    x_min: float,
+    x_max: float,
+    y_lower: float,
+    y_upper: float,
+) -> None:
+    """Draw red infeasible regions for the active constraints on a Pareto plot.
+
+    The plot is error (x, log) vs speedup (y). ``speedup_min``/``error_max`` are
+    straight line + shaded half-plane; ``score_min`` (single-objective) is the
+    grid-evaluated ``score < score_min`` region of ``score_objective``.
+    """
+    if speedup_min is not None and speedup_min > y_lower:
+        fig.add_shape(
+            type="rect",
+            xref="paper",
+            yref="y",
+            x0=0,
+            x1=1,
+            y0=y_lower,
+            y1=min(speedup_min, y_upper),
+            fillcolor=_CONSTRAINT_FILL,
+            line=dict(width=0),
+            layer="below",
+        )
+        fig.add_hline(
+            y=speedup_min, line_width=1.4, line_dash="dash", line_color=_CONSTRAINT_RED
+        )
+
+    if error_max is not None and error_max < x_max:
+        fig.add_shape(
+            type="rect",
+            xref="x",
+            yref="paper",
+            x0=max(error_max, x_min),
+            x1=x_max,
+            y0=0,
+            y1=1,
+            fillcolor=_CONSTRAINT_FILL,
+            line=dict(width=0),
+            layer="below",
+        )
+        fig.add_vline(
+            x=error_max, line_width=1.4, line_dash="dash", line_color=_CONSTRAINT_RED
+        )
+
+    if score_min is not None and score_objective is not None:
+        import numpy as np
+
+        try:
+            xs = np.logspace(np.log10(max(x_min, 1e-12)), np.log10(x_max), 60)
+            ys = np.linspace(y_lower, y_upper, 60)
+            z = np.empty((len(ys), len(xs)), dtype=float)
+            for i, sp in enumerate(ys):
+                for j, err in enumerate(xs):
+                    z[i, j] = float(score_objective.evaluate(float(err), float(sp)))
+            fig.add_trace(
+                go.Contour(
+                    x=xs,
+                    y=ys,
+                    z=z,
+                    contours=dict(
+                        type="constraint", operation="<", value=float(score_min)
+                    ),
+                    fillcolor=_CONSTRAINT_FILL,
+                    line=dict(color=_CONSTRAINT_RED, width=1.4),
+                    showscale=False,
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+        except Exception:
+            # Never let a plotting edge case break the figure.
+            pass
+
+
+def _score_objective_for_run(run: RunData) -> Any:
+    """Build the scalar objective for a single-objective run, or None."""
+    if (getattr(run, "objective_mode", None) or "").lower() == "multi":
+        return None
+    from loader import extract_objective_dict
+
+    obj = extract_objective_dict(run.config)
+    if not obj:
+        return None
+    try:
+        from pipeline.objectives import build_objective
+
+        return build_objective(
+            str(obj.get("name") or "neg_error"), {"k": float(obj.get("k") or 50.0)}
+        )
+    except Exception:
+        return None
+
+
 def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
     """Scatter plot of error vs speedup ratio with Pareto frontier highlighted."""
     valid = [
@@ -623,62 +742,96 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
     y_lower = max(y_min - y_pad, 0.0)
     y_upper = y_max + y_pad
 
-    fig.add_shape(
-        type="rect",
-        xref="paper",
-        yref="y",
-        x0=0,
-        x1=1,
-        y0=y_lower,
-        y1=1.0,
-        fillcolor="rgba(239, 68, 68, 0.08)",
-        line=dict(width=0),
-        layer="below",
+    x_values = [err for _, err, _ in valid]
+    x_lo = min(x_values) * 0.8
+    x_hi = max(x_values) * 1.25
+
+    # Faint grey baseline at 1× (no speedup) — a reference, not a constraint.
+    fig.add_hline(y=1.0, line_width=1.0, line_dash="dot", line_color="#cbd5e1")
+
+    # Red infeasible regions for whatever constraints this run set.
+    _add_constraint_shapes(
+        fig,
+        speedup_min=getattr(run, "speedup_min", None),
+        error_max=getattr(run, "error_max", None),
+        score_min=getattr(run, "score_min", None),
+        score_objective=_score_objective_for_run(run),
+        x_min=x_lo,
+        x_max=x_hi,
+        y_lower=y_lower,
+        y_upper=y_upper,
     )
 
     metric_label = _metric_label_for_run(run)
+    pareto_ids = set(getattr(run, "pareto_trial_ids", []) or [])
 
     for idx, trial in enumerate(run.trials):
         if trial.error_mean is None or trial.speedup_ratio is None:
             continue
+        symbol = _constraint_marker(trial.status)
+        if symbol is None:
+            continue
+        violated = trial.status == "constraint_violated"
         color = COLORS[idx % len(COLORS)]
         is_best = trial.trial_id == run.best_trial_id
         is_selected = selected_id is not None and trial.trial_id == selected_id
-        opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
+        base_opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
+        opacity = base_opacity * (0.55 if violated else 1.0)
+        marker_symbol = "star" if (is_best and not violated) else symbol
+        marker_color = "#9ca3af" if violated else color
         label = _trial_label(trial, run.varied_hparam_keys)
+        status_note = "<br><b>constraint violated</b>" if violated else ""
         fig.add_trace(
             go.Scatter(
                 x=[trial.error_mean],
                 y=[trial.speedup_ratio],
                 mode="markers",
                 marker=dict(
-                    symbol="star" if is_best else "circle",
-                    size=18 if is_best else (12 if is_selected else 8),
-                    color=color,
+                    symbol=marker_symbol,
+                    size=18
+                    if (is_best and not violated)
+                    else (12 if is_selected else 9),
+                    color=marker_color,
                     line=dict(
-                        color="gold" if is_best else color, width=2 if is_best else 0
+                        color="gold" if (is_best and not violated) else marker_color,
+                        width=2 if (is_best and not violated) else 0,
                     ),
                 ),
                 opacity=opacity,
                 name=label,
                 hovertemplate=(
                     f"{label}<br>{metric_label}={trial.error_mean:.3e}"
-                    f"<br>speedup={trial.speedup_ratio:.3f}×<extra></extra>"
+                    f"<br>speedup={trial.speedup_ratio:.3f}×{status_note}<extra></extra>"
                 ),
                 showlegend=False,
             )
         )
 
-    # Pareto frontier: minimize error, maximize speedup.
-    sorted_by_error = sorted(valid, key=lambda x: x[1])
-    pareto_x: list[float] = []
-    pareto_y: list[float] = []
-    max_speedup: float = float("-inf")
-    for _, err, speedup in sorted_by_error:
-        if speedup >= max_speedup:
-            pareto_x.append(err)
-            pareto_y.append(speedup)
-            max_speedup = speedup
+    # Pareto frontier line (minimise error, maximise speedup). Prefer the
+    # backend-computed feasible frontier; else a greedy scan over feasible trials.
+    if pareto_ids:
+        front = [
+            (t.error_mean, t.speedup_ratio)
+            for t in run.trials
+            if t.trial_id in pareto_ids
+            and t.error_mean is not None
+            and t.speedup_ratio is not None
+        ]
+        front.sort(key=lambda p: p[0])
+        pareto_x = [e for e, _ in front]
+        pareto_y = [s for _, s in front]
+    else:
+        feasible = sorted(
+            ((err, sp) for tr, err, sp in valid if tr.status == "succeeded"),
+            key=lambda x: x[0],
+        )
+        pareto_x, pareto_y = [], []
+        max_speedup = float("-inf")
+        for err, speedup in feasible:
+            if speedup >= max_speedup:
+                pareto_x.append(err)
+                pareto_y.append(speedup)
+                max_speedup = speedup
 
     if len(pareto_x) >= 2:
         fig.add_trace(
@@ -692,14 +845,6 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
                 showlegend=True,
             )
         )
-
-    fig.add_hline(
-        y=1.0,
-        line_width=1.2,
-        line_dash="dash",
-        line_color="#ef4444",
-        opacity=0.7,
-    )
 
     _ax = dict(
         showline=True,
@@ -787,26 +932,47 @@ def _make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
             )
         )
 
+    # score_min constraint is a simple horizontal line on the score axis.
+    score_min = getattr(run, "score_min", None)
+    if score_min is not None:
+        fig.add_hline(
+            y=float(score_min),
+            line_width=1.4,
+            line_dash="dash",
+            line_color=_CONSTRAINT_RED,
+            annotation_text=f"score ≥ {score_min:g}",
+            annotation_position="top left",
+            annotation_font=dict(size=10, color=_CONSTRAINT_RED),
+        )
+
     # Scatter points — one per trial.
     for idx, trial in scored_pairs:
+        violated = trial.status == "constraint_violated"
         color = COLORS[idx % len(COLORS)]
         is_best = trial.trial_id == run.best_trial_id
         is_selected = selected_id is not None and trial.trial_id == selected_id
-        opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
+        base_opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
+        opacity = base_opacity * (0.55 if violated else 1.0)
+        symbol = "x" if violated else ("star" if is_best else "circle")
+        marker_color = "#9ca3af" if violated else color
         label = _trial_label(trial, run.varied_hparam_keys)
         err_str = f"{trial.error_mean:.3e}" if trial.error_mean is not None else "—"
         metric_short = _metric_label_for_run(run).lower()
+        status_note = "<br><b>constraint violated</b>" if violated else ""
         fig.add_trace(
             go.Scatter(
                 x=[idx],
                 y=[trial.objective_score],
                 mode="markers",
                 marker=dict(
-                    symbol="star" if is_best else "circle",
-                    size=16 if is_best else (11 if is_selected else 8),
-                    color=color,
+                    symbol=symbol,
+                    size=16
+                    if (is_best and not violated)
+                    else (11 if is_selected else 8),
+                    color=marker_color,
                     line=dict(
-                        color="gold" if is_best else color, width=2 if is_best else 0
+                        color="gold" if (is_best and not violated) else marker_color,
+                        width=2 if (is_best and not violated) else 0,
                     ),
                 ),
                 opacity=opacity,
@@ -814,7 +980,7 @@ def _make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
                 hovertemplate=(
                     f"{label}<br>trial index={idx}"
                     f"<br>objective={trial.objective_score:.4g}"
-                    f"<br>{metric_short}={err_str}"
+                    f"<br>{metric_short}={err_str}{status_note}"
                     f"<extra></extra>"
                 ),
                 showlegend=False,
@@ -876,9 +1042,14 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
         else None
     )
 
+    pareto_ids = set(getattr(run, "pareto_trial_ids", []) or [])
+
     rows: list[dict] = []
     for trial in run.trials:
-        row: dict = {"trial_id": trial.trial_id}
+        on_front = trial.trial_id in pareto_ids
+        # ★ marks Pareto-frontier membership (multi-objective); the selected
+        # row's blue highlight layers on top without conflict.
+        row: dict = {"trial_id": f"★ {trial.trial_id}" if on_front else trial.trial_id}
         for key in varied:
             row[key] = _fmt_val(trial.hparams.get(key))
         row["error_mean"] = _fmt_sci(trial.error_mean)
@@ -893,11 +1064,15 @@ def _build_table(run: RunData) -> tuple[list[dict], list[dict], list[dict]]:
         row["status"] = trial.status
         rows.append(row)
 
-    # Per-row color border and best-trial highlight
+    # Per-row color border, status colouring, and best-trial highlight.
     styles: list[dict] = []
     for idx, trial in enumerate(run.trials):
         color = COLORS[idx % len(COLORS)]
         styles.append({"if": {"row_index": idx}, "borderLeft": f"5px solid {color}"})
+        if trial.status == "constraint_violated":
+            styles.append({"if": {"row_index": idx}, "color": "#b42318"})
+        elif trial.status == "error":
+            styles.append({"if": {"row_index": idx}, "color": "#9ca3af"})
         if trial.trial_id == run.best_trial_id:
             styles.append({"if": {"row_index": idx}, "backgroundColor": "#f0fff0"})
 
