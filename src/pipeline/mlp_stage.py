@@ -11,6 +11,7 @@ the runner.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 import slangpy as spy
 
 from adapter.NeuralAttachment import NeuralAttachment
+from common.GpuProfiler import GpuProfiler
 from common.Logger import LogCategory
 from renderer.Renderer import FragmentRenderer
 from rtxns.NeuralModules import (
@@ -266,6 +268,26 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
         validation_buffer=payload.validation_buffer,
     )
 
+    profiling_cfg = pipeline_cfg.profiling
+    # Always construct a profiler — when timestamps are off it is a cheap
+    # markers-only instance that still emits push_debug_group / pop_debug_group
+    # so Nsight captures stay readable. The slot pool only allocates when
+    # timestamps are enabled.
+    batches_per_epoch = max(
+        1, math.ceil(int(batch_provider.training_sample_count) / hp.batch_size)
+    )
+    # Slot budget per epoch: epoch + (train_step + reduction) * batches +
+    # validation_eval + validation reduction + headroom.
+    epoch_slot_budget = max(
+        profiling_cfg.max_regions,
+        2 * batches_per_epoch + 16,
+    )
+    train_profiler = GpuProfiler(
+        device=ctx.device,
+        timestamps_enabled=profiling_cfg.timestamps_enabled,
+        max_regions=epoch_slot_budget,
+    )
+
     train_result = train_model(
         model=model,
         device=ctx.device,
@@ -275,6 +297,8 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
         early_stopping_criteria=early_stopping,
         loss_name=_loss_name(hp.loss, payload.fan_out),
         config=train_cfg,
+        profiler=train_profiler,
+        profile_log_per_epoch=profiling_cfg.log_per_step_to_wandb,
     )
     run.summary["train/finish_reason"] = train_result.finish_reason
     run.summary["train/iterations"] = train_result.iterations_completed

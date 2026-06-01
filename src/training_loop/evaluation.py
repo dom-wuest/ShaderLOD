@@ -9,6 +9,7 @@ import numpy as np
 import slangpy as spy
 import wandb
 
+from common.GpuProfiler import GpuProfiler
 from renderer.Renderer import FragmentRenderer
 from .metrics import TextureMetric, TextureMetricCallable
 from .trajectory import EvaluationTrajectory
@@ -100,16 +101,34 @@ def _compute_metric(
     return float(value)
 
 
-def _render_timed(
-    *, renderer: FragmentRenderer, uniforms: dict[str, Any], device: spy.Device
-) -> float:
-    """Render once and return GPU time in ms (falls back to wall time if unavailable)."""
-    t0 = time.perf_counter()
-    renderer.render(uniforms)
-    device.wait()
-    wall_ms = (time.perf_counter() - t0) * 1000.0
-    gpu_ms = renderer.get_last_render_duration_ms()
-    return gpu_ms if gpu_ms is not None else wall_ms
+def _measure_renderer_step(
+    *,
+    renderer: FragmentRenderer,
+    uniforms: dict[str, Any],
+    device: spy.Device,
+    measurement_frames: int,
+) -> list[float]:
+    """Render ``measurement_frames`` times under a single profiler window.
+
+    All timestamps are written into one shared query pool and read back with
+    a single CPU/GPU sync at the end of the loop — one drain per step+side
+    instead of one drain per frame.
+    """
+    profiler = GpuProfiler(
+        device, timestamps_enabled=True, max_regions=max(measurement_frames, 1)
+    )
+    previous_profiler = renderer.profiler
+    previous_region_name = renderer.profiler_region_name
+    renderer.set_profiler(profiler, region_name="render_sample")
+
+    try:
+        for _ in range(measurement_frames):
+            renderer.render(uniforms)
+    finally:
+        renderer.set_profiler(previous_profiler, region_name=previous_region_name)
+
+    trees = profiler.collect()
+    return [t.duration_ms for t in trees if t.duration_ms is not None]
 
 
 def _step_perf(times: list[float]) -> _StepPerf:
@@ -192,19 +211,23 @@ def _evaluate_performance(
         for _ in range(warmup_per_step):
             reference_renderer.render(uniforms)
             device.wait()
-        ref_times = [
-            _render_timed(renderer=reference_renderer, uniforms=uniforms, device=device)
-            for _ in range(measurement_frames)
-        ]
+        ref_times = _measure_renderer_step(
+            renderer=reference_renderer,
+            uniforms=uniforms,
+            device=device,
+            measurement_frames=measurement_frames,
+        )
 
         # Inference: warmup then measure
         for _ in range(warmup_per_step):
             inference_renderer.render(uniforms)
             device.wait()
-        inf_times = [
-            _render_timed(renderer=inference_renderer, uniforms=uniforms, device=device)
-            for _ in range(measurement_frames)
-        ]
+        inf_times = _measure_renderer_step(
+            renderer=inference_renderer,
+            uniforms=uniforms,
+            device=device,
+            measurement_frames=measurement_frames,
+        )
 
         ref_perf = _step_perf(ref_times)
         inf_perf = _step_perf(inf_times)

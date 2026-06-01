@@ -208,6 +208,21 @@ class SyncConfig:
     upload_dataset: bool = False
 
 
+@dataclass
+class ProfilingConfig:
+    """GPU profiling controls.
+
+    Debug-group markers for Nsight Graphics and friends are always emitted —
+    they are essentially free and make traces navigable. Timestamp queries
+    add a small per-region overhead plus a CPU/GPU sync at collection time
+    and are gated by ``timestamps_enabled``.
+    """
+
+    timestamps_enabled: bool = False
+    log_per_step_to_wandb: bool = True
+    max_regions: int = 256
+
+
 # ---------------------------------------------------------------------------
 # Top-level container
 # ---------------------------------------------------------------------------
@@ -228,6 +243,7 @@ class PipelineConfig:
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
+    profiling: ProfilingConfig = field(default_factory=ProfilingConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +588,20 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
     else:
         sync = SyncConfig()
 
+    profiling_raw = raw.get("profiling")
+    if profiling_raw is None:
+        profiling = ProfilingConfig()
+    elif isinstance(profiling_raw, dict):
+        profiling = ProfilingConfig(
+            timestamps_enabled=bool(profiling_raw.get("timestamps_enabled", False)),
+            log_per_step_to_wandb=bool(
+                profiling_raw.get("log_per_step_to_wandb", True)
+            ),
+            max_regions=int(profiling_raw.get("max_regions", 256)),
+        )
+    else:
+        raise PipelineError("'profiling' must be an object when present")
+
     raw_name = raw.get("name")
     if raw_name is not None and not isinstance(raw_name, str):
         raise PipelineError("'name' must be a string when present")
@@ -594,6 +624,7 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
         logging=_build_logging(raw.get("logging", {})),
         evaluation=_build_evaluation(raw.get("evaluation", {})),
         sync=sync,
+        profiling=profiling,
     )
 
     # Cross-section validation: some objectives bake in metric-specific math.

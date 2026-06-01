@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import slangpy as spy
 
+from .GpuProfiler import COLOR_DATASET, GpuProfiler
 from .TextureValidation import validate_texture_for_float_ops
 
 
@@ -39,8 +41,25 @@ class ParallelReducer:
     across calls to avoid repeated setup overhead.
     """
 
-    def __init__(self, device: spy.Device) -> None:
+    def __init__(
+        self,
+        device: spy.Device,
+        *,
+        profiler: Optional[GpuProfiler] = None,
+    ) -> None:
+        """Construct a reusable reducer.
+
+        ``profiler`` is optional purely for convenience at call sites that
+        don't already have one (tests, samples). When omitted, a default
+        markers-only profiler is created internally so the rest of the class
+        can use it unconditionally — there is no "no-profiler" code path.
+        """
         self.device = device
+        self.profiler = (
+            profiler
+            if profiler is not None
+            else GpuProfiler(device, timestamps_enabled=False)
+        )
         self._contexts: dict[int, _ReductionContext] = {}
 
     @staticmethod
@@ -123,29 +142,34 @@ class ParallelReducer:
 
         assert context.buffers is not None
 
-        # Dispatch the initial reduction pass that reads from the texture and writes to level 0 buffer.
-        context.initial_kernel.dispatch(
-            thread_count=[resolution[0], resolution[1], 1],
-            gResolution=[resolution[0], resolution[1]],
-            gNumTiles=[tiles.width, tiles.height],
-            gInput=input_texture,
-            gResult=context.buffers[0],
-        )
-
-        elems = tiles.tile_count
-        buffer_idx = 0
-
-        # Dispatch subsequent reduction passes that read from the previous level buffer and write to the other buffer,
-        # ping-ponging until we have a single output element. Each iteration reduces by a factor of 1024.
-        while elems > 1:
-            context.final_kernel.dispatch(
-                thread_count=[elems, 1, 1],
-                gElems=elems,
-                gInput=context.buffers[buffer_idx],
-                gResult=context.buffers[1 - buffer_idx],
+        cmd = self.device.create_command_encoder()
+        with self.profiler.region(cmd, "reduction_texture_sum", color=COLOR_DATASET):
+            # Initial pass reads the texture and writes to level 0 buffer.
+            context.initial_kernel.dispatch(
+                thread_count=spy.uint3(resolution[0], resolution[1], 1),
+                command_encoder=cmd,
+                gResolution=[resolution[0], resolution[1]],
+                gNumTiles=[tiles.width, tiles.height],
+                gInput=input_texture,
+                gResult=context.buffers[0],
             )
-            buffer_idx = 1 - buffer_idx
-            elems = (elems + 1023) // 1024
+
+            elems = tiles.tile_count
+            buffer_idx = 0
+
+            # Subsequent passes ping-pong between the level buffers until a
+            # single element remains. Each iteration reduces by 1024x.
+            while elems > 1:
+                context.final_kernel.dispatch(
+                    thread_count=spy.uint3(elems, 1, 1),
+                    command_encoder=cmd,
+                    gElems=elems,
+                    gInput=context.buffers[buffer_idx],
+                    gResult=context.buffers[1 - buffer_idx],
+                )
+                buffer_idx = 1 - buffer_idx
+                elems = (elems + 1023) // 1024
+        self.device.submit_command_buffer(cmd.finish())
 
         # TODO: This reads back the entire buffer, which is overkill since we only need the first element.
         # We could optimize this by using a staging buffer or similar approach to read back just the first element.
@@ -197,25 +221,30 @@ class ParallelReducer:
 
         assert context.buffers is not None
 
-        # First pass: reduce user buffer into our level-0 ping-pong buffer.
-        context.final_kernel.dispatch(
-            thread_count=[elems, 1, 1],
-            gElems=elems,
-            gInput=input_buffer.storage,
-            gResult=context.buffers[0],
-        )
-        elems = (elems + 1023) // 1024
-        buffer_idx = 0
-
-        while elems > 1:
+        cmd = self.device.create_command_encoder()
+        with self.profiler.region(cmd, "reduction_buffer_sum", color=COLOR_DATASET):
+            # First pass: reduce user buffer into our level-0 ping-pong buffer.
             context.final_kernel.dispatch(
-                thread_count=[elems, 1, 1],
+                thread_count=spy.uint3(elems, 1, 1),
+                command_encoder=cmd,
                 gElems=elems,
-                gInput=context.buffers[buffer_idx],
-                gResult=context.buffers[1 - buffer_idx],
+                gInput=input_buffer.storage,
+                gResult=context.buffers[0],
             )
-            buffer_idx = 1 - buffer_idx
             elems = (elems + 1023) // 1024
+            buffer_idx = 0
+
+            while elems > 1:
+                context.final_kernel.dispatch(
+                    thread_count=spy.uint3(elems, 1, 1),
+                    command_encoder=cmd,
+                    gElems=elems,
+                    gInput=context.buffers[buffer_idx],
+                    gResult=context.buffers[1 - buffer_idx],
+                )
+                buffer_idx = 1 - buffer_idx
+                elems = (elems + 1023) // 1024
+        self.device.submit_command_buffer(cmd.finish())
 
         reduced_np = (
             context.buffers[buffer_idx]

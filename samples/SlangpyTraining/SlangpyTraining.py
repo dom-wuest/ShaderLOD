@@ -31,6 +31,7 @@ from rtxns.NeuralModules import (
 )
 
 from common.DeviceUtils import create_spy_device
+from common.GpuProfiler import COLOR_TRAIN, GpuProfiler, aggregate_region_means
 
 
 def training_main():
@@ -144,6 +145,17 @@ def training_main():
     )
     vis_uvs.copy_from_numpy(vis_uvs_np)
 
+    # GPU profiler — wraps each batch in a "train_step" debug group (visible in
+    # Nsight Graphics) and, with timestamps enabled, records nanosecond GPU
+    # timings that are drained at the end of every epoch. One pool is reused
+    # across all models to keep allocation overhead negligible; sized to one
+    # full epoch worth of batches.
+    profiler = GpuProfiler(
+        device,
+        timestamps_enabled=True,
+        max_regions=num_batches_per_epoch + 16,
+    )
+
     for model_name, model in models:
         print(f"Training model {model_name}")
 
@@ -187,29 +199,45 @@ def training_main():
             cmd = device.create_command_encoder()
             # cmd.begin_compute_pass()
             # Each batch is submitted to a command buffer
-            for batch in range(num_batches_per_epoch):
-                # Compute gradients
-                train_texture.append_to(cmd, model, rng, target_tex, loss_scale)
-                # Do one parameter optimization step using those gradients
-                optimizer_step.append_to(
-                    cmd, idx=grid((num_params,)), iteration=iteration, **optimizer_state
-                )
-                # optimizer_step.append_to(cmd, idx=spy.call_id((num_params, )), iteration=iteration, moments1=optimizer_state["moments1"])
-                iteration += 1
+            with profiler.region(cmd, f"epoch_{epoch + 1}", color=COLOR_TRAIN):
+                for batch in range(num_batches_per_epoch):
+                    with profiler.region(cmd, "train_step", color=COLOR_TRAIN):
+                        # Compute gradients
+                        train_texture.append_to(cmd, model, rng, target_tex, loss_scale)
+                        # Do one parameter optimization step using those gradients
+                        optimizer_step.append_to(
+                            cmd,
+                            idx=grid((num_params,)),
+                            iteration=iteration,
+                            **optimizer_state,
+                        )
+                    iteration += 1
 
             device.submit_command_buffer(cmd.finish())
             device.wait()
             end = time.time()
 
+            # Drain the profiler — blocks on device.wait() internally, reads
+            # back the resolved timestamp buffer, then resets slot allocation
+            # for the next epoch.
+            epoch_trees = profiler.collect()
+            step_stats = aggregate_region_means([epoch_trees])
+
             # Print out progress info
             elapsed = end - start
             num_samples_per_epoch = math.prod(batch_shape) * num_batches_per_epoch
             progress = (num_samples_per_epoch * (epoch + 1)) // 1000000
+            train_step_stats = step_stats.get(f"epoch_{epoch + 1}/train_step", {})
+            train_step_mean_ms = train_step_stats.get("mean_ms", float("nan"))
+            train_step_min_ms = train_step_stats.get("min_ms", float("nan"))
+            train_step_max_ms = train_step_stats.get("max_ms", float("nan"))
             info = (
                 f"Epoch {epoch + 1} complete, "
                 f"{progress}/{sample_target // 1000000} MSamples: "
                 f"Time: {elapsed:.3f}s "
-                f"Throughput: {num_samples_per_epoch / elapsed * 1e-6:.2f} MSamples/s"
+                f"Throughput: {num_samples_per_epoch / elapsed * 1e-6:.2f} MSamples/s "
+                f"GPU train_step: mean={train_step_mean_ms:.3f}ms "
+                f"min={train_step_min_ms:.3f}ms max={train_step_max_ms:.3f}ms"
             )
             print(info)
 

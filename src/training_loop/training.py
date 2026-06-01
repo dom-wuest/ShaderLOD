@@ -12,6 +12,12 @@ import wandb
 from slangpy.experimental.gridarg import grid
 
 from common import ParallelReducer
+from common.GpuProfiler import (
+    COLOR_EVAL,
+    COLOR_TRAIN,
+    GpuProfiler,
+    aggregate_region_means,
+)
 from rtxns.NeuralModules import CoopVecModule
 from training_buffer.TrainingSampleBuffer import TrainingSampleBuffer
 from training_loop.batch_provider import DatasetBatchProvider
@@ -195,15 +201,18 @@ def _evaluate_dataset_loss(
     sample_count: int,
     sample_loss_buffer: spy.NDBuffer,
     reducer: ParallelReducer,
+    profiler: GpuProfiler,
+    region_name: str = "validation_eval",
 ) -> float:
     cmd = device.create_command_encoder()
-    eval_dataset_loss_fn.append_to(
-        cmd,
-        model,
-        dataset,
-        sample_loss_buffer,
-        sampleIndex=grid((sample_count,)),
-    )
+    with profiler.region(cmd, region_name, color=COLOR_EVAL):
+        eval_dataset_loss_fn.append_to(
+            cmd,
+            model,
+            dataset,
+            sample_loss_buffer,
+            sampleIndex=grid((sample_count,)),
+        )
     device.submit_command_buffer(cmd.finish())
 
     loss_sum = float(
@@ -222,6 +231,8 @@ def train_model(
     early_stopping_criteria: EarlyStoppingCriterion | Callable[..., Any],
     loss_name: str,
     config: TrainingLoopConfig,
+    profiler: GpuProfiler,
+    profile_log_per_epoch: bool = True,
 ) -> TrainingLoopResult:
     """Train a `CoopVecModule` from pre-collected dataset buffers.
 
@@ -339,7 +350,7 @@ def train_model(
     validation_sample_loss_buffer = spy.NDBuffer(
         device, "float", shape=(validation_sample_count,)
     )
-    reducer = ParallelReducer(device)
+    reducer = ParallelReducer(device, profiler=profiler)
 
     rng = np.random.default_rng(seed=config.random_seed)
     loss_scale = config.grad_scale / config.batch_size
@@ -378,50 +389,52 @@ def train_model(
         last_learning_rate = 0.0
 
         cmd = device.create_command_encoder()
-        for batch_idx in range(num_batches_per_epoch):
-            if optimizer_step > config.max_iterations:
-                break
+        with profiler.region(cmd, f"epoch_{epoch}", color=COLOR_TRAIN):
+            for batch_idx in range(num_batches_per_epoch):
+                if optimizer_step > config.max_iterations:
+                    break
 
-            train_dataset, epoch_index_buffer, batch_offset, batch_count = (
-                batch_provider.get_training_batch(
-                    batch_index=batch_idx,
-                    batch_size=config.batch_size,
-                )
-            )
-
-            learning_rate = _resolve_learning_rate(
-                learning_rate_scheduler, optimizer_step
-            )
-            last_learning_rate = learning_rate
-
-            train_batch_fn.append_to(
-                cmd,
-                model,
-                train_dataset,
-                epoch_index_buffer,
-                train_sample_loss_buffer,
-                batchOffset=batch_offset,
-                lossScale=loss_scale,
-                sampleSlot=grid((batch_count,)),
-            )
-
-            for state in optimizer_states:
-                optimizer_step_fn.append_to(
-                    cmd,
-                    moments1=state.moments1,
-                    moments2=state.moments2,
-                    paramF=state.param_float,
-                    paramT=state.parameter,
-                    grad=state.gradient,
-                    learningRate=learning_rate,
-                    gradScale=config.grad_scale,
-                    iteration=optimizer_step,
-                    idx=grid((state.num_params,)),
+                train_dataset, epoch_index_buffer, batch_offset, batch_count = (
+                    batch_provider.get_training_batch(
+                        batch_index=batch_idx,
+                        batch_size=config.batch_size,
+                    )
                 )
 
-            optimizer_step += 1
-            batches_run += 1
-            samples_written_this_epoch += int(batch_count)
+                learning_rate = _resolve_learning_rate(
+                    learning_rate_scheduler, optimizer_step
+                )
+                last_learning_rate = learning_rate
+
+                with profiler.region(cmd, "train_step", color=COLOR_TRAIN):
+                    train_batch_fn.append_to(
+                        cmd,
+                        model,
+                        train_dataset,
+                        epoch_index_buffer,
+                        train_sample_loss_buffer,
+                        batchOffset=batch_offset,
+                        lossScale=loss_scale,
+                        sampleSlot=grid((batch_count,)),
+                    )
+
+                    for state in optimizer_states:
+                        optimizer_step_fn.append_to(
+                            cmd,
+                            moments1=state.moments1,
+                            moments2=state.moments2,
+                            paramF=state.param_float,
+                            paramT=state.parameter,
+                            grad=state.gradient,
+                            learningRate=learning_rate,
+                            gradScale=config.grad_scale,
+                            iteration=optimizer_step,
+                            idx=grid((state.num_params,)),
+                        )
+
+                optimizer_step += 1
+                batches_run += 1
+                samples_written_this_epoch += int(batch_count)
 
         device.submit_command_buffer(cmd.finish())
 
@@ -445,12 +458,26 @@ def train_model(
             sample_count=validation_eval_count,
             sample_loss_buffer=validation_sample_loss_buffer,
             reducer=reducer,
+            profiler=profiler,
         )
         validation_duration_s = time.time() - validation_start
 
         epoch_duration_s = time.time() - epoch_start
         final_train_loss = train_loss
         final_validation_loss = validation_loss
+
+        # Drain the profiler at the natural epoch boundary. With timestamps
+        # disabled this is a no-op; with them enabled it issues a single
+        # CPU/GPU sync to read back every region recorded above (train_step,
+        # reduction_*, validation_eval) and aggregate them for W&B.
+        epoch_profile_summary: dict[str, float] = {}
+        epoch_trees = profiler.collect()
+        if profile_log_per_epoch and epoch_trees:
+            stats = aggregate_region_means([epoch_trees])
+            for qualified, vals in stats.items():
+                epoch_profile_summary[f"profile/{qualified}/mean_ms"] = vals["mean_ms"]
+                epoch_profile_summary[f"profile/{qualified}/min_ms"] = vals["min_ms"]
+                epoch_profile_summary[f"profile/{qualified}/max_ms"] = vals["max_ms"]
 
         epoch_log = {
             "train/epoch": epoch,
@@ -465,6 +492,7 @@ def train_model(
             "validation/num_samples": int(validation_sample_count),
             "validation/duration_s": validation_duration_s,
         }
+        epoch_log.update(epoch_profile_summary)
         run.log(epoch_log)
         history.append(epoch_log)
 
