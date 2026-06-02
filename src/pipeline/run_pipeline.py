@@ -400,6 +400,9 @@ def _write_summary(
         by_id = {t.trial_id: t for t in result.trials}
         summary["sweep"] = {
             "duration_s": result.total_duration_s,
+            "trial_generation_duration_s": result.trial_generation_duration_s,
+            "trial_proposal_duration_s": result.trial_proposal_duration_s,
+            "trial_report_duration_s": result.trial_report_duration_s,
             "optimizer": result.optimizer,
             "num_trials": len(result.trials),
             "num_succeeded": sum(1 for t in result.trials if t.status == "succeeded"),

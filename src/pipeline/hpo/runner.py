@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from common.CpuProfiler import CpuProfiler, ProfileLevel
 from common.Logger import LogCategory
 
 from ..errors import PipelineError, TrialFailure
@@ -76,6 +77,10 @@ def run_hpo(
     sweep_owned = getattr(optimizer, "sweep_owned", False)
     group = _trial_group(spec, ctx)
 
+    # Run-level CPU profiler for optimizer overhead ("trial generation"). Gated
+    # by the configured level — a no-op when off, so the loop pays nothing.
+    cpu = CpuProfiler(level=ctx.pipeline_cfg.profiling.cpu_level)
+
     outcomes: list[TrialOutcome] = []
     start = time.time()
     trial_count = 0
@@ -89,7 +94,8 @@ def run_hpo(
 
     try:
         while True:
-            suggestion = optimizer.next_trial()
+            with cpu.region("trial_proposal", level=ProfileLevel.COARSE):
+                suggestion = optimizer.next_trial()
             if suggestion is None:
                 break
             trial_count += 1
@@ -102,12 +108,16 @@ def run_hpo(
                 group=group,
                 trial_index=trial_count,
             )
-            optimizer.report(outcome)
+            with cpu.region("trial_report", level=ProfileLevel.COARSE):
+                optimizer.report(outcome)
             outcomes.append(outcome)
     finally:
         optimizer.finalize()
 
     duration = time.time() - start
+    gen_totals = cpu.totals_s()
+    proposal_s = gen_totals.get("trial_proposal", 0.0)
+    report_s = gen_totals.get("trial_report", 0.0)
     succeeded = [o for o in outcomes if o.status == "succeeded"]
     best = optimizer.best()
     pareto = optimizer.pareto()
@@ -130,6 +140,9 @@ def run_hpo(
         best_trial_id=best.trial_id if best else None,
         pareto_trial_ids=[o.trial_id for o in pareto],
         total_duration_s=duration,
+        trial_generation_duration_s=proposal_s + report_s,
+        trial_proposal_duration_s=proposal_s,
+        trial_report_duration_s=report_s,
     )
 
 
@@ -147,6 +160,11 @@ class HpoResult:
     best_trial_id: str | None
     pareto_trial_ids: list[str] = field(default_factory=list)
     total_duration_s: float = 0.0
+    # Optimizer overhead summed across trials: next_trial() (proposal) +
+    # report() (surrogate update). See run_hpo for the measurement rationale.
+    trial_generation_duration_s: float = 0.0
+    trial_proposal_duration_s: float = 0.0
+    trial_report_duration_s: float = 0.0
 
 
 # ---------------------------------------------------------------------------

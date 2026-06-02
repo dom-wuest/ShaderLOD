@@ -1260,12 +1260,16 @@ def _load_trial_wandb_summaries(run: RunData) -> dict[str, dict]:
 
 
 def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
-    """Horizontal stacked bar: collection | training | evaluation | other."""
+    """Horizontal stacked bar: collection | trial generation | training | evaluation | other."""
     total = None
+    trial_gen = 0.0
     try:
         with open(run.run_dir / "summary.json") as f:
             _s = json.load(f)
             total = _s.get("total_duration_s")
+            trial_gen = float(
+                (_s.get("sweep") or {}).get("trial_generation_duration_s") or 0.0
+            )
     except Exception:
         pass
 
@@ -1282,9 +1286,9 @@ def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
         )
         eval_total += float(ws.get("eval/total_duration_s") or 0.0)
 
-    known = collection + training_total + eval_total
+    known = collection + trial_gen + training_total + eval_total
     other = max(0.0, (total or known) - known) if total is not None else 0.0
-    grand = collection + training_total + eval_total + other or 1.0
+    grand = collection + trial_gen + training_total + eval_total + other or 1.0
 
     def _pct(v: float) -> str:
         return f"{v / grand * 100:.1f}%"
@@ -1301,6 +1305,7 @@ def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
 
     segments = [
         ("Collection", collection, "#16a34a"),
+        ("Trial generation", trial_gen, "#8b5cf6"),
         ("Training", training_total, "#2563eb"),
         ("Evaluation", eval_total, "#f59e0b"),
         ("Other", other, "#9ca3af"),
@@ -1350,6 +1355,132 @@ def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
         ),
         yaxis=dict(showticklabels=False),
         legend=dict(orientation="h", y=-0.25, font=dict(size=11)),
+        showlegend=True,
+        uirevision=run.run_id,
+    )
+    return fig
+
+
+# Fine CPU-profile regions (logged by train_model as
+# cpu_profile/train/<region>/total_s) in stacked-plot order, with display
+# labels and colors.
+_CPU_PROFILE_REGIONS: list[tuple[str, str, str]] = [
+    ("permutation", "Permutation", "#16a34a"),
+    ("record_cmd", "Record cmd", "#2563eb"),
+    ("train_dispatch", "Train dispatch + readback", "#7c3aed"),
+    ("validation", "Validation + readback", "#f59e0b"),
+    ("early_stopping", "Early stopping", "#db2777"),
+    ("aggregate_region_means", "Aggregate GPU regions", "#0891b2"),
+    ("wandb_log", "W&B log (metrics)", "#65a30d"),
+    ("profile_log", "W&B log (profile)", "#9333ea"),
+]
+
+
+def _cpu_profile_level(run: RunData) -> str:
+    """CPU profiling level recorded in the run config ('off' | 'coarse' | 'fine')."""
+    profiling = run.config.get("profiling") or {}
+    return str(profiling.get("cpu_level", "off")).strip().lower()
+
+
+def _make_training_cpu_breakdown_figure(run: RunData, *, scope: str) -> go.Figure:
+    """Stacked bar of the fine per-region CPU totals inside training.
+
+    ``scope`` is ``"sum"`` (region totals summed across every trial, mirroring
+    the top-level duration plot) or ``"best"`` (the run's best trial only).
+    "Other" = training wall-clock total − Σ measured regions, so a small Other
+    means the regions account for the epoch CPU time.
+    """
+    wandb_summaries = _load_trial_wandb_summaries(run)
+
+    if scope == "best":
+        target = run.best_trial_id or (run.trials[0].trial_id if run.trials else None)
+        summaries = (
+            {target: wandb_summaries[target]} if target in wandb_summaries else {}
+        )
+        title_scope = f"best trial · {target}" if target else "best trial"
+    else:
+        summaries = wandb_summaries
+        title_scope = f"summed over {len(summaries)} trial(s)"
+
+    region_totals: dict[str, float] = {key: 0.0 for key, _, _ in _CPU_PROFILE_REGIONS}
+    training_total = 0.0
+    for ws in summaries.values():
+        training_total += float(
+            ws.get("train/total_duration_s") or ws.get("train/duration_s") or 0.0
+        )
+        for key, _, _ in _CPU_PROFILE_REGIONS:
+            region_totals[key] += float(
+                ws.get(f"cpu_profile/train/{key}/total_s") or 0.0
+            )
+
+    measured = sum(region_totals.values())
+    other = max(0.0, training_total - measured)
+    grand = training_total or (measured + other) or 1.0
+
+    if measured <= 0.0:
+        fig = go.Figure()
+        fig.add_annotation(
+            text="No CPU profiling data for this run",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=12, color=C_TEXT_FAINT),
+        )
+        fig.update_layout(
+            template="plotly_white",
+            height=160,
+            margin=dict(l=10, r=10, t=36, b=10),
+        )
+        return fig
+
+    def _pct(v: float) -> str:
+        return f"{v / grand * 100:.1f}%"
+
+    def _hms(v: float) -> str:
+        m = int(v // 60)
+        s = v % 60
+        return f"{m}m {s:.0f}s" if m else f"{s:.2f}s"
+
+    segments = [
+        (label, region_totals[key], color) for key, label, color in _CPU_PROFILE_REGIONS
+    ]
+    segments.append(("Other", other, "#9ca3af"))
+
+    fig = go.Figure()
+    for label, value, color in segments:
+        if value <= 0:
+            continue
+        fig.add_trace(
+            go.Bar(
+                name=label,
+                x=[value],
+                y=["Training CPU time"],
+                orientation="h",
+                marker_color=color,
+                hovertemplate=(
+                    f"<b>{label}</b><br>{_hms(value)}<br>{_pct(value)}<extra></extra>"
+                ),
+            )
+        )
+
+    fig.update_layout(
+        barmode="stack",
+        template="plotly_white",
+        height=170,
+        margin=dict(l=10, r=10, t=36, b=10),
+        title=dict(
+            text=f"training CPU breakdown ({title_scope})  ·  total {_hms(grand)}",
+            font=dict(size=11, color=C_TEXT_MUTED),
+            x=0,
+            xanchor="left",
+        ),
+        xaxis=dict(
+            title="seconds", tickfont=dict(size=10), showgrid=True, gridcolor="#f0f0f0"
+        ),
+        yaxis=dict(showticklabels=False),
+        legend=dict(orientation="h", y=-0.3, font=dict(size=10)),
         showlegend=True,
         uirevision=run.run_id,
     )
@@ -3200,6 +3331,10 @@ def _detail_layout(run_path: str | None):
             _ph("Select a run to inspect it here"),  # detail-objective-chart.figure
             _ph("Select a run to inspect it here"),  # detail-duration-chart.figure
             {},  # detail-objective-tab.style
+            {},  # detail-duration-tab.style
+            {"display": "none"},  # detail-duration-fine-container.style
+            _ph(""),  # detail-duration-fine-sum.figure
+            _ph(""),  # detail-duration-fine-best.figure
         )
 
     run_id = Path(run_path).name
@@ -3230,6 +3365,10 @@ def _detail_layout(run_path: str | None):
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
             {},  # detail-objective-tab.style
+            {},  # detail-duration-tab.style
+            {"display": "none"},  # detail-duration-fine-container.style
+            _ph(""),  # detail-duration-fine-sum.figure
+            _ph(""),  # detail-duration-fine-best.figure
         )
 
     run = _get_run(run_path)
@@ -3238,6 +3377,23 @@ def _detail_layout(run_path: str | None):
     best_trial = next((t for t in run.trials if t.trial_id == run.best_trial_id), None)
     if best_trial is None and run.trials:
         best_trial = run.trials[0]
+
+    # Duration tab visibility is gated on the run's CPU profiling level: hidden
+    # when off, the top-level breakdown only on coarse, plus the two per-region
+    # training breakdowns on fine.
+    cpu_level = _cpu_profile_level(run)
+    duration_tab_style = {"display": "none"} if cpu_level == "off" else {}
+    fine_container_style = {} if cpu_level == "fine" else {"display": "none"}
+    fine_sum_fig = (
+        _make_training_cpu_breakdown_figure(run, scope="sum")
+        if cpu_level == "fine"
+        else _ph("")
+    )
+    fine_best_fig = (
+        _make_training_cpu_breakdown_figure(run, scope="best")
+        if cpu_level == "fine"
+        else _ph("")
+    )
     return (
         {"display": "none"},
         {"display": "block"},
@@ -3264,6 +3420,10 @@ def _detail_layout(run_path: str | None):
         {"display": "none"}
         if (getattr(run, "objective_mode", None) or "").lower() == "multi"
         else {},  # detail-objective-tab.style
+        duration_tab_style,  # detail-duration-tab.style
+        fine_container_style,  # detail-duration-fine-container.style
+        fine_sum_fig,  # detail-duration-fine-sum.figure
+        fine_best_fig,  # detail-duration-fine-best.figure
     )
 
 
@@ -3562,6 +3722,7 @@ def build_app(
                                     ),
                                     dcc.Tab(
                                         label="Duration",
+                                        id="detail-duration-tab",
                                         children=[
                                             dcc.Graph(
                                                 id="detail-duration-chart",
@@ -3570,7 +3731,29 @@ def build_app(
                                                 ),
                                                 config={"displayModeBar": False},
                                                 style={"height": "160px"},
-                                            )
+                                            ),
+                                            html.Div(
+                                                id="detail-duration-fine-container",
+                                                children=[
+                                                    dcc.Graph(
+                                                        id="detail-duration-fine-sum",
+                                                        figure=_ph(""),
+                                                        config={
+                                                            "displayModeBar": False
+                                                        },
+                                                        style={"height": "170px"},
+                                                    ),
+                                                    dcc.Graph(
+                                                        id="detail-duration-fine-best",
+                                                        figure=_ph(""),
+                                                        config={
+                                                            "displayModeBar": False
+                                                        },
+                                                        style={"height": "170px"},
+                                                    ),
+                                                ],
+                                                style={"display": "none"},
+                                            ),
                                         ],
                                     ),
                                 ],
@@ -3934,6 +4117,10 @@ def build_app(
         Output("detail-objective-chart", "figure"),
         Output("detail-duration-chart", "figure"),
         Output("detail-objective-tab", "style"),
+        Output("detail-duration-tab", "style"),
+        Output("detail-duration-fine-container", "style"),
+        Output("detail-duration-fine-sum", "figure"),
+        Output("detail-duration-fine-best", "figure"),
         Input("selected-run-store", "data"),
     )
     def render_selected_run(run_path):

@@ -19,6 +19,7 @@ from typing import Any
 import slangpy as spy
 
 from adapter.NeuralAttachment import NeuralAttachment
+from common.CpuProfiler import CpuProfiler, ProfileLevel
 from common.GpuProfiler import GpuProfiler
 from common.Logger import LogCategory
 from renderer.Renderer import FragmentRenderer
@@ -287,6 +288,10 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
         timestamps_enabled=profiling_cfg.timestamps_enabled,
         max_regions=epoch_slot_budget,
     )
+    # One CPU profiler per trial — wraps training (fine sub-regions inside the
+    # loop) and the evaluation call below (coarse). Disabled by default, so its
+    # presence on the hot path is near-free and needs no None-checks downstream.
+    cpu_profiler = CpuProfiler(level=profiling_cfg.cpu_level)
 
     train_result = train_model(
         model=model,
@@ -298,6 +303,7 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
         loss_name=_loss_name(hp.loss, payload.fan_out),
         config=train_cfg,
         profiler=train_profiler,
+        cpu_profiler=cpu_profiler,
         profile_log_per_epoch=profiling_cfg.log_per_step_to_wandb,
     )
     run.summary["train/finish_reason"] = train_result.finish_reason
@@ -318,19 +324,20 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
     def _attach(renderer: FragmentRenderer) -> None:
         renderer.attach(NeuralAttachment(inference_model, buffer_name="weights"))
 
-    eval_result = run_evaluation(
-        device=ctx.device,
-        shader_config=ctx.shader_config,
-        canonical_shader_path=ctx.canonical_shader_path,
-        inference_shader_path=trial_infer_path,
-        render=pipeline_cfg.render,
-        eval_config=pipeline_cfg.evaluation,
-        trajectory=ctx.evaluation_trajectory,
-        attach_inference=_attach,
-        output_dir=trial_dir,
-        wandb_run=run,
-        eval_run_name=suggestion.trial_id,
-    )
+    with cpu_profiler.region("evaluation", level=ProfileLevel.COARSE):
+        eval_result = run_evaluation(
+            device=ctx.device,
+            shader_config=ctx.shader_config,
+            canonical_shader_path=ctx.canonical_shader_path,
+            inference_shader_path=trial_infer_path,
+            render=pipeline_cfg.render,
+            eval_config=pipeline_cfg.evaluation,
+            trajectory=ctx.evaluation_trajectory,
+            attach_inference=_attach,
+            output_dir=trial_dir,
+            wandb_run=run,
+            eval_run_name=suggestion.trial_id,
+        )
 
     metrics: dict[str, float] = {
         "error": float(eval_result.error_mean),

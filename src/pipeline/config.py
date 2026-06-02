@@ -221,6 +221,10 @@ class ProfilingConfig:
     timestamps_enabled: bool = False
     log_per_step_to_wandb: bool = True
     max_regions: int = 256
+    # CPU-side wall-clock profiling level: "off" | "coarse" | "fine". See
+    # common.CpuProfiler.ProfileLevel. "off" is zero-overhead; "fine" records
+    # the per-epoch CPU breakdown inside the training loop.
+    cpu_level: str = "off"
 
 
 # ---------------------------------------------------------------------------
@@ -590,12 +594,19 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
     if profiling_raw is None:
         profiling = ProfilingConfig()
     elif isinstance(profiling_raw, dict):
+        cpu_level = str(profiling_raw.get("cpu_level", "off")).strip().lower()
+        if cpu_level not in ("off", "coarse", "fine"):
+            raise PipelineError(
+                "'profiling.cpu_level' must be one of 'off', 'coarse', 'fine'; "
+                f"got {cpu_level!r}"
+            )
         profiling = ProfilingConfig(
             timestamps_enabled=bool(profiling_raw.get("timestamps_enabled", False)),
             log_per_step_to_wandb=bool(
                 profiling_raw.get("log_per_step_to_wandb", True)
             ),
             max_regions=int(profiling_raw.get("max_regions", 256)),
+            cpu_level=cpu_level,
         )
     else:
         raise PipelineError("'profiling' must be an object when present")

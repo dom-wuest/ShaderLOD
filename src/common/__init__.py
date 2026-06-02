@@ -10,12 +10,15 @@ from .GpuProfiler import (
     RegionTiming,
     aggregate_region_means,
 )
+from .CpuProfiler import CpuProfiler, ProfileLevel
 
 __all__ = [
     "save_framebuffer_to_image",
     "create_spy_device",
     "ParallelReducer",
     "GpuProfiler",
+    "CpuProfiler",
+    "ProfileLevel",
     "RegionTiming",
     "aggregate_region_means",
     "COLOR_TRAIN",

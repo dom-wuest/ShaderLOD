@@ -12,6 +12,7 @@ import wandb
 from slangpy.experimental.gridarg import grid
 
 from common import ParallelReducer
+from common.CpuProfiler import CpuProfiler, ProfileLevel
 from common.GpuProfiler import (
     COLOR_EVAL,
     COLOR_TRAIN,
@@ -232,6 +233,7 @@ def train_model(
     loss_name: str,
     config: TrainingLoopConfig,
     profiler: GpuProfiler,
+    cpu_profiler: CpuProfiler | None = None,
     profile_log_per_epoch: bool = True,
 ) -> TrainingLoopResult:
     """Train a `CoopVecModule` from pre-collected dataset buffers.
@@ -239,6 +241,11 @@ def train_model(
     Dataset access is delegated to `batch_provider`, which supplies per-batch
     index buffers and fixed train/validation datasets.
     """
+    # Normalize the CPU profiler once here so every call site below can use it
+    # unconditionally — a disabled profiler is a real, near-free object.
+    if cpu_profiler is None:
+        cpu_profiler = CpuProfiler()
+
     if config.batch_size <= 0:
         raise ValueError("batch_size must be > 0")
     if config.max_iterations <= 0:
@@ -358,6 +365,7 @@ def train_model(
     run.define_metric("train/epoch")
     run.define_metric("train/*", step_metric="train/epoch")
     run.define_metric("validation/*", step_metric="train/epoch")
+    run.define_metric("cpu_profile/*", step_metric="train/epoch")
 
     run.summary["dataset/train/num_samples"] = int(training_sample_count)
     run.summary["dataset/validation/num_samples"] = int(validation_sample_count)
@@ -376,12 +384,13 @@ def train_model(
         epoch += 1
         epoch_start = time.time()
 
-        batch_provider.begin_epoch(
-            epoch=epoch,
-            shuffle=config.shuffle_training_samples,
-            rng=rng,
-            batch_size=config.batch_size,
-        )
+        with cpu_profiler.region("permutation", level=ProfileLevel.FINE):
+            batch_provider.begin_epoch(
+                epoch=epoch,
+                shuffle=config.shuffle_training_samples,
+                rng=rng,
+                batch_size=config.batch_size,
+            )
 
         train_start = time.time()
         batches_run = 0
@@ -389,7 +398,10 @@ def train_model(
         last_learning_rate = 0.0
 
         cmd = device.create_command_encoder()
-        with profiler.region(cmd, f"epoch_{epoch}", color=COLOR_TRAIN):
+        with (
+            cpu_profiler.region("record_cmd", level=ProfileLevel.FINE),
+            profiler.region(cmd, f"epoch_{epoch}", color=COLOR_TRAIN),
+        ):
             for batch_idx in range(num_batches_per_epoch):
                 if optimizer_step > config.max_iterations:
                     break
@@ -436,30 +448,32 @@ def train_model(
                 batches_run += 1
                 samples_written_this_epoch += int(batch_count)
 
-        device.submit_command_buffer(cmd.finish())
+        with cpu_profiler.region("train_dispatch", level=ProfileLevel.FINE):
+            device.submit_command_buffer(cmd.finish())
 
-        train_loss_sum = float(
-            reducer.reduce_buffer_sum(
-                train_sample_loss_buffer, count=samples_written_this_epoch
-            )[0]
-        )
-        train_loss = train_loss_sum / samples_written_this_epoch
+            train_loss_sum = float(
+                reducer.reduce_buffer_sum(
+                    train_sample_loss_buffer, count=samples_written_this_epoch
+                )[0]
+            )
+            train_loss = train_loss_sum / samples_written_this_epoch
         train_duration_s = time.time() - train_start
 
         validation_start = time.time()
-        validation_eval_dataset, validation_eval_count = (
-            batch_provider.get_validation_eval_dataset()
-        )
-        validation_loss = _evaluate_dataset_loss(
-            device=device,
-            eval_dataset_loss_fn=eval_dataset_loss_fn,
-            model=model,
-            dataset=validation_eval_dataset,
-            sample_count=validation_eval_count,
-            sample_loss_buffer=validation_sample_loss_buffer,
-            reducer=reducer,
-            profiler=profiler,
-        )
+        with cpu_profiler.region("validation", level=ProfileLevel.FINE):
+            validation_eval_dataset, validation_eval_count = (
+                batch_provider.get_validation_eval_dataset()
+            )
+            validation_loss = _evaluate_dataset_loss(
+                device=device,
+                eval_dataset_loss_fn=eval_dataset_loss_fn,
+                model=model,
+                dataset=validation_eval_dataset,
+                sample_count=validation_eval_count,
+                sample_loss_buffer=validation_sample_loss_buffer,
+                reducer=reducer,
+                profiler=profiler,
+            )
         validation_duration_s = time.time() - validation_start
 
         epoch_duration_s = time.time() - epoch_start
@@ -471,13 +485,20 @@ def train_model(
         # CPU/GPU sync to read back every region recorded above (train_step,
         # reduction_*, validation_eval) and aggregate them for W&B.
         epoch_profile_summary: dict[str, float] = {}
-        epoch_trees = profiler.collect()
-        if profile_log_per_epoch and epoch_trees:
-            stats = aggregate_region_means([epoch_trees])
-            for qualified, vals in stats.items():
-                epoch_profile_summary[f"profile/{qualified}/mean_ms"] = vals["mean_ms"]
-                epoch_profile_summary[f"profile/{qualified}/min_ms"] = vals["min_ms"]
-                epoch_profile_summary[f"profile/{qualified}/max_ms"] = vals["max_ms"]
+        with cpu_profiler.region("aggregate_region_means", level=ProfileLevel.FINE):
+            epoch_trees = profiler.collect()
+            if profile_log_per_epoch and epoch_trees:
+                stats = aggregate_region_means([epoch_trees])
+                for qualified, vals in stats.items():
+                    epoch_profile_summary[f"profile/{qualified}/mean_ms"] = vals[
+                        "mean_ms"
+                    ]
+                    epoch_profile_summary[f"profile/{qualified}/min_ms"] = vals[
+                        "min_ms"
+                    ]
+                    epoch_profile_summary[f"profile/{qualified}/max_ms"] = vals[
+                        "max_ms"
+                    ]
 
         epoch_log = {
             "train/epoch": epoch,
@@ -493,20 +514,37 @@ def train_model(
             "validation/duration_s": validation_duration_s,
         }
         epoch_log.update(epoch_profile_summary)
-        run.log(epoch_log)
+        with cpu_profiler.region("wandb_log", level=ProfileLevel.FINE):
+            run.log(epoch_log)
         history.append(epoch_log)
+
+        # Drain the CPU profiler and log it in a SEPARATE W&B call so CPU timing
+        # never mixes into the training-metrics row. Regions recorded after this
+        # drain ("profile_log" — which measures this very call — and
+        # "early_stopping" below) land in the *next* epoch's row; all regions are
+        # still summed exactly into the end-of-training totals written to the run
+        # summary, which is what the dashboard breakdown reads.
+        cpu_trees = cpu_profiler.collect()
+        if cpu_profiler.level >= ProfileLevel.FINE and cpu_trees:
+            cpu_stats = aggregate_region_means([cpu_trees])
+            cpu_row: dict[str, Any] = {"train/epoch": epoch}
+            for qualified, vals in cpu_stats.items():
+                cpu_row[f"cpu_profile/train/{qualified}/mean_ms"] = vals["mean_ms"]
+            with cpu_profiler.region("profile_log", level=ProfileLevel.FINE):
+                run.log(cpu_row)
 
         if math.isnan(train_loss) or math.isnan(validation_loss):
             finish_reason = "NaN"
             break
 
-        stop_decision = _resolve_early_stopping(
-            early_stopping_criteria,
-            epoch=epoch,
-            optimizer_step=optimizer_step - 1,
-            train_loss=train_loss,
-            validation_loss=validation_loss,
-        )
+        with cpu_profiler.region("early_stopping", level=ProfileLevel.FINE):
+            stop_decision = _resolve_early_stopping(
+                early_stopping_criteria,
+                epoch=epoch,
+                optimizer_step=optimizer_step - 1,
+                train_loss=train_loss,
+                validation_loss=validation_loss,
+            )
         if stop_decision.stop:
             finish_reason = "early_stop"
             early_stop_detail = stop_decision.reason
@@ -527,6 +565,13 @@ def train_model(
     run.summary["finish/reason"] = finish_reason
     if early_stop_detail:
         run.summary["finish/early_stop_detail"] = early_stop_detail
+
+    # Cumulative per-region CPU totals (fine profiling only). The dashboard's
+    # training-breakdown plots read these; "other" is train/total_duration_s
+    # minus their sum, so a small "other" means the regions account for the
+    # epoch CPU time.
+    for region_name, total_s in cpu_profiler.totals_s().items():
+        run.summary[f"cpu_profile/train/{region_name}/total_s"] = total_s
 
     return TrainingLoopResult(
         finish_reason=f"{finish_reason} ({early_stop_detail})"
