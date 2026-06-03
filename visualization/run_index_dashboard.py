@@ -258,6 +258,31 @@ def _fmt_duration(value: float | None) -> str:
     return "—" if value is None else f"{value:.1f}s"
 
 
+def _duration_axis_unit(total_seconds: float) -> tuple[str, float]:
+    if total_seconds >= 3600:
+        return "hours", 3600.0
+    if total_seconds >= 60:
+        return "minutes", 60.0
+    return "seconds", 1.0
+
+
+def _top_duration_segments(
+    segments: list[tuple[str, float, str]], *, limit: int = 4
+) -> list[tuple[str, float, str]]:
+    ranked = sorted(
+        (
+            (index, label, value, color)
+            for index, (label, value, color) in enumerate(segments)
+        ),
+        key=lambda item: (-item[2], item[0]),
+    )
+    selected = [(label, value, color) for _, label, value, color in ranked[:limit]]
+    other = sum(value for _, _, value, _ in ranked[limit:])
+    if other > 0:
+        selected.append(("Other", other, "#9ca3af"))
+    return selected
+
+
 _STATUS_LABELS = {
     "succeeded": "Succeeded",
     "success": "Succeeded",
@@ -1311,6 +1336,9 @@ def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
         ("Other", other, "#9ca3af"),
     ]
 
+    total_seconds = total if total is not None else grand
+    axis_title, axis_scale = _duration_axis_unit(total_seconds)
+
     fig = go.Figure()
     for label, value, color in segments:
         if value <= 0:
@@ -1318,7 +1346,7 @@ def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
         fig.add_trace(
             go.Bar(
                 name=label,
-                x=[value],
+                x=[value / axis_scale],
                 y=["Run duration"],
                 orientation="h",
                 marker_color=color,
@@ -1343,20 +1371,20 @@ def _make_duration_breakdown_figure(run: RunData) -> go.Figure:
         barmode="stack",
         template="plotly_white",
         height=160,
-        margin=dict(l=10, r=10, t=36, b=10),
         title=dict(
             text=subtitle, font=dict(size=11, color=C_TEXT_MUTED), x=0, xanchor="left"
         ),
         xaxis=dict(
-            title="seconds",
+            title=dict(text=axis_title, standoff=18),
             tickfont=dict(size=10),
             showgrid=True,
             gridcolor="#f0f0f0",
         ),
         yaxis=dict(showticklabels=False),
-        legend=dict(orientation="h", y=-0.25, font=dict(size=11)),
+        legend=dict(orientation="h", y=-0.42, yanchor="top", font=dict(size=11)),
         showlegend=True,
         uirevision=run.run_id,
+        margin=dict(l=10, r=10, t=36, b=40),
     )
     return fig
 
@@ -1416,6 +1444,7 @@ def _make_training_cpu_breakdown_figure(run: RunData, *, scope: str) -> go.Figur
     measured = sum(region_totals.values())
     other = max(0.0, training_total - measured)
     grand = training_total or (measured + other) or 1.0
+    axis_title, axis_scale = _duration_axis_unit(grand)
 
     if measured <= 0.0:
         fig = go.Figure()
@@ -1443,10 +1472,12 @@ def _make_training_cpu_breakdown_figure(run: RunData, *, scope: str) -> go.Figur
         s = v % 60
         return f"{m}m {s:.0f}s" if m else f"{s:.2f}s"
 
-    segments = [
-        (label, region_totals[key], color) for key, label, color in _CPU_PROFILE_REGIONS
-    ]
-    segments.append(("Other", other, "#9ca3af"))
+    segments = _top_duration_segments(
+        [
+            (label, region_totals[key], color)
+            for key, label, color in _CPU_PROFILE_REGIONS
+        ]
+    )
 
     fig = go.Figure()
     for label, value, color in segments:
@@ -1455,7 +1486,7 @@ def _make_training_cpu_breakdown_figure(run: RunData, *, scope: str) -> go.Figur
         fig.add_trace(
             go.Bar(
                 name=label,
-                x=[value],
+                x=[value / axis_scale],
                 y=["Training CPU time"],
                 orientation="h",
                 marker_color=color,
@@ -1469,7 +1500,6 @@ def _make_training_cpu_breakdown_figure(run: RunData, *, scope: str) -> go.Figur
         barmode="stack",
         template="plotly_white",
         height=170,
-        margin=dict(l=10, r=10, t=36, b=10),
         title=dict(
             text=f"training CPU breakdown ({title_scope})  ·  total {_hms(grand)}",
             font=dict(size=11, color=C_TEXT_MUTED),
@@ -1477,12 +1507,16 @@ def _make_training_cpu_breakdown_figure(run: RunData, *, scope: str) -> go.Figur
             xanchor="left",
         ),
         xaxis=dict(
-            title="seconds", tickfont=dict(size=10), showgrid=True, gridcolor="#f0f0f0"
+            title=dict(text=axis_title, standoff=18),
+            tickfont=dict(size=10),
+            showgrid=True,
+            gridcolor="#f0f0f0",
         ),
         yaxis=dict(showticklabels=False),
-        legend=dict(orientation="h", y=-0.3, font=dict(size=10)),
+        legend=dict(orientation="h", y=-0.48, yanchor="top", font=dict(size=10)),
         showlegend=True,
         uirevision=run.run_id,
+        margin=dict(l=10, r=10, t=36, b=48),
     )
     return fig
 
