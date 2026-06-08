@@ -8,8 +8,9 @@ previously orchestrated by hand in `samples/TrainingLoop/example.py`:
 3. Create a fresh `output/runs/<id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/` run folder.
 4. Generate the data-collection and inference shader variants.
 5. Collect (or load) a training dataset and persist it locally.
-6. Run a model backend (MLP, LUT, or PySR-stub) driven by the configured
-   hyperparameter optimiser (W&B sweeps or Ax adaptive experimentation).
+6. Run a model backend (MLP, LUT, or PySR). MLP/LUT are driven by the
+   configured hyperparameter optimiser (W&B sweeps or Ax); PySR fits once and
+   enumerates its Pareto front of expressions as trials (see [model.pysr](#modelpysr)).
 7. Evaluate every trial against the canonical shader and write a JSON report.
 
 Everything that is local (datasets, weights, generated shaders, eval
@@ -110,9 +111,10 @@ defaults during each trial.
 
 | Key  | Type   | Default | Notes |
 |------|--------|---------|-------|
-| `type` | string | `"mlp"` | One of `mlp`, `lut`, `pysr` (TODO) |
+| `type` | string | `"mlp"` | One of `mlp`, `lut`, `pysr` |
 | `mlp`  | object | `{...}` | MLP defaults — see below |
 | `lut`  | object | `{...}` | LUT defaults — see below |
+| `pysr` | object | `{...}` | PySR defaults — see below |
 
 #### model.mlp
 
@@ -141,6 +143,46 @@ defaults during each trial.
 | `domain`            | `[[lo,hi],…]`     | `null`        | Optional per-dimension domain override. |
 | `max_size_bytes`    | int               | `2147483648`  | Hard upper bound; bigger trials fail before allocation. |
 | `fill_batch_size`   | int               | `1048576`     | Cells per fill dispatch. |
+
+#### model.pysr
+
+PySR ([symbolic regression](https://github.com/MilesCranmer/PySR)) is structurally
+different from MLP/LUT: a **single `pysr.fit`** on the dataset produces a whole
+Pareto front of expressions trading data-fit accuracy against complexity. The
+stage evaluates **each Pareto-optimal expression as its own trial** — transpiling
+it to Slang, rendering it in place of the target function, and recording
+`(error, speedup)`. So one PySR run yields the same multi-trial, Pareto-frontier
+output as an MLP MOBO sweep, and **`hpo.parameters` / `hpo.trials` are ignored**
+(the candidate count is the front size). The stage always emits a Pareto frontier
+(`summary.json` → `sweep.pareto`, plus `sweep/pareto_frontier.json`) regardless of
+`hpo.objective.mode`; a `single` objective additionally selects a `best` trial.
+
+Defaults mirror PySR's own, except for a GPU-sensible operator vocabulary. Field
+defaults pass straight through to `PySRRegressor`.
+
+| Key                       | Type            | Default | Notes |
+|---------------------------|-----------------|---------|-------|
+| `niterations`             | int             | `100`   | Genetic-search generations. More = longer/better search. |
+| `populations`             | int             | `31`    | Number of evolving populations. |
+| `population_size`         | int             | `27`    | Expressions per population. |
+| `ncycles_per_iteration`   | int             | `380`   | Mutations per population per iteration. |
+| `maxsize`                 | int             | `30`    | Max expression complexity (node count) — bounds the slow end of the front. |
+| `maxdepth`                | int \| null     | `null`  | Optional max tree depth. |
+| `parsimony`               | float           | `0.0`   | Global pressure toward simpler expressions. |
+| `model_selection`         | string          | `"best"`| PySR's own knee pick. Only used for `best` strategy / when reported. |
+| `binary_operators`        | string[]        | `["+","-","*","/"]` | Allowed binary ops (must map to Slang). |
+| `unary_operators`         | string[]        | `["sin","cos","exp","sqrt","tanh","abs","log"]` | Allowed unary ops. `/`, `exp`, `sqrt`, `log` can yield Inf/NaN → high render error, not a crash. |
+| `complexity_of_operators` | object \| null  | `null`  | Per-op complexity weights, e.g. `{"sin": 3}` — the hook for GPU-cost-aware search. |
+| `fit_subsample`           | int \| null     | `10000` | Randomly subsample the training set before fitting (SR doesn't need millions of points). `null` = use all. |
+| `multi_output_strategy`   | string          | `"rank_align"` | For `fan_out > 1`: `rank_align` (pair the k-th member of each output's front), `best` (each output's selected best → one candidate), `exhaustive` (reserved). |
+| `max_candidates`          | int \| null     | `null`  | Cap the number of evaluated front candidates. |
+| `random_state`            | int \| null     | `null`  | RNG seed. Reproducible runs need this + `deterministic` + `parallelism: "serial"`. |
+| `parallelism`             | string \| null  | `null`  | `"multithreading"` (PySR default), `"multiprocessing"`, or `"serial"`. `serial` is required for `deterministic`. |
+| `deterministic`           | bool            | `false` | Identical results across runs (requires `parallelism: "serial"` + `random_state`). |
+| `extra_options`           | object          | `{}`    | Passthrough merged verbatim into the `PySRRegressor` constructor (e.g. `warm_start`, `batching`). |
+
+First-run note: PySR boots a Julia backend the first time it runs on a machine
+(a one-time multi-minute precompilation); subsequent runs start in seconds.
 
 ### hpo
 
@@ -337,7 +379,8 @@ output/runs/<shader-id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/
 │   ├── <id>_infer.slang                      # MLP base inference template
 │   ├── <id>_infer_<trial_id>.slang           # MLP per-trial shader
 │   ├── <id>_lut_fill.slang                                  # LUT GPU-fill shader
-│   └── <id>_lut_infer_<sampling>_<trial_id>.slang           # LUT per-trial inference shader
+│   ├── <id>_lut_infer_<sampling>_<trial_id>.slang           # LUT per-trial inference shader
+│   └── <id>_pysr_infer_<trial_id>.slang                     # PySR per-candidate inference shader
 ├── dataset/
 │   ├── dataset.npz             # train + validation arrays
 │   └── stats.json              # per-column min/mean/max
@@ -345,10 +388,12 @@ output/runs/<shader-id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/
 │   ├── sweep_id.txt            # W&B sweep id  OR  "ax-<run-id>"
 │   ├── trials.json             # per-trial outcomes (status, metrics)
 │   ├── best.json               # best trial — Ax single-objective only
-│   ├── pareto_frontier.json    # feasible Pareto frontier — multi-objective only
+│   ├── pareto_frontier.json    # feasible Pareto frontier (multi-objective + always for PySR)
+│   ├── pysr/                   # PySR: hall-of-fame CSV + Julia search logs
 │   └── trials/
-│       └── trial_<trial_id>/   # trial_id is wandb.run.id (W&B) or trial_NNNN (Ax)
-│           ├── hparams.json
+│       └── trial_<trial_id>/   # trial_id is wandb.run.id (W&B), trial_NNNN (Ax), or trial_pysr_NNNN
+│           ├── hparams.json                    # MLP/LUT trial hyperparameters
+│           ├── candidate.json                  # PySR: chosen expression(s) + complexity/loss/score
 │           ├── weights.json                    # MLP: serialised weights
 │           ├── model_initializer_autogen.h     # MLP: defines for this trial
 │           ├── lut.npz                         # LUT: data + geometry + Mapping

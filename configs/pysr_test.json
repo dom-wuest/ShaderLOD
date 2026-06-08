@@ -1,0 +1,61 @@
+{
+  "shader_id": "Xds3zN",
+  "target_function": "sdSphere",
+  "transitive_globals": false,
+  "render": { "width": 256, "height": 256 },
+  "dataset": {
+    "train_samples": 2000000,
+    "validation_samples": 16384,
+    "max_collection_renders": 512,
+    "buffer_dtype": "float32",
+    "random_seed": 7,
+    "time_interval": [35.0, 45.0]
+  },
+  "model": {
+    "type": "pysr",
+    "pysr": {
+      "niterations": 40,
+      "maxsize": 24,
+      "binary_operators": ["+", "-", "*", "/"],
+      "unary_operators": ["sin", "cos", "exp", "sqrt", "tanh", "abs", "log"],
+      "multi_output_strategy": "rank_align",
+      "fit_subsample": 10000,
+      "random_state": 0,
+      "parallelism": "serial",
+      "deterministic": true
+    }
+  },
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "bayes",
+    "trials": 1,
+    "parameters": [],
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "speedup_minus1_log_error" }
+    }
+  },
+  "logging": {
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["pipeline", "pysr", "test"],
+      "mode": "online"
+    }
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 20,
+      "time_interval": [35.0, 45.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "flip_gpu",
+    "correctness_resolution": [512, 512],
+    "image_trajectory_point": 0.5,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "warmup_per_step": 100,
+    "measurement_frames": 100
+  }
+}

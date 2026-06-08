@@ -38,6 +38,9 @@ VALID_METRIC_NAMES: frozenset[str] = frozenset(
 )
 
 VALID_MODEL_TYPES: frozenset[str] = frozenset(["mlp", "lut", "pysr"])
+VALID_PYSR_MULTI_OUTPUT_STRATEGIES: frozenset[str] = frozenset(
+    ["rank_align", "best", "exhaustive"]
+)
 VALID_OPTIMIZERS: frozenset[str] = frozenset(["wandb", "ax"])
 VALID_STRATEGIES: frozenset[str] = frozenset(["bayes", "random", "grid"])
 VALID_OBJECTIVE_MODES: frozenset[str] = frozenset(["single", "multi"])
@@ -125,12 +128,57 @@ class LUTDefaults:
 
 
 @dataclass
+class PySRDefaults:
+    """Defaults for the PySR backend.
+
+    A single ``pysr.fit`` yields a whole Pareto front of expressions; the stage
+    evaluates each one as its own trial. Field defaults mirror PySR's own
+    defaults, except for a GPU-sensible operator vocabulary.
+
+    ``multi_output_strategy`` selects how, for ``fan_out > 1``, per-output Pareto
+    fronts are combined into evaluatable candidates: ``rank_align`` pairs the
+    k-th member of each front (implemented); ``best`` takes each output's
+    selected best (one candidate); ``exhaustive`` is reserved (cartesian product).
+
+    ``extra_options`` is an escape hatch merged verbatim into the
+    ``PySRRegressor`` constructor — for knobs not surfaced here (e.g. future
+    ``warm_start`` / HPO experiments) without a schema change.
+    """
+
+    niterations: int = 100
+    populations: int = 31
+    population_size: int = 27
+    ncycles_per_iteration: int = 380
+    maxsize: int = 30
+    maxdepth: int | None = None
+    parsimony: float = 0.0
+    model_selection: str = "best"
+    binary_operators: list[str] = field(default_factory=lambda: ["+", "-", "*", "/"])
+    unary_operators: list[str] = field(
+        default_factory=lambda: ["sin", "cos", "exp", "sqrt", "tanh", "abs", "log"]
+    )
+    complexity_of_operators: dict[str, int] | None = None
+    random_state: int | None = None
+    parallelism: str | None = None
+    deterministic: bool = False
+    multi_output_strategy: str = "rank_align"
+    max_candidates: int | None = None
+    # Symbolic regression evaluates every candidate on every data point, so it
+    # does not need (and is impractical with) millions of rows. Randomly
+    # subsample the training set to this many points before fitting; None uses
+    # the full set. 10k is PySR's recommended practical ceiling.
+    fit_subsample: int | None = 10_000
+    extra_options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ModelConfig:
     """Surrogate-model choice and per-backend defaults."""
 
     type: str = "mlp"  # "mlp" | "lut" | "pysr"
     mlp: MLPDefaults = field(default_factory=MLPDefaults)
     lut: LUTDefaults = field(default_factory=LUTDefaults)
+    pysr: PySRDefaults = field(default_factory=PySRDefaults)
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +411,93 @@ def _build_lut_defaults(d: dict[str, Any]) -> LUTDefaults:
     )
 
 
+def _build_str_list(value: Any, field_name: str) -> list[str]:
+    if not isinstance(value, list) or not value:
+        raise PipelineError(f"{field_name} must be a non-empty list of strings")
+    if not all(isinstance(v, str) for v in value):
+        raise PipelineError(f"{field_name} entries must all be strings")
+    return [str(v) for v in value]
+
+
+def _build_pysr_defaults(d: dict[str, Any]) -> PySRDefaults:
+    if not isinstance(d, dict):
+        raise PipelineError("'model.pysr' must be an object")
+
+    defaults = PySRDefaults()
+
+    strategy = str(d.get("multi_output_strategy", defaults.multi_output_strategy))
+    if strategy not in VALID_PYSR_MULTI_OUTPUT_STRATEGIES:
+        raise PipelineError(
+            f"Unknown model.pysr.multi_output_strategy '{strategy}'. "
+            f"Valid: {sorted(VALID_PYSR_MULTI_OUTPUT_STRATEGIES)}"
+        )
+
+    binary = (
+        _build_str_list(d["binary_operators"], "model.pysr.binary_operators")
+        if "binary_operators" in d
+        else list(defaults.binary_operators)
+    )
+    unary = (
+        _build_str_list(d["unary_operators"], "model.pysr.unary_operators")
+        if "unary_operators" in d
+        else list(defaults.unary_operators)
+    )
+
+    raw_complexity = d.get("complexity_of_operators")
+    complexity_of_operators: dict[str, int] | None
+    if raw_complexity is None:
+        complexity_of_operators = None
+    elif isinstance(raw_complexity, dict) and all(
+        isinstance(k, str) and isinstance(v, (int, float))
+        for k, v in raw_complexity.items()
+    ):
+        complexity_of_operators = {k: int(v) for k, v in raw_complexity.items()}
+    else:
+        raise PipelineError(
+            "model.pysr.complexity_of_operators must be an object mapping "
+            "operator names to integer costs"
+        )
+
+    raw_max = d.get("max_candidates", defaults.max_candidates)
+    max_candidates = int(raw_max) if raw_max is not None else None
+
+    raw_subsample = d.get("fit_subsample", defaults.fit_subsample)
+    fit_subsample = int(raw_subsample) if raw_subsample is not None else None
+
+    raw_depth = d.get("maxdepth", defaults.maxdepth)
+    maxdepth = int(raw_depth) if raw_depth is not None else None
+
+    raw_seed = d.get("random_state", defaults.random_state)
+    random_state = int(raw_seed) if raw_seed is not None else None
+
+    extra_options = d.get("extra_options", {})
+    if not isinstance(extra_options, dict):
+        raise PipelineError("model.pysr.extra_options must be an object")
+
+    return PySRDefaults(
+        niterations=int(d.get("niterations", defaults.niterations)),
+        populations=int(d.get("populations", defaults.populations)),
+        population_size=int(d.get("population_size", defaults.population_size)),
+        ncycles_per_iteration=int(
+            d.get("ncycles_per_iteration", defaults.ncycles_per_iteration)
+        ),
+        maxsize=int(d.get("maxsize", defaults.maxsize)),
+        maxdepth=maxdepth,
+        parsimony=float(d.get("parsimony", defaults.parsimony)),
+        model_selection=str(d.get("model_selection", defaults.model_selection)),
+        binary_operators=binary,
+        unary_operators=unary,
+        complexity_of_operators=complexity_of_operators,
+        random_state=random_state,
+        parallelism=d.get("parallelism", defaults.parallelism),
+        deterministic=bool(d.get("deterministic", defaults.deterministic)),
+        multi_output_strategy=strategy,
+        max_candidates=max_candidates,
+        fit_subsample=fit_subsample,
+        extra_options=dict(extra_options),
+    )
+
+
 def _build_model(d: dict[str, Any]) -> ModelConfig:
     if not isinstance(d, dict):
         raise PipelineError("'model' must be an object")
@@ -375,6 +510,7 @@ def _build_model(d: dict[str, Any]) -> ModelConfig:
         type=model_type,
         mlp=_build_mlp_defaults(d.get("mlp", {})),
         lut=_build_lut_defaults(d.get("lut", {})),
+        pysr=_build_pysr_defaults(d.get("pysr", {})),
     )
 
 

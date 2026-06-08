@@ -1282,3 +1282,101 @@ class ShaderVariantGenerator:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(result, encoding="utf-8")
         return output_path
+
+    # ------------------------------------------------------------------ #
+    # PySR inference variant
+    # ------------------------------------------------------------------ #
+
+    def generate_pysr_inference(
+        self,
+        source_path: Path | str,
+        func_info: FunctionInfo,
+        output_path: Path | str,
+        *,
+        output_expressions: list[str],
+    ) -> Path:
+        """Write an inference shader whose target body is a PySR expression.
+
+        The target function's body is replaced by a straight-line evaluation of
+        ``output_expressions`` — one Slang scalar expression per output float, in
+        :meth:`FunctionInfo.expand_outputs` order. The expressions reference the
+        flattened inputs as ``x0, x1, …`` (PySR's feature names), so we first
+        declare ``float x{i} = <component>;`` for every input component in
+        :meth:`FunctionInfo.expand_inputs` order — the same order the dataset was
+        collected in. Outputs are unpacked to the return value / out-params via
+        the same offset walk as :meth:`generate_lut_inference`.
+
+        Unlike the MLP/LUT variants this needs no extra imports or globals: the
+        expression is pure arithmetic inlined into the original shader source.
+        """
+        source_path = Path(source_path)
+        output_path = Path(output_path)
+        source = source_path.read_text(encoding="utf-8")
+
+        input_comps = func_info.expand_inputs()
+        n_in = len(input_comps)
+        n_out = func_info.total_output_floats
+        if n_in == 0:
+            raise ValueError(
+                f"Target function '{func_info.name}' has no float input components."
+            )
+        if len(output_expressions) != n_out:
+            raise ValueError(
+                f"generate_pysr_inference expected {n_out} output expression(s) "
+                f"(total_output_floats) but got {len(output_expressions)}."
+            )
+
+        body_lines: list[str] = ["{"]
+        for i, comp in enumerate(input_comps):
+            body_lines.append(f"    float x{i} = {comp};")
+        out_init = ", ".join(output_expressions)
+        body_lines.append(f"    float _out[{n_out}] = {{ {out_init} }};")
+
+        # Unpack _out -> return value (if any) + out/inout params.
+        offset = 0
+        ret_count = _FLOAT_WIDTHS.get(func_info.return_type, 0)
+        if ret_count == 1:
+            body_lines.append(f"    {func_info.return_type} _result = _out[{offset}];")
+            offset += 1
+        elif ret_count > 1:
+            comps = ", ".join(f"_out[{offset + i}]" for i in range(ret_count))
+            body_lines.append(
+                f"    {func_info.return_type} _result = "
+                f"{func_info.return_type}({comps});"
+            )
+            offset += ret_count
+
+        for p in func_info.output_params:
+            count = p.float_count
+            if count == 1:
+                body_lines.append(f"    {p.name} = _out[{offset}];")
+            else:
+                comps = ", ".join(f"_out[{offset + i}]" for i in range(count))
+                body_lines.append(f"    {p.name} = {p.type_name}({comps});")
+            offset += count
+
+        if func_info.return_type != "void":
+            body_lines.append("    return _result;")
+        body_lines.append("}")
+        new_body = "\n".join(body_lines)
+
+        param_str = ", ".join(str(p) for p in func_info.params)
+        new_func = (
+            f"{func_info.return_type} {func_info.name}({param_str})\n" + new_body + "\n"
+        )
+
+        extent = _find_function_extent(source, func_info.name)
+        if extent is None:
+            raise ValueError(
+                f"Could not locate definition of '{func_info.name}' in {source_path}"
+            )
+        decl_start, decl_end = extent
+
+        header = "// --- PySR inference variant (auto-generated) ---\n\n"
+        result = (
+            header + source[:decl_start] + "\n\n" + new_func + "\n" + source[decl_end:]
+        )
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(result, encoding="utf-8")
+        return output_path

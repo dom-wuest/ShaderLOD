@@ -84,19 +84,11 @@ def get_backend(name: str) -> ModelStage:
 def _bootstrap() -> None:
     from .mlp_stage import MLPStage  # noqa: WPS433
     from .lut_stage import LUTStage  # noqa: WPS433
+    from .pysr_stage import PySRStage  # noqa: WPS433
 
     register_backend("mlp", MLPStage)
     register_backend("lut", LUTStage)
-
-    def _not_implemented(name: str) -> ModelFactory:
-        def _factory() -> ModelStage:
-            raise PipelineError(
-                f"Model backend '{name}' is registered but not yet implemented."
-            )
-
-        return _factory
-
-    register_backend("pysr", _not_implemented("pysr"))
+    register_backend("pysr", PySRStage)
 
 
 # Forward declaration so ModelContext.dataset_payload type-checks.
