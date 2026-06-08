@@ -2978,8 +2978,13 @@ def _make_compare_pareto_figure(
         feasible = [t for t in valid_trials if t.status != "constraint_violated"]
         violated = [t for t in valid_trials if t.status == "constraint_violated"]
 
-        # Feasible, non-best → circles.
-        circle_trials = [t for t in feasible if t.trial_id != best_id]
+        # Star the full Pareto frontier for MOBO runs (pareto_trial_ids populated
+        # only for multi-objective); single-objective falls back to the one best.
+        pareto_ids = set(getattr(r, "pareto_trial_ids", []) or [])
+        star_ids = pareto_ids if pareto_ids else ({best_id} if best_id else set())
+
+        # Feasible, non-starred → circles.
+        circle_trials = [t for t in feasible if t.trial_id not in star_ids]
         if circle_trials:
             fig.add_trace(
                 go.Scatter(
@@ -3019,13 +3024,17 @@ def _make_compare_pareto_figure(
                     hoverinfo="text",
                 )
             )
-        # Best (feasible) → star.
-        best_trial = next((t for t in feasible if t.trial_id == best_id), None)
-        if best_trial is not None:
+        # Pareto-optimal (feasible) → stars. For MOBO this is the whole frontier;
+        # for single-objective it's just the best trial.
+        star_trials = [t for t in feasible if t.trial_id in star_ids]
+        if star_trials:
+            is_frontier = bool(pareto_ids)
+            star_suffix = " (pareto)" if is_frontier else " (best)"
+            point_note = "Pareto-optimal" if is_frontier else "best"
             fig.add_trace(
                 go.Scatter(
-                    x=[best_trial.error_mean],
-                    y=[best_trial.speedup_ratio],
+                    x=[t.error_mean for t in star_trials],
+                    y=[t.speedup_ratio for t in star_trials],
                     mode="markers",
                     marker=dict(
                         symbol="star",
@@ -3034,13 +3043,14 @@ def _make_compare_pareto_figure(
                         line=dict(color="gold", width=2),
                     ),
                     opacity=star_opacity,
-                    name=_run_label(r) + " (best)",
+                    name=_run_label(r) + star_suffix,
                     legendgroup=r.run_id,
                     showlegend=not circle_trials,  # avoid duplicate legend
                     hovertext=[
-                        f"{_run_label(r)} · best {best_trial.trial_id}"
-                        f"<br>error={best_trial.error_mean:.3e}"
-                        f"<br>speedup={best_trial.speedup_ratio:.3f}×"
+                        f"{_run_label(r)} · {point_note} {t.trial_id}"
+                        f"<br>error={t.error_mean:.3e}"
+                        f"<br>speedup={t.speedup_ratio:.3f}×"
+                        for t in star_trials
                     ],
                     hoverinfo="text",
                 )

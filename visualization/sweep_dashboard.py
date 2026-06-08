@@ -774,10 +774,15 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
         violated = trial.status == "constraint_violated"
         color = COLORS[idx % len(COLORS)]
         is_best = trial.trial_id == run.best_trial_id
+        # Star the full Pareto frontier for MOBO runs (pareto_ids populated only
+        # for multi-objective); single-objective falls back to the one best trial.
+        is_starred = is_best or (trial.trial_id in pareto_ids)
         is_selected = selected_id is not None and trial.trial_id == selected_id
-        base_opacity = 1.0 if (selected_id is None or is_selected or is_best) else 0.2
+        base_opacity = (
+            1.0 if (selected_id is None or is_selected or is_starred) else 0.2
+        )
         opacity = base_opacity * (0.55 if violated else 1.0)
-        marker_symbol = "star" if (is_best and not violated) else symbol
+        marker_symbol = "star" if (is_starred and not violated) else symbol
         marker_color = "#9ca3af" if violated else color
         label = _trial_label(trial, run.varied_hparam_keys)
         status_note = "<br><b>constraint violated</b>" if violated else ""
@@ -789,12 +794,12 @@ def _make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
                 marker=dict(
                     symbol=marker_symbol,
                     size=18
-                    if (is_best and not violated)
+                    if (is_starred and not violated)
                     else (12 if is_selected else 9),
                     color=marker_color,
                     line=dict(
-                        color="gold" if (is_best and not violated) else marker_color,
-                        width=2 if (is_best and not violated) else 0,
+                        color="gold" if (is_starred and not violated) else marker_color,
+                        width=2 if (is_starred and not violated) else 0,
                     ),
                 ),
                 opacity=opacity,
