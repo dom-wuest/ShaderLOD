@@ -222,6 +222,12 @@ _render_procs: dict[str, subprocess.Popen] = {}
 _BACKEND_BADGES = {
     "mlp": {"icon": "🧠", "label": "MLP", "background": "#e8f0fe", "color": "#1d4ed8"},
     "lut": {"icon": "📊", "label": "LUT", "background": "#fff4db", "color": "#b45309"},
+    "pysr": {
+        "icon": "🔣",
+        "label": "PySR",
+        "background": "#ecfdf5",
+        "color": "#047857",
+    },
 }
 _SIGNATURE_QUALIFIERS = {
     "const",
@@ -876,6 +882,16 @@ def _config_sections(run: RunData) -> list:
             ),
             _config_item("domain", model_cfg.get("domain")),
         ]
+    elif backend == "pysr":
+        model_cfg = model_section.get("pysr") or {}
+        model_rows = [
+            _config_item("iterations", model_cfg.get("niterations")),
+            _config_item("max size", model_cfg.get("maxsize")),
+            _config_item("binary ops", model_cfg.get("binary_operators")),
+            _config_item("unary ops", model_cfg.get("unary_operators")),
+            _config_item("multi-output", model_cfg.get("multi_output_strategy")),
+            _config_item("fit subsample", model_cfg.get("fit_subsample")),
+        ]
     else:
         model_cfg = model_section.get("mlp") or optimization.get("model_defaults") or {}
         model_rows = [
@@ -921,7 +937,10 @@ def _config_sections(run: RunData) -> list:
             html.Div(
                 [
                     _dataset_card(run),
-                    _config_card("Model" if backend != "lut" else "LUT", model_rows),
+                    _config_card(
+                        {"lut": "LUT", "pysr": "PySR"}.get(backend, "Model"),
+                        model_rows,
+                    ),
                     _config_card("Evaluation", evaluation_rows),
                 ],
                 style={
@@ -3374,6 +3393,7 @@ def _detail_layout(run_path: str | None):
             _ph("Select a run to inspect it here"),  # detail-pareto-chart.figure
             _ph("Select a run to inspect it here"),  # detail-objective-chart.figure
             _ph("Select a run to inspect it here"),  # detail-duration-chart.figure
+            {},  # detail-training-tab.style
             {},  # detail-objective-tab.style
             {},  # detail-duration-tab.style
             {"display": "none"},  # detail-duration-fine-container.style
@@ -3408,6 +3428,7 @@ def _detail_layout(run_path: str | None):
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
             _ph("Download run to inspect it"),
+            {},  # detail-training-tab.style
             {},  # detail-objective-tab.style
             {},  # detail-duration-tab.style
             {"display": "none"},  # detail-duration-fine-container.style
@@ -3427,6 +3448,12 @@ def _detail_layout(run_path: str | None):
     # training breakdowns on fine.
     cpu_level = _cpu_profile_level(run)
     duration_tab_style = {"display": "none"} if cpu_level == "off" else {}
+    # Hide the Training tab for backends that don't train (LUT, PySR): when no
+    # trial carries any training history there is no loss curve to show.
+    has_training = any(
+        getattr(t, "training_history", None) is not None for t in run.trials
+    )
+    training_tab_style = {} if has_training else {"display": "none"}
     fine_container_style = {} if cpu_level == "fine" else {"display": "none"}
     fine_sum_fig = (
         _make_training_cpu_breakdown_figure(run, scope="sum")
@@ -3461,6 +3488,7 @@ def _detail_layout(run_path: str | None):
         _make_pareto_figure(run, None),
         _make_objective_figure(run, None),
         _make_duration_breakdown_figure(run),
+        training_tab_style,  # detail-training-tab.style
         {"display": "none"}
         if (getattr(run, "objective_mode", None) or "").lower() == "multi"
         else {},  # detail-objective-tab.style
@@ -3729,6 +3757,7 @@ def build_app(
                                     ),
                                     dcc.Tab(
                                         label="Training",
+                                        id="detail-training-tab",
                                         children=[
                                             dcc.Graph(
                                                 id="detail-training-chart",
@@ -4160,6 +4189,7 @@ def build_app(
         Output("detail-pareto-chart", "figure"),
         Output("detail-objective-chart", "figure"),
         Output("detail-duration-chart", "figure"),
+        Output("detail-training-tab", "style"),
         Output("detail-objective-tab", "style"),
         Output("detail-duration-tab", "style"),
         Output("detail-duration-fine-container", "style"),

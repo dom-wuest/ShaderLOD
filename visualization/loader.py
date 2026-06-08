@@ -1047,8 +1047,25 @@ def load_run(run_dir: str | Path) -> RunData:
         dir_name = trial_id if trial_id.startswith("trial_") else f"trial_{trial_id}"
         trial_dir = run_dir / "sweep" / "trials" / dir_name
 
-        with open(trial_dir / "hparams.json") as f:
-            hparams = json.load(f)
+        # MLP/LUT trials write hparams.json; PySR trials write candidate.json
+        # (one Pareto expression per trial). Flatten whichever is present into
+        # the hparams dict so the trial table has useful per-trial columns.
+        hparams_path = trial_dir / "hparams.json"
+        candidate_path = trial_dir / "candidate.json"
+        if hparams_path.exists():
+            with open(hparams_path) as f:
+                hparams = json.load(f)
+        elif candidate_path.exists():
+            with open(candidate_path) as f:
+                cand = json.load(f)
+            equations = [o.get("equation", "") for o in cand.get("outputs", [])]
+            hparams = {
+                "complexity": cand.get("total_complexity"),
+                "data_loss": cand.get("total_loss"),
+                "equation": " | ".join(equations),
+            }
+        else:
+            hparams = {}
 
         correctness_history: list[dict] = []
         performance_history: list[dict] = []
