@@ -123,7 +123,7 @@ MB and is reproducible from the config.
 Start the dashboard as usual:
 
 ```bash
-uv run python visualization/run_index_dashboard.py output/
+uv run python tools/dashboard.py output/
 ```
 
 If `B2_KEY_ID`, `B2_APPLICATION_KEY`, and `B2_BUCKET` are set, the dashboard

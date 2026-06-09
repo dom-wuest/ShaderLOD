@@ -273,7 +273,7 @@ account for the epoch CPU time; a large "other" flags an unmeasured hot spot.
 
 ## Dashboard ("Duration" tab)
 
-`visualization/run_index_dashboard.py` reads `profiling.cpu_level` from the saved
+`tools/dashboard.py` reads `profiling.cpu_level` from the saved
 run config and gates the run-detail **Duration** tab on it:
 
 - **off** — the tab is hidden.

@@ -416,7 +416,7 @@ the per-trial wandb runs all sharing the synthesised group label
 Render a persisted trial along the evaluation trajectory.
 
 ```bash
-uv run visualization/render_video.py output/runs/<run-id>
+uv run tools/render_video.py output/runs/<run-id>
 ```
 
 Optional flags: `--trial-id <id>`, `--fps 15`, `--width 1024`, `--height 1024`.

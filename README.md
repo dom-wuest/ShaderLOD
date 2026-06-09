@@ -39,12 +39,15 @@ For detailed examples, see [docs/samples.md](docs/samples.md).
 ## Visualization
 To browse every run in an output directory, use:
 ```bash
-uv run visualization/run_index_dashboard.py output/
+uv run tools/dashboard.py output/
 ```
+By default only the 50 most recent runs are loaded (rounded up to whole suites);
+pass `--max-runs N` to change the limit, or `--max-runs 0` to load everything.
 
-To inspect a single run in detail, use the existing trial dashboard:
+To open the dashboard directly on a single run (in its detail/inspector view),
+pass the run directory:
 ```bash
-uv run visualization/sweep_dashboard.py output/Xds3zN_sdSphere_2026-05-13_125242
+uv run tools/dashboard.py output/runs/Xds3zN_sdSphere_2026-05-13_125242_a1b2
 ```
 
 ## Shadertoys

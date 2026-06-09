@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import json
-import sys
 from types import SimpleNamespace
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "visualization"))
-
-from loader import load_output_index, load_run  # type: ignore[import-not-found]
-from run_index_dashboard import _signature_details  # type: ignore[import-not-found]
+from run_data import load_output_index, load_run
+from run_data.signature import _signature_details
 
 
 def _write_json(path: Path, payload: dict) -> None:
@@ -136,7 +133,9 @@ def test_load_output_index_discovers_runs_and_suite_membership(tmp_path: Path) -
 
     suite_run = index.run_by_id[suite_run_id]
     assert suite_run.suite_id == "suite_2026-05-12_232606"
-    assert suite_run.status == "failure"
+    # No top-level `status` in the fixture + a non-empty `error` field maps to
+    # the run-level "error" status (see run_data.config.resolve_run_status).
+    assert suite_run.status == "error"
     assert suite_run.total_duration_s == 22.5
 
     assert len(index.suites) == 1

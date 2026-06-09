@@ -1,8 +1,8 @@
 """CLI entrypoint: render trajectory video for a persisted run/trial.
 
 Examples:
-    uv run visualization/render_video.py output/Xds3zN_sdSphere_2026-05-13_125242
-    uv run visualization/render_video.py output/Xds3zN_sdSphere_2026-05-13_125242 --trial-id 2daodz5c
+    uv run tools/render_video.py output/Xds3zN_sdSphere_2026-05-13_125242
+    uv run tools/render_video.py output/Xds3zN_sdSphere_2026-05-13_125242 --trial-id 2daodz5c
 """
 
 from __future__ import annotations
