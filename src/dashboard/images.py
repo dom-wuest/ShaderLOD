@@ -89,7 +89,9 @@ def _encode_image(path: Path) -> str:
 # Cache for rendered error-map PNGs keyed by
 # ((ref_path, ref_mtime), (inf_path, inf_mtime), mode).
 # Modes can be slow on CPU (FLIP ~1s @ 512px), so we keep results across UI toggles.
+# The value cache stores the matching scalar error number (MAE/MSE/mean-FLIP).
 _ERROR_MAP_CACHE: dict[tuple, str] = {}
+_ERROR_VALUE_CACHE: dict[tuple, float | None] = {}
 _STORED_FLIP_CACHE: dict[tuple, str] = {}
 
 
@@ -180,31 +182,65 @@ def _normalize_for_display(scalar, mode: str):
     return (scalar / max_v).astype(np.float32)
 
 
-def _compute_error_map_image(
+def _compute_error_map_and_value(
     ref_path: Path, inf_path: Path, mode: str = "abs"
-) -> str | None:
-    """Return a colormapped error image as a base64 PNG data URL.
+) -> tuple[str | None, float | None]:
+    """Colormapped error image (base64 PNG) plus its scalar error value.
 
-    ``mode`` ∈ {"abs", "sqr", "flip"}. The result is cached per (paths × mtime × mode).
-    Errors are computed in linear light; PNG inputs are de-gamma'd by the loader.
+    ``mode`` ∈ {"abs", "sqr", "flip"}. The value is the mean absolute error (abs),
+    mean squared error (sqr), or ``flip_evaluator``'s own mean FLIP error (flip).
+    Both results are cached per (paths × mtime × mode). Errors are computed in
+    linear light; PNG inputs are de-gamma'd by the loader.
     """
+    import numpy as np
+
     cache_key = (_file_cache_key(ref_path), _file_cache_key(inf_path), mode)
-    cached = _ERROR_MAP_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    if cache_key in _ERROR_MAP_CACHE:
+        return _ERROR_MAP_CACHE[cache_key], _ERROR_VALUE_CACHE.get(cache_key)
 
     try:
         ref = _load_image_linear(ref_path)
         inf = _load_image_linear(inf_path)
         if ref.shape != inf.shape:
-            return None
-        scalar = _compute_error_scalar(ref, inf, mode)
+            return None, None
+
+        if mode == "flip":
+            import flip_evaluator
+
+            # Single pass yields both the per-pixel map and FLIP's own mean error.
+            scalar_map, mean_error, _params = flip_evaluator.evaluate(
+                np.ascontiguousarray(ref, dtype=np.float32),
+                np.ascontiguousarray(inf, dtype=np.float32),
+                "LDR",
+                inputsRGB=False,
+                applyMagma=False,
+                computeMeanError=True,
+            )
+            scalar = np.asarray(scalar_map, dtype=np.float32)
+            if scalar.ndim == 3 and scalar.shape[-1] == 1:
+                scalar = scalar[..., 0]
+            elif scalar.ndim == 3:
+                scalar = scalar.mean(axis=-1)
+            value = float(mean_error)
+        else:
+            scalar = _compute_error_scalar(ref, inf, mode)
+            value = float(scalar.mean())
+
         normalized = _normalize_for_display(scalar, mode)
         png = _scalar_to_base64_png(normalized)
         _ERROR_MAP_CACHE[cache_key] = png
-        return png
+        _ERROR_VALUE_CACHE[cache_key] = value
+        return png, value
     except Exception:
-        return None
+        return None, None
+
+
+def _compute_error_map_image(
+    ref_path: Path, inf_path: Path, mode: str = "abs"
+) -> str | None:
+    """Return a colormapped error image as a base64 PNG data URL (see ``_compute_error_map_and_value``)."""
+    png, _value = _compute_error_map_and_value(ref_path, inf_path, mode)
+    return png
 
 
 def _render_stored_scalar_exr(exr_path: Path) -> str | None:

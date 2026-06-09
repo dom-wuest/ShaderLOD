@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from .config import extract_model_section, extract_objective_dict
 from .index import load_output_index
-from .labels import best_trial_of, run_label
+from .labels import best_trial_of, resolve_trial, run_label, trial_by_id
 from .models import (
     DatasetStats,
     OutputIndexData,
@@ -38,4 +38,6 @@ __all__ = [
     "score_objective",
     "run_label",
     "best_trial_of",
+    "trial_by_id",
+    "resolve_trial",
 ]

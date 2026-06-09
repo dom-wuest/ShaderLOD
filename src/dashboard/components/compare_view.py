@@ -18,11 +18,16 @@ from run_data import (
     RunData,
     best_trial_of,
     extract_objective_dict,
+    resolve_trial,
     run_label,
     score_objective,
 )
 
-from ..images import _compute_error_map_image, _encode_image, _load_image_linear
+from ..images import (
+    _compute_error_map_and_value,
+    _encode_image,
+    _load_image_linear,
+)
 from ..state import get_run
 from ..theme import (
     C_BG_WHITE,
@@ -349,9 +354,15 @@ def _fmt_freq_count(v: Any) -> str:
 
 
 def _compare_metric_grid_children(
-    runs: list[RunData], selected_idx: int | None = None
+    runs: list[RunData],
+    selected_idx: int | None = None,
+    selected_trials: dict | None = None,
 ) -> list:
-    """Grid of per-run metrics (best trial). Click a cell to highlight that run."""
+    """Grid of per-run metrics for each run's selected (else best) trial.
+
+    Click a cell to highlight that run; ``selected_trials`` maps ``"<run_idx>"`` →
+    trial_id picked from the Pareto plot.
+    """
     backends = [(r.backend or "").lower() for r in runs]
     has_mlp = any(b == "mlp" for b in backends)
     has_lut = any(b == "lut" for b in backends)
@@ -382,26 +393,26 @@ def _compare_metric_grid_children(
     def _row(label: str, metric: str, value_fn: Any) -> html.Div:
         cells: list = [_compare_label_cell(label)]
         for i, r in enumerate(runs):
-            cells.append(_cell(i, value_fn(r), metric))
+            cells.append(_cell(i, value_fn(i, r), metric))
         return _compare_grid_row(cells, margin_bottom="6px")
 
-    def _best_speedup(r: RunData) -> str:
-        bt = best_trial_of(r)
+    def _best_speedup(i: int, r: RunData) -> str:
+        bt = resolve_trial(r, i, selected_trials)
         return fmt_ratio(bt.speedup_ratio) if bt else "—"
 
-    def _best_error(r: RunData) -> str:
-        bt = best_trial_of(r)
+    def _best_error(i: int, r: RunData) -> str:
+        bt = resolve_trial(r, i, selected_trials)
         return fmt_sci(bt.error_mean) if bt else "—"
 
     def _best_hparam(
         backend: str, model_key: str, defaults_key: str, field: str, fmt: Any
     ):
-        """Return the best trial's value for ``field`` — hparams override defaults."""
+        """Return the selected trial's value for ``field`` — hparams override defaults."""
 
-        def _read(r: RunData) -> str:
+        def _read(i: int, r: RunData) -> str:
             if (r.backend or "").lower() != backend:
                 return "—"
-            bt = best_trial_of(r)
+            bt = resolve_trial(r, i, selected_trials)
             if bt is not None and field in bt.hparams:
                 return fmt(bt.hparams.get(field))
             # New schema: model.<model_key>; legacy: optimization.<defaults_key>.
@@ -453,7 +464,23 @@ def _compare_metric_grid_children(
     return rows
 
 
-def _compare_image_grid(runs: list[RunData], *, mode: str = "flip") -> Any:
+# Short metric names shown beneath each error image.
+_ERROR_VALUE_LABELS: dict[str, str] = {"abs": "MAE", "sqr": "MSE", "flip": "FLIP"}
+
+
+def _fmt_error_value(value: float | None, mode: str) -> str:
+    """Format an on-the-fly error value: sci notation for MAE/MSE, decimals for FLIP."""
+    label = _ERROR_VALUE_LABELS.get(mode, "Error")
+    if value is None:
+        return f"{label}: —"
+    if mode == "flip":
+        return f"{label}: {value:.4f}"
+    return f"{label}: {fmt_sci(value)}"
+
+
+def _compare_image_grid(
+    runs: list[RunData], *, mode: str = "flip", selected_trials: dict | None = None
+) -> Any:
     ok, differing = _references_match(runs)
     if not ok:
         return _compare_error_block(
@@ -485,8 +512,21 @@ def _compare_image_grid(runs: list[RunData], *, mode: str = "flip") -> Any:
             },
         )
 
-    # Row 1: reference (run 0), then inference image per run.
-    base_bt = best_trial_of(runs[0])
+    def _err_cell(src: str | None, value: float | None) -> Any:
+        caption = html.Div(
+            _fmt_error_value(value, mode),
+            style={
+                "fontSize": "11px",
+                "fontWeight": "700",
+                "color": C_TEXT_MUTED,
+                "textAlign": "center",
+                "marginTop": "3px",
+            },
+        )
+        return html.Div([_img_cell(src), caption])
+
+    # Row 1: reference (run 0's selected trial), then inference image per run.
+    base_bt = resolve_trial(runs[0], 0, selected_trials)
     ref_src = (
         _encode_image(base_bt.reference_image_path)
         if (base_bt and base_bt.reference_image_path)
@@ -496,20 +536,21 @@ def _compare_image_grid(runs: list[RunData], *, mode: str = "flip") -> Any:
     inf_cells = [_img_cell(ref_src)]
     err_cells = [_compare_label_cell(f"Error · {_ERROR_MODE_LABELS[mode]}")]
 
-    for r in runs:
-        bt = best_trial_of(r)
+    for idx, r in enumerate(runs):
+        bt = resolve_trial(r, idx, selected_trials)
         inf_src = (
             _encode_image(bt.inference_image_path)
             if (bt and bt.inference_image_path)
             else None
         )
         err_src = None
+        err_value = None
         if bt and bt.reference_image_path and bt.inference_image_path:
-            err_src = _compute_error_map_image(
+            err_src, err_value = _compute_error_map_and_value(
                 bt.reference_image_path, bt.inference_image_path, mode
             )
         inf_cells.append(_img_cell(inf_src))
-        err_cells.append(_img_cell(err_src))
+        err_cells.append(_err_cell(err_src, err_value))
 
     # Reference label aligned with the first column.
     ref_label = [_compare_label_cell("Reference / inference")]
@@ -580,7 +621,7 @@ def _build_compare_view(run_paths: list[str]) -> list:
             html.Div(
                 [
                     html.Span(
-                        "Per-run metrics (best trial)",
+                        "Per-run metrics (selected trial)",
                         style={"fontWeight": "700", "fontSize": "13px"},
                     ),
                     html.Button(
@@ -614,7 +655,7 @@ def _build_compare_view(run_paths: list[str]) -> list:
             html.Div(
                 [
                     html.Span(
-                        "Images (reference + each run's best trial)",
+                        "Images (reference + each run's selected trial)",
                         style={"fontWeight": "700", "fontSize": "13px"},
                     ),
                     html.Span(
@@ -660,7 +701,17 @@ def _build_compare_view(run_paths: list[str]) -> list:
         )
     ]
 
-    pareto_tab_children: list = []
+    pareto_tab_children: list = [
+        html.Div(
+            "Click a trial point to use it for the images, metrics and evaluation "
+            "plots. Click it again to revert to the best trial.",
+            style={
+                "fontSize": "11px",
+                "color": C_TEXT_MUTED,
+                "padding": "6px 12px 0",
+            },
+        )
+    ]
     if not objectives_consistent:
         obj_detail = "; ".join(
             f"{run_label(r)}: {obj}" for r, obj in zip(runs, objectives)

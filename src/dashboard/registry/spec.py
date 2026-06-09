@@ -43,9 +43,9 @@ class PlotSpec:
 
 @dataclass(frozen=True)
 class ComparePlotSpec:
-    """One compare-view tab: a builder over a list of runs + a selected index."""
+    """One compare-view tab: a builder over runs + per-run trial picks + highlight idx."""
 
     id: str
     label: str
-    build: Callable[[list[RunData], int | None], go.Figure]
+    build: Callable[[list[RunData], dict | None, int | None], go.Figure]
     applies_to: Callable[[list[RunData]], bool] = lambda runs: True

@@ -40,6 +40,9 @@ def build_layout(
                 data=("detail" if initial_run_path else "list"),
             ),
             dcc.Store(id="compare-selection-store", data=None),
+            # Per-run trial picks for the compare view: {"<run_idx>": "<trial_id>"}.
+            # Empty ⇒ each run falls back to its best trial.
+            dcc.Store(id="compare-trial-selection-store", data={}),
             # Error-map UI state. The "auto" sentinel asks the renderer to pick
             # the natural default for the active trial's metric.
             dcc.Store(id="detail-error-mode-store", data="auto"),

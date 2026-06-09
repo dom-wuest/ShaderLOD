@@ -7,7 +7,7 @@ from typing import Any
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from run_data import RunData, best_trial_of, run_label, score_objective
+from run_data import RunData, resolve_trial, run_label, score_objective
 
 from .constraints import add_constraint_shapes
 from .style import COLORS, axis, placeholder_figure, rgba
@@ -43,9 +43,15 @@ def shared_constraints(runs: list[RunData]) -> dict[str, float | None] | None:
 
 
 def make_compare_eval_figure(
-    runs: list[RunData], selected_idx: int | None = None
+    runs: list[RunData],
+    selected_trials: dict | None = None,
+    selected_idx: int | None = None,
 ) -> go.Figure:
-    """Correctness + perf of each run's best trial, colored by run. Dims non-selected."""
+    """Correctness + perf of each run's selected (else best) trial, colored by run.
+
+    Dims non-selected runs when ``selected_idx`` is set; ``selected_trials`` maps
+    ``"<run_idx>"`` → trial_id picked from the Pareto plot.
+    """
     # Interval consistency check moves here so the figure component stays stable.
     intervals = _eval_intervals(runs)
     interval_keys = {tuple(iv) if iv is not None else None for iv in intervals}
@@ -73,7 +79,7 @@ def make_compare_eval_figure(
 
     for idx, r in enumerate(runs):
         color = compare_run_color(idx)
-        bt = best_trial_of(r)
+        bt = resolve_trial(r, idx, selected_trials)
         if bt is None:
             continue
         is_selected = selected_idx is None or selected_idx == idx
@@ -184,16 +190,22 @@ def make_compare_eval_figure(
 
 
 def make_compare_pareto_figure(
-    runs: list[RunData], selected_idx: int | None = None
+    runs: list[RunData],
+    selected_trials: dict | None = None,
+    selected_idx: int | None = None,
 ) -> go.Figure:
     """Pareto plot across all trials of all runs; color by run; star = each run's best.
 
-    Non-selected runs are dimmed (opacity 0.2) when a selection is active.
+    Non-selected runs are dimmed (opacity 0.2) when ``selected_idx`` is active. Each
+    marker carries ``customdata=[run_idx, trial_id]`` so clicks identify the trial;
+    trials picked in ``selected_trials`` ({"<run_idx>": trial_id}) get a ring overlay.
     """
     fig = go.Figure()
 
     all_points: list[tuple[float, float]] = []
     y_values: list[float] = []
+    # (x, y, color) for trials explicitly picked per run — drawn as a ring overlay.
+    selected_points: list[tuple[float, float, str]] = []
 
     x_values: list[float] = []
     for idx, r in enumerate(runs):
@@ -229,6 +241,7 @@ def make_compare_pareto_figure(
                     opacity=circle_opacity,
                     name=run_label(r),
                     legendgroup=r.run_id,
+                    customdata=[[idx, t.trial_id] for t in circle_trials],
                     hovertext=[
                         f"{run_label(r)} · {t.trial_id}<br>error={t.error_mean:.3e}"
                         f"<br>speedup={t.speedup_ratio:.3f}×"
@@ -250,6 +263,7 @@ def make_compare_pareto_figure(
                     name=run_label(r) + " (violated)",
                     legendgroup=r.run_id,
                     showlegend=not circle_trials,
+                    customdata=[[idx, t.trial_id] for t in violated],
                     hovertext=[
                         f"{run_label(r)} · {t.trial_id}<br>error={t.error_mean:.3e}"
                         f"<br>speedup={t.speedup_ratio:.3f}×<br><b>constraint violated</b>"
@@ -280,6 +294,7 @@ def make_compare_pareto_figure(
                     name=run_label(r) + star_suffix,
                     legendgroup=r.run_id,
                     showlegend=not circle_trials,  # avoid duplicate legend
+                    customdata=[[idx, t.trial_id] for t in star_trials],
                     hovertext=[
                         f"{run_label(r)} · {point_note} {t.trial_id}"
                         f"<br>error={t.error_mean:.3e}"
@@ -289,6 +304,12 @@ def make_compare_pareto_figure(
                     hoverinfo="text",
                 )
             )
+        # Ring overlay for the trial explicitly picked for this run (if any).
+        picked_id = (selected_trials or {}).get(str(idx))
+        if picked_id:
+            picked = next((t for t in valid_trials if t.trial_id == picked_id), None)
+            if picked is not None:
+                selected_points.append((picked.error_mean, picked.speedup_ratio, color))
         for t in valid_trials:
             y_values.append(t.speedup_ratio)
             x_values.append(t.error_mean)
@@ -360,6 +381,25 @@ def make_compare_pareto_figure(
                 mode="lines",
                 line=dict(color="black", width=1.5, dash="dot"),
                 name="Pareto front",
+                hoverinfo="skip",
+                showlegend=True,
+            )
+        )
+
+    # Ring overlay marking each run's explicitly picked trial.
+    if selected_points:
+        fig.add_trace(
+            go.Scatter(
+                x=[p[0] for p in selected_points],
+                y=[p[1] for p in selected_points],
+                mode="markers",
+                marker=dict(
+                    symbol="circle-open",
+                    size=22,
+                    color=[p[2] for p in selected_points],
+                    line=dict(width=3),
+                ),
+                name="Selected trial",
                 hoverinfo="skip",
                 showlegend=True,
             )

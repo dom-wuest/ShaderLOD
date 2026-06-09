@@ -77,31 +77,94 @@ def register(app) -> None:
         return value
 
     @app.callback(
+        Output("compare-trial-selection-store", "data"),
+        # Reset clickData after each handled click so clicking the *same* point
+        # again re-fires (Dash dedupes identical clickData, which would otherwise
+        # break click-to-toggle-off).
+        Output({"type": "compare-plot", "id": ALL}, "clickData"),
+        # Wildcard Input so the callback survives the compare-plot graphs not
+        # existing at app load (they are built only when the compare view opens).
+        Input({"type": "compare-plot", "id": ALL}, "clickData"),
+        Input({"type": "compare-clear-btn", "idx": ALL}, "n_clicks"),
+        Input("view-mode-store", "data"),
+        Input("selected-runs-store", "data"),
+        State({"type": "compare-plot", "id": ALL}, "id"),
+        State("compare-trial-selection-store", "data"),
+        prevent_initial_call=True,
+    )
+    def update_compare_trial_selection(
+        all_click_data, clear_clicks, _mode, _selected_runs, plot_ids, current
+    ):
+        keep_clicks = [no_update for _ in plot_ids]
+        triggered = ctx.triggered_id
+        # Reset whenever we (re)enter compare mode or the run set changes.
+        if triggered in ("view-mode-store", "selected-runs-store"):
+            return {}, keep_clicks
+        if isinstance(triggered, dict) and triggered.get("type") == "compare-clear-btn":
+            if not clear_clicks or not any(c for c in clear_clicks if c):
+                return no_update, keep_clicks
+            return {}, keep_clicks
+        # Only the Pareto plot drives trial selection.
+        if not (
+            isinstance(triggered, dict)
+            and triggered.get("type") == "compare-plot"
+            and triggered.get("id") == "compare-pareto"
+        ):
+            return no_update, keep_clicks
+        click_data = next(
+            (
+                cd
+                for cd, pid in zip(all_click_data or [], plot_ids or [])
+                if pid.get("id") == "compare-pareto"
+            ),
+            None,
+        )
+        points = (click_data or {}).get("points") or []
+        custom = points[0].get("customdata") if points else None
+        if not custom or len(custom) < 2:
+            return no_update, keep_clicks
+        run_idx, trial_id = str(custom[0]), custom[1]
+        selection = dict(current or {})
+        if selection.get(run_idx) == trial_id:
+            selection.pop(run_idx, None)  # toggle off → revert to best trial
+        else:
+            selection[run_idx] = trial_id
+        # Clear clickData on every graph so the next click (even on the same
+        # point) is seen as a change.
+        return selection, [None for _ in plot_ids]
+
+    @app.callback(
         Output("compare-image-grid", "children"),
         Input("compare-error-mode-store", "data"),
+        Input("compare-trial-selection-store", "data"),
         State("selected-runs-store", "data"),
         State("view-mode-store", "data"),
         prevent_initial_call=True,
     )
-    def rerender_compare_image_grid(mode, run_paths, view_mode):
+    def rerender_compare_image_grid(mode, selected_trials, run_paths, view_mode):
         if view_mode != "compare" or not run_paths or len(run_paths) < 2:
             return no_update
         runs = _local_runs(run_paths)
         if len(runs) < 2:
             return no_update
         effective_mode = mode if mode in _ERROR_MODE_LABELS else "flip"
-        return _compare_image_grid(runs, mode=effective_mode)
+        return _compare_image_grid(
+            runs, mode=effective_mode, selected_trials=selected_trials
+        )
 
     @app.callback(
         Output({"type": "compare-plot", "id": ALL}, "figure"),
         Output("compare-metric-grid", "children"),
         Input("compare-selection-store", "data"),
+        Input("compare-trial-selection-store", "data"),
         State("selected-runs-store", "data"),
         State("view-mode-store", "data"),
         State({"type": "compare-plot", "id": ALL}, "id"),
         prevent_initial_call=True,
     )
-    def render_compare_selection(selected_idx, run_paths, mode, plot_ids):
+    def render_compare_selection(
+        selected_idx, selected_trials, run_paths, mode, plot_ids
+    ):
         if mode != "compare" or not run_paths or len(run_paths) < 2:
             return [no_update for _ in plot_ids], no_update
         runs = _local_runs(run_paths)
@@ -109,9 +172,11 @@ def register(app) -> None:
             return [no_update for _ in plot_ids], no_update
         builders = {spec.id: spec.build for spec in COMPARE_PLOTS}
         figures = [
-            builders[pid["id"]](runs, selected_idx)
+            builders[pid["id"]](runs, selected_trials, selected_idx)
             if pid["id"] in builders
             else no_update
             for pid in plot_ids
         ]
-        return figures, _compare_metric_grid_children(runs, selected_idx)
+        return figures, _compare_metric_grid_children(
+            runs, selected_idx, selected_trials
+        )
