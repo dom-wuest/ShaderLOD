@@ -107,6 +107,9 @@ def make_pareto_figure(run: RunData, selected_id: str | None) -> go.Figure:
                 ),
                 opacity=opacity,
                 name=label,
+                # Row index into run.trials == trial-table row, so a click selects
+                # the same trial as clicking that table row.
+                customdata=[[idx]],
                 hovertemplate=(
                     f"{label}<br>{metric_label}={trial.error_mean:.3e}"
                     f"<br>speedup={trial.speedup_ratio:.3f}×{status_note}<extra></extra>"

@@ -192,21 +192,48 @@ def register(app, *, sync_available: bool) -> None:
     # ── Trial selection store ────────────────────────────────────────────────
     @app.callback(
         Output("detail-selection-store", "data"),
+        # Reset clickData after a handled Pareto click so clicking the same point
+        # again re-fires (Dash dedupes identical clickData).
+        Output({"type": "detail-plot", "id": ALL}, "clickData"),
         Input("detail-trial-table", "active_cell"),
         Input("detail-clear-btn", "n_clicks"),
         Input("selected-run-store", "data"),
+        Input({"type": "detail-plot", "id": ALL}, "clickData"),
+        State({"type": "detail-plot", "id": ALL}, "id"),
         State("detail-selection-store", "data"),
         prevent_initial_call=True,
     )
-    def update_detail_selection(active_cell, _clear_clicks, selected_run, current_row):
+    def update_detail_selection(
+        active_cell, _clear_clicks, selected_run, all_click_data, plot_ids, current_row
+    ):
+        keep_clicks = [no_update for _ in plot_ids]
         if not selected_run:
-            return None
+            return None, keep_clicks
         triggered = ctx.triggered_id
         if triggered in (None, "detail-clear-btn", "selected-run-store"):
-            return None
+            return None, keep_clicks
+        # A click on the Pareto plot selects that trial (its row index).
+        if (
+            isinstance(triggered, dict)
+            and triggered.get("type") == "detail-plot"
+            and triggered.get("id") == "pareto"
+        ):
+            click_data = next(
+                (
+                    cd
+                    for cd, pid in zip(all_click_data or [], plot_ids or [])
+                    if pid.get("id") == "pareto"
+                ),
+                None,
+            )
+            points = (click_data or {}).get("points") or []
+            custom = points[0].get("customdata") if points else None
+            if not custom:
+                return no_update, keep_clicks
+            return custom[0], [None for _ in plot_ids]
         if active_cell is not None:
-            return active_cell["row"]
-        return current_row
+            return active_cell["row"], keep_clicks
+        return current_row, keep_clicks
 
     # ── Selection extras: image panel, perf histogram, table highlight ───────
     @app.callback(
