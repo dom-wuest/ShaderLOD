@@ -126,6 +126,12 @@ class RunData:
     name: str | None = None
     experiment: str | None = None
 
+    # PySR-only run statistics (sweep/pysr_stats.json). None for other backends
+    # and for PySR runs predating this field. Keys: front_sizes,
+    # hall_of_fame_total, exhaustive_combinations, candidates_rendered,
+    # eval_pareto_size, est_expressions_searched, est_inputs.
+    pysr_stats: dict[str, Any] | None = None
+
 
 @dataclass
 class SuiteIndexData:

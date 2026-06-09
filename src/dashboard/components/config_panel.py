@@ -438,6 +438,32 @@ def _run_metric_name(run: RunData) -> str | None:
     return None
 
 
+def _fmt_count(n: int) -> str:
+    """Human-readable large integer, e.g. 2_400_000 -> '2.4M'."""
+    for threshold, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if abs(n) >= threshold:
+            return f"{n / threshold:.1f}{suffix}"
+    return str(int(n))
+
+
+def _pysr_overview_items(stats: dict) -> list[tuple[str, str]]:
+    """Extra overview rows for PySR runs (see RunData.pysr_stats)."""
+    front_sizes = stats.get("front_sizes") or []
+    items: list[tuple[str, str]] = [
+        ("HoF size", str(stats.get("hall_of_fame_total", "—"))),
+        ("per output", " × ".join(str(s) for s in front_sizes) or "—"),
+        ("exhaustive", _fmt_count(stats["exhaustive_combinations"]))
+        if "exhaustive_combinations" in stats
+        else ("exhaustive", "—"),
+        ("rendered", str(stats.get("candidates_rendered", "—"))),
+        ("eval pareto", str(stats.get("eval_pareto_size", "—"))),
+        ("~searched", f"~{_fmt_count(stats['est_expressions_searched'])}")
+        if "est_expressions_searched" in stats
+        else ("~searched", "—"),
+    ]
+    return items
+
+
 def _overview_panel_children(run: RunData) -> list:
     """Key run stats for the top-left overview panel."""
     objective_raw = extract_objective_dict(run.config)
@@ -485,6 +511,8 @@ def _overview_panel_children(run: RunData) -> list:
         items.insert(0, ("experiment", run.experiment))
     if run.name:
         items.insert(0, ("name", run.name))
+    if run.backend == "pysr" and getattr(run, "pysr_stats", None):
+        items.extend(_pysr_overview_items(run.pysr_stats))
 
     rows = []
     for label, value in items:

@@ -22,6 +22,7 @@ the regressor once and refit — see the project notes.
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -243,6 +244,55 @@ def _write_pareto_frontier(sweep_dir: Path, pareto: list[TrialOutcome]) -> None:
     }
     (sweep_dir / "pareto_frontier.json").write_text(
         json.dumps(payload, indent=2, default=str), encoding="utf-8"
+    )
+
+
+def _pysr_search_stats(
+    defaults: PySRDefaults,
+    fronts: list[Any],
+    outcomes: list[TrialOutcome],
+    pareto: list[TrialOutcome],
+) -> dict[str, Any]:
+    """Run-level PySR statistics for the dashboard overview.
+
+    ``front_sizes`` is the number of Pareto-optimal expressions per output
+    dimension; its product is the candidate count an *exhaustive* combine would
+    need (vs. the ``rank_align`` count we actually render).
+
+    ``est_expressions_searched`` is a dependency-free order-of-magnitude
+    estimate of how many expressions PySR evaluated internally. PySR defines
+    ``ncycles_per_iteration`` as "number of total mutations per 10 samples of
+    the population, per iteration", and each mutation costs ~one evaluation, so
+    the search touches roughly ``niterations × populations ×
+    ncycles_per_iteration × population_size / 10`` expressions.
+    """
+    front_sizes = [int(len(f)) for f in fronts]
+    est_searched = int(
+        defaults.niterations
+        * defaults.populations
+        * defaults.ncycles_per_iteration
+        * defaults.population_size
+        / 10
+    )
+    return {
+        "front_sizes": front_sizes,
+        "hall_of_fame_total": int(sum(front_sizes)),
+        "exhaustive_combinations": int(math.prod(front_sizes)) if front_sizes else 0,
+        "candidates_rendered": len(outcomes),
+        "eval_pareto_size": len(pareto),
+        "est_expressions_searched": est_searched,
+        "est_inputs": {
+            "niterations": defaults.niterations,
+            "populations": defaults.populations,
+            "population_size": defaults.population_size,
+            "ncycles_per_iteration": defaults.ncycles_per_iteration,
+        },
+    }
+
+
+def _write_pysr_stats(sweep_dir: Path, stats: dict[str, Any]) -> None:
+    (sweep_dir / "pysr_stats.json").write_text(
+        json.dumps(stats, indent=2, default=str), encoding="utf-8"
     )
 
 
@@ -485,6 +535,11 @@ class PySRStage:
                 extra_tags=["pysr-candidate"],
             ) as run:
                 trial_dir = ctx.paths.trial_dir(candidate.trial_id)
+                # The dashboard maps each wandb run dir back to its trial via
+                # this summary field (run dirs use random suffixes). run_hpo
+                # sets it for mlp/lut; PySR's own loop must do the same.
+                run.summary["trial/id"] = candidate.trial_id
+                run.summary["trial/dir"] = str(trial_dir)
                 try:
                     outcome = _evaluate_candidate(
                         candidate,
@@ -516,6 +571,10 @@ class PySRStage:
         pareto = pareto_frontier(outcomes)
         _write_trials_summary(ctx.paths.sweep, outcomes)
         _write_pareto_frontier(ctx.paths.sweep, pareto)
+        _write_pysr_stats(
+            ctx.paths.sweep,
+            _pysr_search_stats(defaults, fronts, outcomes, pareto),
+        )
 
         best_trial_id: str | None = None
         if objective is not None:

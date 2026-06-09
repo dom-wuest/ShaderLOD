@@ -219,6 +219,13 @@ def load_run(run_dir: str | Path) -> RunData:
 
     _constraints = read_constraints(hpo_cfg)
 
+    # PySR-only run statistics (absent for other backends and older PySR runs).
+    pysr_stats: dict | None = None
+    pysr_stats_path = run_dir / "sweep" / "pysr_stats.json"
+    if pysr_stats_path.exists():
+        with open(pysr_stats_path) as f:
+            pysr_stats = json.load(f)
+
     return RunData(
         run_id=summary["run_id"],
         run_dir=run_dir,
@@ -247,4 +254,5 @@ def load_run(run_dir: str | Path) -> RunData:
         score_min=_constraints[2],
         name=summary.get("name") or config.get("name"),
         experiment=summary.get("experiment") or config.get("experiment"),
+        pysr_stats=pysr_stats,
     )
