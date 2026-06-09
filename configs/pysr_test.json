@@ -1,6 +1,6 @@
 {
-  "shader_id": "Xds3zN",
-  "target_function": "sdSphere",
+  "shader_id": "7fBSWy",
+  "target_function": "sceneProbe",
   "transitive_globals": false,
   "render": { "width": 256, "height": 256 },
   "dataset": {
@@ -9,20 +9,20 @@
     "max_collection_renders": 512,
     "buffer_dtype": "float32",
     "random_seed": 7,
-    "time_interval": [35.0, 45.0]
+    "time_interval": [0.0, 30.0]
   },
   "model": {
     "type": "pysr",
     "pysr": {
-      "niterations": 40,
-      "maxsize": 24,
+      "niterations": 120,
+      "maxsize": 44,
       "binary_operators": ["+", "-", "*", "/"],
       "unary_operators": ["sin", "cos", "exp", "sqrt", "tanh", "abs", "log"],
       "multi_output_strategy": "rank_align",
       "fit_subsample": 10000,
       "random_state": 0,
-      "parallelism": "serial",
-      "deterministic": true
+      "parallelism": "multithreading",
+      "deterministic": false
     }
   },
   "hpo": {
@@ -42,20 +42,26 @@
       "mode": "online"
     }
   },
+  "profiling": {
+    "timestamps_enabled": true,
+    "log_per_step_to_wandb": true,
+    "max_regions": 256,
+    "cpu_level": "fine"
+  },
   "evaluation": {
     "trajectory": {
       "type": "linear_time",
-      "num_samples": 20,
-      "time_interval": [35.0, 45.0],
+      "num_samples": 50,
+      "time_interval": [0.0, 30.0],
       "iFrame": 32,
       "iMouse": [0.0, 0.0, 0.0, 0.0]
     },
     "metric": "flip_gpu",
     "correctness_resolution": [512, 512],
-    "image_trajectory_point": 0.5,
+    "image_trajectory_point": 0.7,
     "save_reference_image": true,
     "save_inference_image": true,
-    "warmup_per_step": 100,
+    "warmup_per_step": 50,
     "measurement_frames": 100
   }
 }

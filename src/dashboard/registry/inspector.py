@@ -25,6 +25,13 @@ def _profiling_fine(run: RunData) -> bool:
     return duration.cpu_profile_level(run) == "fine"
 
 
+def _profiling_fine_mlp(run: RunData) -> bool:
+    # The fine per-region breakdown (permutation / record_cmd / …) is specific to
+    # train_model, so it only applies to the MLP backend. LUT/PySR show the
+    # coarse top-level bar only, even at cpu_level="fine".
+    return _profiling_fine(run) and (run.backend or "mlp").lower() == "mlp"
+
+
 INSPECTOR_PLOTS: list[PlotSpec] = [
     PlotSpec("eval", "Evaluation", evaluation.make_eval_figure),
     PlotSpec(
@@ -54,7 +61,7 @@ INSPECTOR_PLOTS: list[PlotSpec] = [
                 lambda r, s: duration.make_training_cpu_breakdown_figure(
                     r, scope="sum"
                 ),
-                applies_to=_profiling_fine,
+                applies_to=_profiling_fine_mlp,
                 graph_style={"height": "170px"},
             ),
             SubPlotSpec(
@@ -62,7 +69,7 @@ INSPECTOR_PLOTS: list[PlotSpec] = [
                 lambda r, s: duration.make_training_cpu_breakdown_figure(
                     r, scope="best"
                 ),
-                applies_to=_profiling_fine,
+                applies_to=_profiling_fine_mlp,
                 graph_style={"height": "170px"},
             ),
         ),

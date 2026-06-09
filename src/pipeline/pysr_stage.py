@@ -540,6 +540,7 @@ class PySRStage:
             best_trial_id=best_trial_id,
             pareto_trial_ids=[o.trial_id for o in pareto],
             total_duration_s=total_duration,
+            fit_duration_s=fit_duration,
         )
 
     # ------------------------------------------------------------------

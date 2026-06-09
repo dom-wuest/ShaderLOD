@@ -165,6 +165,9 @@ class HpoResult:
     trial_generation_duration_s: float = 0.0
     trial_proposal_duration_s: float = 0.0
     trial_report_duration_s: float = 0.0
+    # PySR-only: wall-clock of the single offline fit (one per run, not per
+    # trial). Zero for the run_hpo-driven backends (mlp / lut).
+    fit_duration_s: float = 0.0
 
 
 # ---------------------------------------------------------------------------

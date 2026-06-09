@@ -283,3 +283,23 @@ run config and gates the run-detail **Duration** tab on it:
   CPU time: one **summed across all trials** (mirroring the top-level
   aggregation) and one for the **best trial only**. Both surface the "other"
   bucket described above.
+
+### Backend-aware buckets
+
+The top-level bar's "compute" segment is labelled per backend, reading
+wall-clock fields that each stage already emits (coarse profiling — no
+`CpuProfiler` involved):
+
+| Backend | Compute bucket | Source key |
+|---------|----------------|------------|
+| `mlp`   | **Training**        | per-trial `train/total_duration_s` |
+| `lut`   | **Fill LUT**        | per-trial `lut/fill_duration_s` |
+| `pysr`  | **Fit expression**  | run-level `summary.json` → `sweep.fit_duration_s` |
+
+`Collection`, `Evaluation` (`eval/total_duration_s`, emitted for every backend),
+and `Other` are shared. PySR does not run an HPO loop, so its `Trial generation`
+segment is zero and is omitted.
+
+The **fine** per-region sub-breakdown is MLP-only — its regions (`permutation`,
+`record_cmd`, …) come from `train_model`. For LUT/PySR, `cpu_level: "fine"`
+renders the same coarse top-level bar as `"coarse"` (no per-region subplot yet).

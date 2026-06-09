@@ -63,19 +63,49 @@ def _load_trial_wandb_summaries(run: RunData) -> dict[str, dict]:
     return result
 
 
+def _compute_segment(
+    run: RunData, wandb_summaries: dict[str, dict], fit_duration: float
+) -> tuple[str, float, str]:
+    """The backend-specific "compute" bucket: (label, seconds, color).
+
+    - ``mlp``  → "Training", Σ per-trial ``train/total_duration_s``.
+    - ``lut``  → "Fill LUT", Σ per-trial ``lut/fill_duration_s``.
+    - ``pysr`` → "Fit expression", the run-level ``sweep.fit_duration_s``.
+    """
+    backend = (run.backend or "mlp").lower()
+    if backend == "lut":
+        total = sum(
+            float(ws.get("lut/fill_duration_s") or 0.0)
+            for ws in wandb_summaries.values()
+        )
+        return "Fill LUT", total, "#2563eb"
+    if backend == "pysr":
+        return "Fit expression", fit_duration, "#2563eb"
+    total = sum(
+        float(ws.get("train/total_duration_s") or ws.get("train/duration_s") or 0.0)
+        for ws in wandb_summaries.values()
+    )
+    return "Training", total, "#2563eb"
+
+
 def make_duration_breakdown_figure(
     run: RunData, selected_id: str | None = None
 ) -> go.Figure:
-    """Horizontal stacked bar: collection | trial generation | training | evaluation | other."""
+    """Horizontal stacked bar: collection | trial generation | compute | evaluation | other.
+
+    The "compute" segment is backend-specific: MLP training, the LUT fill, or
+    the PySR fit (see ``_compute_segment``).
+    """
     total = None
     trial_gen = 0.0
+    fit_duration = 0.0
     try:
         with open(run.run_dir / "summary.json") as f:
             _s = json.load(f)
             total = _s.get("total_duration_s")
-            trial_gen = float(
-                (_s.get("sweep") or {}).get("trial_generation_duration_s") or 0.0
-            )
+            sweep = _s.get("sweep") or {}
+            trial_gen = float(sweep.get("trial_generation_duration_s") or 0.0)
+            fit_duration = float(sweep.get("fit_duration_s") or 0.0)
     except Exception:
         pass
 
@@ -84,17 +114,16 @@ def make_duration_breakdown_figure(
     )
 
     wandb_summaries = _load_trial_wandb_summaries(run)
-    training_total = 0.0
+    compute_label, compute_total, compute_color = _compute_segment(
+        run, wandb_summaries, fit_duration
+    )
     eval_total = 0.0
-    for tid, ws in wandb_summaries.items():
-        training_total += float(
-            ws.get("train/total_duration_s") or ws.get("train/duration_s") or 0.0
-        )
+    for ws in wandb_summaries.values():
         eval_total += float(ws.get("eval/total_duration_s") or 0.0)
 
-    known = collection + trial_gen + training_total + eval_total
+    known = collection + trial_gen + compute_total + eval_total
     other = max(0.0, (total or known) - known) if total is not None else 0.0
-    grand = collection + trial_gen + training_total + eval_total + other or 1.0
+    grand = collection + trial_gen + compute_total + eval_total + other or 1.0
 
     def _pct(v: float) -> str:
         return f"{v / grand * 100:.1f}%"
@@ -112,7 +141,7 @@ def make_duration_breakdown_figure(
     segments = [
         ("Collection", collection, "#16a34a"),
         ("Trial generation", trial_gen, "#8b5cf6"),
-        ("Training", training_total, "#2563eb"),
+        (compute_label, compute_total, compute_color),
         ("Evaluation", eval_total, "#f59e0b"),
         ("Other", other, "#9ca3af"),
     ]
