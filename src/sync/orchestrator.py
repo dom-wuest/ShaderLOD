@@ -297,10 +297,23 @@ class RunSyncOrchestrator:
     # Upload (fire-and-forget)
     # ------------------------------------------------------------------
 
-    def upload_run_async(self, run_dir: Path, *, include_dataset: bool = False) -> None:
-        """Upload *run_dir* to B2 in a background process.  Returns immediately."""
+    def upload_run_async(
+        self,
+        run_dir: Path,
+        *,
+        include_dataset: bool = False,
+        max_lut_bytes: int | None = None,
+    ) -> list[str]:
+        """Upload *run_dir* to B2 in a background process.  Returns immediately.
+
+        ``max_lut_bytes`` caps per-trial ``lut.npz`` uploads: any ``lut.npz``
+        whose on-disk (compressed) size exceeds the cap is excluded from the
+        transfer. Pass ``None`` (or a non-positive value) to upload all LUTs.
+
+        Returns the list of run-relative paths that were skipped due to the cap.
+        """
         if not self.is_available():
-            return
+            return []
 
         run_id = run_dir.name
         remote_dst = f"{self._runs_remote}/{run_id}"
@@ -308,6 +321,11 @@ class RunSyncOrchestrator:
         cmd = ["copy", str(run_dir), remote_dst, "--transfers", "4"]
         if not include_dataset:
             cmd += ["--exclude", "dataset/dataset.npz"]
+
+        skipped = self._oversized_luts(run_dir, max_lut_bytes)
+        for rel in skipped:
+            # Leading slash anchors the filter to the transfer root.
+            cmd += ["--exclude", f"/{rel}"]
 
         status_file = run_dir / ".sync_status.json"
         try:
@@ -325,6 +343,21 @@ class RunSyncOrchestrator:
 
         proc = self._rclone_popen(*cmd)
         self._monitor_upload(proc, status_file, run_id)
+        return skipped
+
+    @staticmethod
+    def _oversized_luts(run_dir: Path, max_lut_bytes: int | None) -> list[str]:
+        """Return run-relative paths of ``lut.npz`` files exceeding the cap."""
+        if not max_lut_bytes or max_lut_bytes <= 0:
+            return []
+        skipped: list[str] = []
+        for lut_path in run_dir.rglob("lut.npz"):
+            try:
+                if lut_path.stat().st_size > max_lut_bytes:
+                    skipped.append(lut_path.relative_to(run_dir).as_posix())
+            except OSError:
+                continue
+        return skipped
 
     def upload_suite_async(self, suite_dir: Path) -> None:
         """Upload the suite manifest directory to B2 in a background process."""

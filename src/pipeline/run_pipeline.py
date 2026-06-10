@@ -586,10 +586,20 @@ def _run_single_target(
 
     # Upload run to B2 if sync is enabled.
     if orchestrator is not None and config.sync.enabled:
-        orchestrator.upload_run_async(
-            paths.root, include_dataset=config.sync.upload_dataset
+        max_lut_bytes = int(config.sync.max_lut_upload_mb * 1024**2)
+        skipped_luts = orchestrator.upload_run_async(
+            paths.root,
+            include_dataset=config.sync.upload_dataset,
+            max_lut_bytes=max_lut_bytes,
         )
         logger.info("B2 upload queued in background.", category=LogCategory.SYSTEM)
+        if skipped_luts:
+            logger.info(
+                f"Skipped {len(skipped_luts)} lut.npz file(s) exceeding "
+                f"{config.sync.max_lut_upload_mb:g} MB upload cap: "
+                f"{', '.join(skipped_luts)}",
+                category=LogCategory.SYSTEM,
+            )
 
     result = RunResult(
         config_path=config_path,

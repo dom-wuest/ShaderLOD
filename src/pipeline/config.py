@@ -254,6 +254,10 @@ class EvaluationConfig:
 class SyncConfig:
     enabled: bool = True
     upload_dataset: bool = False
+    # Per-trial ``lut.npz`` files larger than this (in MB) are skipped during
+    # B2 upload — compressed LUTs can still be huge. Set to 0 to disable the
+    # cap and upload every LUT regardless of size.
+    max_lut_upload_mb: float = 30.0
 
 
 @dataclass
@@ -722,6 +726,7 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
         sync = SyncConfig(
             enabled=bool(sync_raw.get("enabled", True)),
             upload_dataset=bool(sync_raw.get("upload_dataset", False)),
+            max_lut_upload_mb=float(sync_raw.get("max_lut_upload_mb", 30.0)),
         )
     else:
         sync = SyncConfig()
