@@ -46,11 +46,14 @@ def make_objective_figure(run: RunData, selected_id: str | None) -> go.Figure:
         )
         return fig
 
-    # Build best-so-far line (running min or max over scored trials in index order).
+    # Build best-so-far line (running min or max over valid scored trials in
+    # index order). Constraint-violated trials are excluded from the frontier.
     bsf_x: list[int] = []
     bsf_y: list[float] = []
     running_best: float | None = None
     for idx, trial in scored_pairs:
+        if trial.status == "constraint_violated":
+            continue
         s = trial.objective_score
         if (
             running_best is None
