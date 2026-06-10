@@ -19,6 +19,7 @@ from typing import List, Optional, Tuple
 
 import slangpy as spy
 
+
 from common.DeviceUtils import create_spy_device
 from renderer.Renderer import FragmentRenderer
 from shader_cfg.ShaderConfig import ShaderConfig, load_shader_config
