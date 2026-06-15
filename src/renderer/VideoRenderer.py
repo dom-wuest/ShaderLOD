@@ -14,7 +14,7 @@ from common.TextureValidation import validate_matching_texture_pair_for_float_op
 from renderer.Renderer import FragmentRenderer
 
 
-ErrorMode = Literal["absolute", "squared"]
+ErrorMode = Literal["absolute", "squared", "flip"]
 
 
 def _to_rgb_uint8(framebuffer) -> np.ndarray:
@@ -23,16 +23,45 @@ def _to_rgb_uint8(framebuffer) -> np.ndarray:
     return (rgb * 255.0).astype(np.uint8)
 
 
-def _colorize_error_map(error_map: np.ndarray, *, cmap_name: str) -> np.ndarray:
+def _flip_error_map(reference_rgb: np.ndarray, inference_rgb: np.ndarray) -> np.ndarray:
+    """Per-pixel FLIP error map for two linear-RGB uint8 frames.
+
+    Mirrors the dashboard image panel (``dashboard.images._compute_error_scalar``):
+    frames are linear light in [0, 1] after dividing by 255, so ``inputsRGB=False``.
+    """
+    import flip_evaluator
+
+    ref = np.ascontiguousarray(reference_rgb.astype(np.float32) / 255.0)
+    inf = np.ascontiguousarray(inference_rgb.astype(np.float32) / 255.0)
+    scalar_map, _mean, _params = flip_evaluator.evaluate(
+        ref,
+        inf,
+        "LDR",
+        inputsRGB=False,
+        applyMagma=False,
+        computeMeanError=False,
+    )
+    scalar_map = np.asarray(scalar_map, dtype=np.float32)
+    if scalar_map.ndim == 3 and scalar_map.shape[-1] == 1:
+        scalar_map = scalar_map[..., 0]
+    elif scalar_map.ndim == 3:
+        scalar_map = scalar_map.mean(axis=-1)
+    return scalar_map
+
+
+def _colorize_error_map(
+    error_map: np.ndarray, *, cmap_name: str, vmax: float | None = None
+) -> np.ndarray:
     error_map = np.asarray(error_map, dtype=np.float32)
     if error_map.ndim != 2:
         raise ValueError(f"Expected a 2D scalar error map, got shape {error_map.shape}")
 
-    finite = np.isfinite(error_map)
-    if finite.any():
-        max_value = float(np.max(error_map[finite]))
+    if vmax is not None:
+        # Fixed display range (e.g. FLIP is a perceptual scalar already in [0, 1]).
+        max_value = float(vmax)
     else:
-        max_value = 0.0
+        finite = np.isfinite(error_map)
+        max_value = float(np.max(error_map[finite])) if finite.any() else 0.0
 
     if max_value <= 0.0:
         normalized = np.zeros_like(error_map, dtype=np.float32)
@@ -80,6 +109,11 @@ class ErrorTransform:
     def render(
         self, reference_rgb: np.ndarray, inference_rgb: np.ndarray
     ) -> np.ndarray:
+        if self.mode == "flip":
+            # FLIP is already a perceptual scalar in [0, 1]; use that range verbatim
+            # so magnitudes stay comparable across frames and runs.
+            error_map = _flip_error_map(reference_rgb, inference_rgb)
+            return _colorize_error_map(error_map, cmap_name=self.cmap_name, vmax=1.0)
         diff = reference_rgb.astype(np.float32) - inference_rgb.astype(np.float32)
         if self.mode == "absolute":
             error_map = np.mean(np.abs(diff), axis=-1)

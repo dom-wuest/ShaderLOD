@@ -137,14 +137,37 @@ def _load_trajectory_from_resolved_config(
     return trajectory.uniforms
 
 
+def _read_lut_sampling(trial_dir: Path) -> str:
+    """Read the LUT sampling mode ('linear' | 'nn') from the trial's hparams."""
+    hparams_path = trial_dir / "hparams.json"
+    if hparams_path.is_file():
+        hparams = json.loads(hparams_path.read_text(encoding="utf-8"))
+        sampling = str(hparams.get("sampling", "linear")).strip().lower()
+        if sampling:
+            return sampling
+    return "linear"
+
+
 def _resolve_inference_shader_path(
-    *, run_dir: Path, shader_id: str, backend: str
+    *, run_dir: Path, shader_id: str, backend: str, trial_id: str, trial_dir: Path
 ) -> Path:
+    # Each backend writes a per-trial inference shader during the sweep (see the
+    # *_stage.py modules). Prefer the exact per-trial shader; fall back to the
+    # generic base names for backward compatibility with older runs.
     shaders_dir = run_dir / "shaders"
     candidates: list[Path] = []
 
     if backend == "lut":
+        sampling = _read_lut_sampling(trial_dir)
+        candidates.append(
+            shaders_dir / f"{shader_id}_lut_infer_{sampling}_{trial_id}.slang"
+        )
         candidates.append(shaders_dir / f"{shader_id}_lut_infer.slang")
+    elif backend == "pysr":
+        candidates.append(shaders_dir / f"{shader_id}_pysr_infer_{trial_id}.slang")
+    else:  # mlp
+        candidates.append(shaders_dir / f"{shader_id}_infer_{trial_id}.slang")
+
     candidates.append(shaders_dir / f"{shader_id}_infer.slang")
 
     for candidate in candidates:
@@ -194,9 +217,17 @@ def load_run_render_context(
     height = int(render_height) if render_height is not None else default_height
 
     resolved_trial_id = _resolve_trial_id(summary, trial_id)
-    trial_dir = run_root / "sweep" / "trials" / f"trial_{resolved_trial_id}"
+    # Trial directories are named exactly as the trial id (e.g. "trial_0002",
+    # "trial_pysr_0000"). Older runs used a bare hash id with a "trial_" prefix
+    # on the directory, so fall back to that for backward compatibility.
+    trials_root = run_root / "sweep" / "trials"
+    trial_dir = trials_root / resolved_trial_id
     if not trial_dir.is_dir():
-        raise FileNotFoundError(f"Trial directory not found: {trial_dir}")
+        legacy_dir = trials_root / f"trial_{resolved_trial_id}"
+        if legacy_dir.is_dir():
+            trial_dir = legacy_dir
+        else:
+            raise FileNotFoundError(f"Trial directory not found: {trial_dir}")
 
     trajectory_uniforms = _load_trajectory_from_resolved_config(
         resolved_config=resolved_config,
@@ -211,6 +242,8 @@ def load_run_render_context(
         run_dir=run_root,
         shader_id=shader_id,
         backend=backend,
+        trial_id=resolved_trial_id,
+        trial_dir=trial_dir,
     )
 
     return RunRenderContext(

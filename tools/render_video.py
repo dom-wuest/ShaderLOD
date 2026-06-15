@@ -59,7 +59,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--error-mode",
         type=str,
         default="squared",
-        choices=["absolute", "squared"],
+        choices=["absolute", "squared", "flip"],
         help="Error panel mode (default: squared)",
     )
     parser.add_argument(

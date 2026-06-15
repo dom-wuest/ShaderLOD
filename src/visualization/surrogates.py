@@ -48,6 +48,16 @@ class _LUTLoadedSurrogate:
         renderer.attach(BufferLUTAttachment(self.lut, self.mapping))
 
 
+@dataclass
+class _PySRLoadedSurrogate:
+    backend: str = "pysr"
+
+    def attach(self, renderer: FragmentRenderer) -> None:
+        # The PySR expression is inlined into the per-trial inference shader,
+        # so there are no GPU resources to attach.
+        return
+
+
 SurrogateLoader = Callable[[SurrogateLoadContext], LoadedSurrogate]
 _SURROGATE_LOADERS: dict[str, SurrogateLoader] = {}
 
@@ -87,6 +97,11 @@ def _load_lut(ctx: SurrogateLoadContext) -> LoadedSurrogate:
     return _LUTLoadedSurrogate(lut=ro_lut, mapping=mapping)
 
 
+def _load_pysr(ctx: SurrogateLoadContext) -> LoadedSurrogate:
+    # No persisted GPU artifact: the expression lives in the inference shader.
+    return _PySRLoadedSurrogate()
+
+
 def load_surrogate(
     backend: str,
     *,
@@ -106,3 +121,4 @@ def load_surrogate(
 
 register_surrogate_loader("mlp", _load_mlp)
 register_surrogate_loader("lut", _load_lut)
+register_surrogate_loader("pysr", _load_pysr)
