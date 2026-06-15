@@ -15,7 +15,10 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from common.Logger import LogCategory
+
 from ..errors import PipelineError
+from ..runtime import log
 from .base import (
     HpoSpec,
     TrialContext,
@@ -124,8 +127,27 @@ class AxBackend:
         if self._trial_index >= self._budget:
             return None
         assert self._client is not None
+        # Local import, matching the existing pattern of keeping ax imports lazy.
+        from ax.exceptions.core import OptimizationComplete
+
         try:
             trials = self._client.get_next_trials(max_trials=1)
+        except OptimizationComplete as exc:
+            # Ax can propose no more points: a fully discrete search space was
+            # exhausted (SearchSpaceExhausted) or the generation strategy is done.
+            # If we already collected results, this is a normal end of
+            # optimization — return None so the runner breaks the loop and
+            # persists everything. Only treat it as fatal when nothing ran.
+            if self._completed:
+                log().info(
+                    f"Ax optimization complete: search space exhausted after "
+                    f"{len(self._completed)} trial(s) ({exc}).",
+                    category=LogCategory.TRAINING,
+                )
+                return None
+            raise PipelineError(
+                f"Ax client failed to suggest any trial: {exc}"
+            ) from exc
         except Exception as exc:  # noqa: BLE001 — bubble up with context
             raise PipelineError(f"Ax client failed to suggest a trial: {exc}") from exc
         if not trials:
