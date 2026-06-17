@@ -828,6 +828,102 @@ def _build_compare_view(run_paths: list[str]) -> list:
         style=section_style,
     )
 
+    video_section = html.Div(
+        [
+            html.Div(
+                "Comparison video",
+                style={"fontWeight": "700", "fontSize": "13px", "marginBottom": "8px"},
+            ),
+            html.Div(
+                [
+                    html.Span(
+                        "Steps multiplier:",
+                        style={"fontSize": "11px", "color": C_TEXT_MUTED},
+                    ),
+                    dcc.Input(
+                        id="compare-video-multiplier",
+                        type="number",
+                        value=1,
+                        min=1,
+                        step=1,
+                        style={
+                            "width": "56px",
+                            "fontSize": "11px",
+                            "padding": "3px 6px",
+                            "border": f"1px solid {C_BORDER}",
+                            "borderRadius": "4px",
+                        },
+                    ),
+                    html.Span(
+                        "FPS:",
+                        style={
+                            "fontSize": "11px",
+                            "color": C_TEXT_MUTED,
+                            "marginLeft": "8px",
+                        },
+                    ),
+                    dcc.Input(
+                        id="compare-video-fps",
+                        type="number",
+                        value=15,
+                        min=1,
+                        step=1,
+                        style={
+                            "width": "56px",
+                            "fontSize": "11px",
+                            "padding": "3px 6px",
+                            "border": f"1px solid {C_BORDER}",
+                            "borderRadius": "4px",
+                        },
+                    ),
+                    dcc.Checklist(
+                        id="compare-video-srgb",
+                        options=[{"label": " Color-correct (sRGB)", "value": "srgb"}],
+                        value=["srgb"],
+                        inputStyle={"marginRight": "4px"},
+                        labelStyle={"fontSize": "11px", "cursor": "pointer"},
+                        style={"marginLeft": "8px"},
+                    ),
+                    html.Button(
+                        "Render video",
+                        id="compare-render-video-btn",
+                        n_clicks=0,
+                        style={
+                            "marginLeft": "8px",
+                            "fontSize": "11px",
+                            "padding": "4px 12px",
+                            "cursor": "pointer",
+                            "border": f"1px solid {C_BORDER}",
+                            "borderRadius": "4px",
+                            "background": C_BG_WHITE,
+                        },
+                    ),
+                ],
+                style={
+                    "display": "flex",
+                    "alignItems": "center",
+                    "flexWrap": "wrap",
+                    "gap": "6px",
+                    "marginBottom": "6px",
+                },
+            ),
+            html.Div(
+                "Renders along the evaluation trajectory using the selected error "
+                "metric and the labels above. Render durations (ms) come from each "
+                "run's eval_report.json; a multiplier > 1 adds interpolated frames "
+                "and holds each measurement until the next real evaluation step.",
+                style={
+                    "fontSize": "11px",
+                    "color": C_TEXT_MUTED,
+                    "marginBottom": "8px",
+                    "lineHeight": "1.4",
+                },
+            ),
+            html.Div(id="compare-video-section-content", children=[]),
+        ],
+        style=section_style,
+    )
+
     eval_tab_children = [
         dcc.Graph(
             id={"type": "compare-plot", "id": "compare-eval"},
@@ -892,4 +988,10 @@ def _build_compare_view(run_paths: list[str]) -> list:
         ]
     )
 
-    return [config_section, metrics_section, image_section, plots_section]
+    return [
+        config_section,
+        metrics_section,
+        image_section,
+        video_section,
+        plots_section,
+    ]

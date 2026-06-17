@@ -60,6 +60,17 @@ def build_layout(
                     "video_path": None,
                 },
             ),
+            # Compare-view video render state (mirrors video-render-store).
+            dcc.Store(
+                id="compare-video-render-store",
+                data={"status": "idle", "video_path": None, "message": None},
+            ),
+            dcc.Interval(
+                id="compare-video-poll-interval",
+                interval=500,
+                n_intervals=0,
+                disabled=True,
+            ),
             # ── Global header ──────────────────────────────────────────────
             html.Div(
                 [

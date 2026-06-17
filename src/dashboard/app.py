@@ -9,7 +9,14 @@ from dash import Dash
 
 from run_data import load_output_index
 
-from .callbacks import compare, download, inspector, navigation, video
+from .callbacks import (
+    compare,
+    compare_video,
+    download,
+    inspector,
+    navigation,
+    video,
+)
 from .layout import build_layout
 from .state import get_run
 
@@ -41,6 +48,7 @@ def build_app(
         app, orchestrator=orchestrator, output_dir=Path(output_dir), max_runs=max_runs
     )
     video.register(app)
+    compare_video.register(app)
 
     # Warm the cache for an initially-selected local run so the first paint is fast.
     if initial_run_path and (Path(initial_run_path) / "summary.json").exists():

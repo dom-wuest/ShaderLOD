@@ -14,6 +14,7 @@
     "max_label_chars": 16,
     "speedup_sep": " – ",
     "speedup_suffix": "x",
+    "ms_decimals": 2,
     "gap_px": 6,
     "background": "#ffffff"
   }

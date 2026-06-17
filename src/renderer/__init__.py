@@ -3,6 +3,7 @@ from .VideoRenderer import (
     ErrorMode,
     ErrorTransform,
     InferenceTransform,
+    MultiRunComparisonVideoRenderer,
     PanelSpec,
     ReferenceTransform,
 )
@@ -12,6 +13,7 @@ __all__ = [
     "ErrorMode",
     "ErrorTransform",
     "InferenceTransform",
+    "MultiRunComparisonVideoRenderer",
     "PanelSpec",
     "ReferenceTransform",
 ]

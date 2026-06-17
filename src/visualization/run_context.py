@@ -151,32 +151,31 @@ def _read_lut_sampling(trial_dir: Path) -> str:
 def _resolve_inference_shader_path(
     *, run_dir: Path, shader_id: str, backend: str, trial_id: str, trial_dir: Path
 ) -> Path:
-    # Each backend writes a per-trial inference shader during the sweep (see the
-    # *_stage.py modules). Prefer the exact per-trial shader; fall back to the
-    # generic base names for backward compatibility with older runs.
+    """Resolve the per-trial inference shader for ``trial_id``.
+
+    Each backend writes a per-trial inference shader during the sweep (see the
+    ``*_stage.py`` modules) with the trial id in the filename so the correct,
+    hardcoded model is used and slang's shader cache can't bind the wrong trial.
+    We require that exact per-trial shader and raise if it is missing — we never
+    fall back to a shared/generic shader, which would risk rendering the wrong
+    model (and visible artifacts).
+    """
     shaders_dir = run_dir / "shaders"
-    candidates: list[Path] = []
 
     if backend == "lut":
         sampling = _read_lut_sampling(trial_dir)
-        candidates.append(
-            shaders_dir / f"{shader_id}_lut_infer_{sampling}_{trial_id}.slang"
-        )
-        candidates.append(shaders_dir / f"{shader_id}_lut_infer.slang")
+        per_trial = shaders_dir / f"{shader_id}_lut_infer_{sampling}_{trial_id}.slang"
     elif backend == "pysr":
-        candidates.append(shaders_dir / f"{shader_id}_pysr_infer_{trial_id}.slang")
+        per_trial = shaders_dir / f"{shader_id}_pysr_infer_{trial_id}.slang"
     else:  # mlp
-        candidates.append(shaders_dir / f"{shader_id}_infer_{trial_id}.slang")
+        per_trial = shaders_dir / f"{shader_id}_infer_{trial_id}.slang"
 
-    candidates.append(shaders_dir / f"{shader_id}_infer.slang")
-
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    if per_trial.is_file():
+        return per_trial
 
     raise FileNotFoundError(
-        "Could not resolve inference shader path. Checked: "
-        + ", ".join(str(c) for c in candidates)
+        f"No per-trial {backend} inference shader for trial '{trial_id}': "
+        f"{per_trial}. Refusing to fall back to a shared/generic shader."
     )
 
 

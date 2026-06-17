@@ -45,6 +45,7 @@ class OverlayStyle:
     max_label_chars: int = 16  # default run-name length before truncation
     speedup_sep: str = " – "
     speedup_suffix: str = "x"
+    ms_decimals: int = 2  # decimals for per-frame render durations in the video
 
     # ── Grid export ───────────────────────────────────────────────────────
     gap_px: int = 6
