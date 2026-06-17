@@ -294,8 +294,40 @@ def _make_lut_trial_body(state: _LUTStageState):
             category=LogCategory.TRAINING,
         )
 
+        # Non-finite diagnostic: count cells whose target evaluation produced
+        # NaN/inf. These are stored verbatim (no sanitization in the fill path)
+        # and surface as artefacts at inference — especially under linear
+        # sampling, where one bad cell poisons its 2^IN-cell neighborhood.
+        filled = fill_lut.download()  # shape (*resolutions, OUT)
+        flat = filled.reshape(-1, geom.output_dim)
+        finite_mask = np.isfinite(flat)
+        nan_count = int(np.isnan(flat).sum())
+        inf_count = int(np.isinf(flat).sum())
+        bad_cells = int((~finite_mask.all(axis=1)).sum())
+        bad_frac = bad_cells / geom.n_cells
+        finite_vals = flat[finite_mask]
+        finite_min = float(finite_vals.min()) if finite_vals.size else float("nan")
+        finite_max = float(finite_vals.max()) if finite_vals.size else float("nan")
+
+        run.summary["lut/nonfinite_cells"] = bad_cells
+        run.summary["lut/nonfinite_frac"] = bad_frac
+        run.summary["lut/nan_count"] = nan_count
+        run.summary["lut/inf_count"] = inf_count
+        run.summary["lut/finite_min"] = finite_min
+        run.summary["lut/finite_max"] = finite_max
+
+        nonfinite_msg = (
+            f"[trial {trial_id}] LUT fill: {bad_cells}/{geom.n_cells} cells "
+            f"non-finite ({bad_frac:.2%}) — nan={nan_count} inf={inf_count}; "
+            f"finite range [{finite_min:.4g}, {finite_max:.4g}]"
+        )
+        if bad_cells > 0:
+            logger.warn(nonfinite_msg, category=LogCategory.TRAINING)
+        else:
+            logger.info(nonfinite_msg, category=LogCategory.TRAINING)
+
         lut_path = trial_dir / "lut.npz"
-        fill_lut.save(lut_path, mapping=mapping)
+        fill_lut.save(lut_path, mapping=mapping, data=filled)
         run.summary["lut/npz_path"] = str(lut_path)
 
         inf_shader_path = (
@@ -357,6 +389,8 @@ def _make_lut_trial_body(state: _LUTStageState):
                 "fill_duration_s": fill_duration,
                 "size_bytes": lut_bytes,
                 "n_cells": geom.n_cells,
+                "nonfinite_cells": bad_cells,
+                "nonfinite_frac": bad_frac,
             },
         )
 

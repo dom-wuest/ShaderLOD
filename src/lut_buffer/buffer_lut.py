@@ -104,14 +104,21 @@ class _BufferLUTBase:
     def download(self) -> np.ndarray:
         return _download(self.data, self.geom)
 
-    def save(self, path: str | Path, mapping: Mapping | None = None) -> None:
+    def save(
+        self,
+        path: str | Path,
+        mapping: Mapping | None = None,
+        data: np.ndarray | None = None,
+    ) -> None:
+        if data is None:
+            data = self.download()
         if mapping is None:
-            npz_save(path, self.geom, self.download())
+            npz_save(path, self.geom, data)
         else:
             npz_save(
                 path,
                 self.geom,
-                self.download(),
+                data,
                 mapping_scale=mapping.scale,
                 mapping_offset=mapping.offset,
                 mapping_clamp=mapping.clamp,
