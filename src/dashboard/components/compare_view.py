@@ -23,10 +23,14 @@ from run_data import (
     score_objective,
 )
 
+from overlay import compose_comparison_grid, draw_label, load_overlay_style
+
 from ..images import (
-    _compute_error_map_and_value,
-    _encode_image,
+    _error_map_rgb_and_value,
     _load_image_linear,
+    _pil_to_data_url,
+    encode_image_with_label,
+    labeled_image,
 )
 from ..state import get_run
 from ..theme import (
@@ -464,22 +468,81 @@ def _compare_metric_grid_children(
     return rows
 
 
-# Short metric names shown beneath each error image.
+# Short metric names burned into each error image.
 _ERROR_VALUE_LABELS: dict[str, str] = {"abs": "MAE", "sqr": "MSE", "flip": "FLIP"}
 
 
-def _fmt_error_value(value: float | None, mode: str) -> str:
-    """Format an on-the-fly error value: sci notation for MAE/MSE, decimals for FLIP."""
+def _truncate_label(text: str, max_chars: int) -> str:
+    if max_chars and len(text) > max_chars:
+        return text[: max(1, max_chars - 1)].rstrip() + "…"
+    return text
+
+
+def _default_panel_name(col: int, runs: list[RunData], style) -> str:
+    """Default editable label for grid column ``col`` (0 = reference)."""
+    if col == 0:
+        return "Reference"
+    return _truncate_label(run_label(runs[col - 1]), style.max_label_chars)
+
+
+def _panel_overlay_label(
+    col: int,
+    runs: list[RunData],
+    names: dict | None,
+    style,
+    selected_trials: dict | None,
+) -> str:
+    """Burned-in top-row label: the name, plus speedup for inference panels."""
+    name = (names or {}).get(str(col)) or _default_panel_name(col, runs, style)
+    if col == 0:
+        return name
+    bt = resolve_trial(runs[col - 1], col - 1, selected_trials)
+    speedup = bt.speedup_ratio if bt else None
+    if speedup is None:
+        return name
+    return f"{name}{style.speedup_sep}{fmt_ratio(speedup)}{style.speedup_suffix}"
+
+
+def _error_overlay_label(value: float | None, mode: str) -> str:
+    """Burned-in error label, e.g. ``FLIP 0.1274`` or ``MSE 1.234e-03``."""
     label = _ERROR_VALUE_LABELS.get(mode, "Error")
     if value is None:
-        return f"{label}: —"
+        return f"{label} —"
     if mode == "flip":
-        return f"{label}: {value:.4f}"
-    return f"{label}: {fmt_sci(value)}"
+        return f"{label} {value:.4f}"
+    return f"{label} {fmt_sci(value)}"
+
+
+def _compare_label_input_row(runs: list[RunData], style) -> html.Div:
+    """Editable per-column label inputs (reference + each run), built once."""
+    cells = []
+    for col in range(len(runs) + 1):
+        cells.append(
+            dcc.Input(
+                id={"type": "compare-name-input", "col": col},
+                value=_default_panel_name(col, runs, style),
+                type="text",
+                debounce=True,
+                placeholder="Reference" if col == 0 else "label",
+                style={
+                    "width": "100%",
+                    "boxSizing": "border-box",
+                    "fontSize": "11px",
+                    "padding": "3px 6px",
+                    "border": f"1px solid {C_BORDER}",
+                    "borderRadius": "4px",
+                },
+            )
+        )
+    return _compare_grid_row(cells, margin_bottom="8px")
 
 
 def _compare_image_grid(
-    runs: list[RunData], *, mode: str = "flip", selected_trials: dict | None = None
+    runs: list[RunData],
+    *,
+    mode: str = "flip",
+    selected_trials: dict | None = None,
+    names: dict | None = None,
 ) -> Any:
     ok, differing = _references_match(runs)
     if not ok:
@@ -489,6 +552,7 @@ def _compare_image_grid(
         )
     if mode not in _ERROR_MODE_LABELS:
         mode = "flip"
+    style = load_overlay_style()
 
     def _img_cell(src: str | None, *, placeholder: str = "—") -> Any:
         if src is None:
@@ -512,57 +576,109 @@ def _compare_image_grid(
             },
         )
 
-    def _err_cell(src: str | None, value: float | None) -> Any:
-        caption = html.Div(
-            _fmt_error_value(value, mode),
-            style={
-                "fontSize": "11px",
-                "fontWeight": "700",
-                "color": C_TEXT_MUTED,
-                "textAlign": "center",
-                "marginTop": "3px",
-            },
-        )
-        return html.Div([_img_cell(src), caption])
-
     # Row 1: reference (run 0's selected trial), then inference image per run.
     base_bt = resolve_trial(runs[0], 0, selected_trials)
     ref_src = (
-        _encode_image(base_bt.reference_image_path)
+        encode_image_with_label(
+            base_bt.reference_image_path,
+            _panel_overlay_label(0, runs, names, style, selected_trials),
+            style,
+        )
         if (base_bt and base_bt.reference_image_path)
         else None
     )
 
     inf_cells = [_img_cell(ref_src)]
-    err_cells = [_compare_label_cell(f"Error · {_ERROR_MODE_LABELS[mode]}")]
+    err_cells: list[Any] = [html.Div()]  # blank slot under the reference
 
     for idx, r in enumerate(runs):
         bt = resolve_trial(r, idx, selected_trials)
         inf_src = (
-            _encode_image(bt.inference_image_path)
+            encode_image_with_label(
+                bt.inference_image_path,
+                _panel_overlay_label(idx + 1, runs, names, style, selected_trials),
+                style,
+            )
             if (bt and bt.inference_image_path)
             else None
         )
         err_src = None
-        err_value = None
         if bt and bt.reference_image_path and bt.inference_image_path:
-            err_src, err_value = _compute_error_map_and_value(
+            err_img, err_value = _error_map_rgb_and_value(
                 bt.reference_image_path, bt.inference_image_path, mode
             )
+            if err_img is not None:
+                label = _error_overlay_label(err_value, mode)
+                err_src = _pil_to_data_url(draw_label(err_img, label, style))
         inf_cells.append(_img_cell(inf_src))
-        err_cells.append(_err_cell(err_src, err_value))
-
-    # Reference label aligned with the first column.
-    ref_label = [_compare_label_cell("Reference / inference")]
-    ref_label += [html.Div() for _ in runs]  # filler cells to keep grid alignment
+        err_cells.append(_img_cell(err_src))
 
     return html.Div(
         [
-            _compare_grid_row(ref_label, margin_bottom="4px"),
             _compare_grid_row(inf_cells, margin_bottom="6px"),
             _compare_grid_row(err_cells, margin_bottom="0"),
         ]
     )
+
+
+def build_comparison_png(
+    runs: list[RunData],
+    *,
+    mode: str = "flip",
+    selected_trials: dict | None = None,
+    names: dict | None = None,
+) -> bytes | None:
+    """Compose the labeled comparison grid (same as the live view) as PNG bytes.
+
+    Returns ``None`` if references differ or the reference image is missing.
+    """
+    ok, _differing = _references_match(runs)
+    if not ok:
+        return None
+    if mode not in _ERROR_MODE_LABELS:
+        mode = "flip"
+    style = load_overlay_style()
+
+    base_bt = resolve_trial(runs[0], 0, selected_trials)
+    if not (base_bt and base_bt.reference_image_path):
+        return None
+
+    top_row: list = [
+        labeled_image(
+            base_bt.reference_image_path,
+            _panel_overlay_label(0, runs, names, style, selected_trials),
+            style,
+        )
+    ]
+    err_row: list = [None]  # blank slot under the reference
+
+    for idx, r in enumerate(runs):
+        bt = resolve_trial(r, idx, selected_trials)
+        inf_img = (
+            labeled_image(
+                bt.inference_image_path,
+                _panel_overlay_label(idx + 1, runs, names, style, selected_trials),
+                style,
+            )
+            if (bt and bt.inference_image_path)
+            else None
+        )
+        err_img = None
+        if bt and bt.reference_image_path and bt.inference_image_path:
+            raw, value = _error_map_rgb_and_value(
+                bt.reference_image_path, bt.inference_image_path, mode
+            )
+            if raw is not None:
+                err_img = draw_label(raw, _error_overlay_label(value, mode), style)
+        top_row.append(inf_img)
+        err_row.append(err_img)
+
+    import io
+
+    grid = compose_comparison_grid([top_row, err_row], style)
+    buf = io.BytesIO()
+    grid.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def _build_compare_view(run_paths: list[str]) -> list:
@@ -598,6 +714,8 @@ def _build_compare_view(run_paths: list[str]) -> list:
         obj = extract_objective_dict(r.config) or {}
         objectives.append((obj.get("name"), obj.get("k")))
     objectives_consistent = len(set(objectives)) <= 1
+
+    overlay_style = load_overlay_style()
 
     section_style: dict = {
         "padding": "12px 16px",
@@ -678,6 +796,22 @@ def _build_compare_view(run_paths: list[str]) -> list:
                         labelStyle={"fontSize": "11px", "cursor": "pointer"},
                         style={"display": "inline-flex", "alignItems": "center"},
                     ),
+                    html.Button(
+                        "Export PNG",
+                        id="compare-export-btn",
+                        n_clicks=0,
+                        title="Download the labeled comparison grid as a PNG",
+                        style={
+                            "marginLeft": "auto",
+                            "fontSize": "11px",
+                            "padding": "3px 10px",
+                            "cursor": "pointer",
+                            "border": f"1px solid {C_BORDER}",
+                            "borderRadius": "4px",
+                            "background": C_BG_WHITE,
+                        },
+                    ),
+                    dcc.Download(id="compare-export-download"),
                 ],
                 style={
                     "display": "flex",
@@ -686,6 +820,7 @@ def _build_compare_view(run_paths: list[str]) -> list:
                     "marginBottom": "8px",
                 },
             ),
+            _compare_label_input_row(runs, overlay_style),
             html.Div(
                 id="compare-image-grid", children=_compare_image_grid(runs, mode="flip")
             ),

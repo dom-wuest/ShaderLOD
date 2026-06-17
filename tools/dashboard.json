@@ -1,0 +1,20 @@
+{
+  "overlay": {
+    "font_family": null,
+    "bold": true,
+    "font_scale": 0.07,
+    "font_size_px": null,
+    "stroke_width_scale": 0.12,
+    "stroke_width_px": null,
+    "text_color": "#ffffff",
+    "stroke_color": "#000000",
+    "corner": "tl",
+    "margin_scale": 0.04,
+    "margin_px": null,
+    "max_label_chars": 16,
+    "speedup_sep": " – ",
+    "speedup_suffix": "x",
+    "gap_px": 6,
+    "background": "#ffffff"
+  }
+}

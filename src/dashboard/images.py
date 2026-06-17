@@ -62,6 +62,33 @@ def _load_image_linear(path: Path):
     return _srgb_to_linear(srgb)
 
 
+def _load_display_rgb(path: Path):
+    """Load an image as a display-ready sRGB uint8 ``PIL.Image`` (RGB).
+
+    PNGs are read as-is; EXRs are sRGB-encoded and clipped to [0, 1] (browsers
+    cannot display EXR natively).
+    """
+    from PIL import Image
+
+    if path.suffix.lower() != ".exr":
+        return Image.open(path).convert("RGB")
+
+    import numpy as np
+
+    linear = _load_image_linear(path)
+    srgb_u8 = (_linear_to_srgb(linear) * 255.0 + 0.5).astype(np.uint8)
+    return Image.fromarray(srgb_u8, "RGB")
+
+
+def _pil_to_data_url(img) -> str:
+    """Encode a ``PIL.Image`` as a base64 PNG data URL (held in memory)."""
+    import io
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
 def _encode_image(path: Path) -> str:
     """Encode an image at ``path`` as a base64 PNG data URL for the browser.
 
@@ -74,16 +101,7 @@ def _encode_image(path: Path) -> str:
         with open(path, "rb") as fh:
             return "data:image/png;base64," + base64.b64encode(fh.read()).decode()
 
-    import io
-
-    import numpy as np
-    from PIL import Image
-
-    linear = _load_image_linear(path)
-    srgb_u8 = (_linear_to_srgb(linear) * 255.0 + 0.5).astype(np.uint8)
-    buf = io.BytesIO()
-    Image.fromarray(srgb_u8, "RGB").save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    return _pil_to_data_url(_load_display_rgb(path))
 
 
 # Cache for rendered error-map PNGs keyed by
@@ -91,6 +109,7 @@ def _encode_image(path: Path) -> str:
 # Modes can be slow on CPU (FLIP ~1s @ 512px), so we keep results across UI toggles.
 # The value cache stores the matching scalar error number (MAE/MSE/mean-FLIP).
 _ERROR_MAP_CACHE: dict[tuple, str] = {}
+_ERROR_RGB_CACHE: dict[tuple, "object"] = {}  # magma-colormapped PIL.Image per key
 _ERROR_VALUE_CACHE: dict[tuple, float | None] = {}
 _STORED_FLIP_CACHE: dict[tuple, str] = {}
 
@@ -182,21 +201,15 @@ def _normalize_for_display(scalar, mode: str):
     return (scalar / max_v).astype(np.float32)
 
 
-def _compute_error_map_and_value(
-    ref_path: Path, inf_path: Path, mode: str = "abs"
-) -> tuple[str | None, float | None]:
-    """Colormapped error image (base64 PNG) plus its scalar error value.
+def _error_normalized_and_value(
+    ref_path: Path, inf_path: Path, mode: str
+) -> tuple[object | None, float | None]:
+    """Return a (H, W) [0,1] float32 error map plus its scalar value, or (None, None).
 
-    ``mode`` ∈ {"abs", "sqr", "flip"}. The value is the mean absolute error (abs),
-    mean squared error (sqr), or ``flip_evaluator``'s own mean FLIP error (flip).
-    Both results are cached per (paths × mtime × mode). Errors are computed in
+    Shared by the base64-PNG and PIL-image variants. Errors are computed in
     linear light; PNG inputs are de-gamma'd by the loader.
     """
     import numpy as np
-
-    cache_key = (_file_cache_key(ref_path), _file_cache_key(inf_path), mode)
-    if cache_key in _ERROR_MAP_CACHE:
-        return _ERROR_MAP_CACHE[cache_key], _ERROR_VALUE_CACHE.get(cache_key)
 
     try:
         ref = _load_image_linear(ref_path)
@@ -226,13 +239,69 @@ def _compute_error_map_and_value(
             scalar = _compute_error_scalar(ref, inf, mode)
             value = float(scalar.mean())
 
-        normalized = _normalize_for_display(scalar, mode)
-        png = _scalar_to_base64_png(normalized)
-        _ERROR_MAP_CACHE[cache_key] = png
-        _ERROR_VALUE_CACHE[cache_key] = value
-        return png, value
+        return _normalize_for_display(scalar, mode), value
     except Exception:
         return None, None
+
+
+def _compute_error_map_and_value(
+    ref_path: Path, inf_path: Path, mode: str = "abs"
+) -> tuple[str | None, float | None]:
+    """Colormapped error image (base64 PNG) plus its scalar error value.
+
+    ``mode`` ∈ {"abs", "sqr", "flip"}. The value is the mean absolute error (abs),
+    mean squared error (sqr), or ``flip_evaluator``'s own mean FLIP error (flip).
+    Both results are cached per (paths × mtime × mode).
+    """
+    cache_key = (_file_cache_key(ref_path), _file_cache_key(inf_path), mode)
+    if cache_key in _ERROR_MAP_CACHE:
+        return _ERROR_MAP_CACHE[cache_key], _ERROR_VALUE_CACHE.get(cache_key)
+
+    normalized, value = _error_normalized_and_value(ref_path, inf_path, mode)
+    if normalized is None:
+        return None, None
+    png = _scalar_to_base64_png(normalized)
+    _ERROR_MAP_CACHE[cache_key] = png
+    _ERROR_VALUE_CACHE[cache_key] = value
+    return png, value
+
+
+def _error_map_rgb_and_value(
+    ref_path: Path, inf_path: Path, mode: str = "abs"
+) -> tuple[object | None, float | None]:
+    """Magma-colormapped error map as a ``PIL.Image`` plus its scalar value.
+
+    Same computation and cache key as ``_compute_error_map_and_value`` but
+    returns a PIL image so a label can be drawn on top (the cached image is not
+    mutated). Returns (None, None) on failure.
+    """
+    cache_key = (_file_cache_key(ref_path), _file_cache_key(inf_path), mode)
+    if cache_key in _ERROR_RGB_CACHE:
+        return _ERROR_RGB_CACHE[cache_key], _ERROR_VALUE_CACHE.get(cache_key)
+
+    normalized, value = _error_normalized_and_value(ref_path, inf_path, mode)
+    if normalized is None:
+        return None, None
+
+    from PIL import Image
+
+    img = Image.fromarray(_apply_magma(normalized), "RGB")
+    _ERROR_RGB_CACHE[cache_key] = img
+    _ERROR_VALUE_CACHE[cache_key] = value
+    return img, value
+
+
+def labeled_image(path: Path, label: str, style):
+    """Display-ready ``PIL.Image`` with ``label`` burned in (empty label ⇒ no text)."""
+    from overlay import draw_label
+
+    img = _load_display_rgb(path)
+    return draw_label(img, label, style) if label else img
+
+
+def encode_image_with_label(path: Path, label: str, style) -> str:
+    """Base64 PNG data URL of ``path`` with ``label`` burned in."""
+    return _pil_to_data_url(labeled_image(path, label, style))
 
 
 def _compute_error_map_image(

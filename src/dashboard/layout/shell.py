@@ -43,6 +43,9 @@ def build_layout(
             # Per-run trial picks for the compare view: {"<run_idx>": "<trial_id>"}.
             # Empty ⇒ each run falls back to its best trial.
             dcc.Store(id="compare-trial-selection-store", data={}),
+            # Edited per-column overlay labels: {"<col_idx>": "<name>"}; col 0 is
+            # the reference. Empty ⇒ each column uses its default (run) name.
+            dcc.Store(id="compare-names-store", data={}),
             # Error-map UI state. The "auto" sentinel asks the renderer to pick
             # the natural default for the active trial's metric.
             dcc.Store(id="detail-error-mode-store", data="auto"),
