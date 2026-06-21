@@ -87,6 +87,7 @@ class LoggingConfig:
 
 @dataclass
 class EarlyStoppingConfig:
+    enabled: bool = True
     patience: int = 18
     min_delta: float = 1e-7
 
@@ -354,6 +355,7 @@ def _build_logging(d: dict[str, Any]) -> LoggingConfig:
 
 def _build_early_stop(d: dict[str, Any]) -> EarlyStoppingConfig:
     return EarlyStoppingConfig(
+        enabled=bool(d.get("enabled", True)),
         patience=int(d.get("patience", 18)),
         min_delta=float(d.get("min_delta", 1e-7)),
     )

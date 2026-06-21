@@ -40,6 +40,7 @@ from rtxns.NeuralModules import (
 from training_loop.batch_provider import InMemoryDatasetBatchProvider
 from training_loop.training import (
     ConstantLearningRateScheduler,
+    NoEarlyStopping,
     PatienceEarlyStopping,
     TrainingLoopConfig,
     train_model,
@@ -117,6 +118,7 @@ class _TrialHParams:
             batch_size=int(sample.get("batch_size", defaults.batch_size)),
             max_iterations=int(sample.get("max_iterations", defaults.max_iterations)),
             early_stopping=EarlyStoppingConfig(
+                enabled=bool(es.get("enabled", defaults.early_stopping.enabled)),
                 patience=int(es.get("patience", defaults.early_stopping.patience)),
                 min_delta=float(es.get("min_delta", defaults.early_stopping.min_delta)),
             ),
@@ -259,10 +261,13 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
         shuffle_training_samples=hp.shuffle_training_samples,
     )
     scheduler = ConstantLearningRateScheduler(learning_rate=hp.learning_rate)
-    early_stopping = PatienceEarlyStopping(
-        patience=hp.early_stopping.patience,
-        min_delta=hp.early_stopping.min_delta,
-    )
+    if hp.early_stopping.enabled:
+        early_stopping = PatienceEarlyStopping(
+            patience=hp.early_stopping.patience,
+            min_delta=hp.early_stopping.min_delta,
+        )
+    else:
+        early_stopping = NoEarlyStopping()
     batch_provider = InMemoryDatasetBatchProvider(
         device=ctx.device,
         training_buffer=payload.train_buffer,

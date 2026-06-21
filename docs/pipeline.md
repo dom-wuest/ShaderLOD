@@ -129,7 +129,7 @@ defaults during each trial.
 | `grad_scale`                | float   | `128.0`               | |
 | `batch_size`                | int     | `4096`                | |
 | `max_iterations`            | int     | `3_000_000`           | |
-| `early_stopping`            | object  | `{18, 1e-7}`          | `patience`, `min_delta` |
+| `early_stopping`            | object  | `{true, 18, 1e-7}`    | `enabled` (default `true`), `patience`, `min_delta`. Set `enabled: false` to disable early stopping and train to `max_iterations` |
 | `loss`                      | string  | `"L2Relative"`        | Slang loss name. Valid: `L1`, `L1Relative`, `MAPE`, `SMAPE`, `L2`, `L2Relative` |
 | `shuffle_training_samples`  | bool    | `true`                | Shuffle sample order each epoch |
 
