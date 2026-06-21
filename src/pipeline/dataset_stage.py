@@ -70,6 +70,20 @@ def _np_dtype_for(buffer_dtype: spy.DataType) -> np.dtype:
     return np.dtype(np.float16 if buffer_dtype == spy.DataType.float16 else np.float32)
 
 
+def _filter_invalid_rows(arr: np.ndarray) -> tuple[np.ndarray, int]:
+    """Drop rows containing any non-finite value (NaN, +Inf, -Inf).
+
+    Returns the cleaned array and the number of rows that were dropped.
+    """
+    if arr.size == 0:
+        return arr, 0
+    valid_mask = np.isfinite(arr).all(axis=1)
+    n_invalid = int((~valid_mask).sum())
+    if n_invalid == 0:
+        return arr, 0
+    return arr[valid_mask], n_invalid
+
+
 def _allocate_buffers(
     device: spy.Device,
     *,
@@ -97,6 +111,7 @@ def _write_stats(
     target: FunctionInfo,
     collected_fresh: bool,
     collection_duration_s: float,
+    filtering: dict[str, int],
     extra: dict[str, Any],
 ) -> Path:
     stats = {
@@ -109,6 +124,7 @@ def _write_stats(
         "target_signature": target.signature(),
         "collected_fresh": bool(collected_fresh),
         "collection_duration_s": float(collection_duration_s),
+        "filtering": filtering,
         "train": {
             "min": train.min(axis=0).tolist(),
             "mean": train.mean(axis=0).tolist(),
@@ -323,6 +339,7 @@ def prepare_dataset(
                 "Config has neither 'dataset' nor 'dataset_path' — "
                 "cannot supply training data."
             )
+        buffer_dtype = _resolve_buffer_dtype(pipeline_config.dataset.buffer_dtype)
         (
             train_buffer,
             validation_buffer,
@@ -341,6 +358,48 @@ def prepare_dataset(
         )
         collected_fresh = True
 
+    # Drop rows containing NaN/Inf so downstream stages and stats see only finite
+    # numbers. Filtering both arrays and the GPU buffers keeps every consumer clean
+    # (MLP reads the buffers; PySR/LUT read the numpy arrays).
+    train_before = int(train_array.shape[0])
+    val_before = int(validation_array.shape[0])
+    train_array, n_train_invalid = _filter_invalid_rows(train_array)
+    validation_array, n_val_invalid = _filter_invalid_rows(validation_array)
+
+    if train_array.shape[0] == 0 or validation_array.shape[0] == 0:
+        raise PipelineError(
+            "All dataset rows in a split were invalid (NaN/Inf): "
+            f"train {train_before}->{train_array.shape[0]}, "
+            f"validation {val_before}->{validation_array.shape[0]}. Aborting run."
+        )
+
+    if n_train_invalid or n_val_invalid:
+        logger.warn(
+            f"Filtered invalid (NaN/Inf) dataset rows: "
+            f"train {n_train_invalid:,}/{train_before:,}, "
+            f"validation {n_val_invalid:,}/{val_before:,} dropped.",
+            category=LogCategory.DATASET,
+        )
+        # Reallocate to the filtered size: TrainingSampleBuffer is fixed-size and
+        # copy_from_numpy requires an exact (num_elems, elem_size) shape.
+        np_dtype = _np_dtype_for(buffer_dtype)
+        train_buffer, validation_buffer = _allocate_buffers(
+            device,
+            dtype=buffer_dtype,
+            elem_size=elem_size,
+            train_count=train_array.shape[0],
+            validation_count=validation_array.shape[0],
+        )
+        train_buffer.copy_from_numpy(train_array.astype(np_dtype, copy=False))
+        validation_buffer.copy_from_numpy(validation_array.astype(np_dtype, copy=False))
+
+    filtering = {
+        "train_samples_before": train_before,
+        "train_invalid_rows": n_train_invalid,
+        "validation_samples_before": val_before,
+        "validation_invalid_rows": n_val_invalid,
+    }
+
     # Persist locally so future runs can reuse via dataset_path.
     npz_out = paths.dataset / "dataset.npz"
     np.savez_compressed(npz_out, train=train_array, validation=validation_array)
@@ -353,6 +412,7 @@ def prepare_dataset(
         target=target,
         collected_fresh=collected_fresh,
         collection_duration_s=duration_s,
+        filtering=filtering,
         extra=extra,
     )
 
