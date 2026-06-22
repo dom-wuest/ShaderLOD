@@ -47,7 +47,7 @@ TRUE_PARAMS = np.array([-2.0, 0.25, 0.0, 0.25], dtype=np.float32)
 
 # ── Training hyperparameters ──────────────────────────────────────────────────
 
-WIDTH, HEIGHT = 256, 256
+WIDTH, HEIGHT = 512, 512
 MAX_STEPS = 15_000
 LR = 0.0005
 GRAD_SCALE = 64.0  # loss scaling for fp16 numerical stability
@@ -328,6 +328,17 @@ def main() -> None:
         plt.savefig(output_dir / "loss.png")
         plt.close()
         print("  → loss.png")
+
+    # Loss csv
+    if loss_history:
+        import csv
+
+        csv_path = output_dir / "loss_history.csv"
+        with open(csv_path, "w", newline="") as csvfile:
+            writer = csv.writer(csvfile)
+            writer.writerow(["step", "mse"])
+            writer.writerows(loss_history)
+        print(f"  → {csv_path.name}")
 
     print(f"\nAll outputs in: {output_dir}")
 

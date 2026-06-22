@@ -1,0 +1,16 @@
+{
+  "name": "Xds3zN MLP",
+  "experiment": "viewdriven",
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "grid",
+    "trials": 4,
+    "parameters": [
+      { "name": "learning_rate", "type": "float", "choices": [1e-4, 1e-3, 1e-2, 1e-1] }
+    ],
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "neg_error" }
+    }
+  }
+}
