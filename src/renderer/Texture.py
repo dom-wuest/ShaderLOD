@@ -33,8 +33,8 @@ class TextureSamplerConfig:
     @property
     def use_mipmaps(self) -> bool:
         # WARNING: this might be broken in slangpy for some reason
-        # return self.filter.lower() == "mipmap"
-        return False
+        return self.filter.lower() == "mipmap"
+        # return False
 
     def to_slangpy_sampler(self, device: spy.Device) -> spy.Sampler:
         """Create a slangpy sampler from this configuration."""
@@ -182,22 +182,24 @@ class TextureCubemap:
             format=textures[0].format,
             width=face_size,
             height=face_size,
+            mip_count=textures[0].mip_count,
             usage=spy.TextureUsage.shader_resource,
             label="cubemap_texture",
         )
 
         command_encoder = self.device.create_command_encoder()
         for i in range(6):
-            command_encoder.copy_texture(
-                dst=cubemap,
-                dst_layer=i,
-                dst_mip=0,
-                dst_offset=[0, 0, 0],
-                src=textures[i],
-                src_layer=0,
-                src_mip=0,
-                src_offset=[0, 0, 0],
-            )
+            for mip_level in range(textures[i].mip_count):
+                command_encoder.copy_texture(
+                    dst=cubemap,
+                    dst_layer=i,
+                    dst_mip=mip_level,
+                    dst_offset=[0, 0, 0],
+                    src=textures[i],
+                    src_layer=0,
+                    src_mip=mip_level,
+                    src_offset=[0, 0, 0],
+                )
         self.device.submit_command_buffer(command_encoder.finish())
         self.device.wait_for_idle()
 

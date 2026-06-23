@@ -33,8 +33,9 @@ float4 fragment_main(VertexOutput input) : SV_TARGET {
     float2 tiledUv = uv * float2(16.0, 9.0) - float2(7.5, 4.0);
 
     float3 base = iChannel0.Sample(_iChannel0_sampler, tiledUv).rgb;
-    float3 mipCoarse = iChannel0.SampleBias(_iChannel0_sampler, tiledUv, 4.0).rgb;
-    float3 mipFine = iChannel0.SampleBias(_iChannel0_sampler, tiledUv, -2.0).rgb;
+    float3 mipCoarse = iChannel0.SampleLevel(_iChannel0_sampler, tiledUv, 0.0).rgb;
+    float3 mipFine = iChannel0.SampleLevel(_iChannel0_sampler, tiledUv, 4.0).rgb;
+    
 
     float3 color = base;
     if (uv.y < 0.33) {
