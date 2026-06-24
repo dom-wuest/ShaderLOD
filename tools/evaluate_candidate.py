@@ -1,0 +1,365 @@
+"""Re-evaluate a single trained candidate (MLP / LUT / SR) after the fact.
+
+The optimization pipeline evaluates each candidate once, inside its trial, via
+:func:`pipeline.evaluation_stage.run_evaluation`. This tool replays that exact
+evaluation on an already-trained candidate so you can:
+
+  * check generalization by evaluating on a *different* trajectory
+    (``--trajectory``),
+  * re-measure after a manual edit to a candidate's SR shader, or with swapped
+    weights / LUT (``--inference-shader`` / ``--weights`` / ``--lut``),
+  * re-measure with a different eval config (``--metric``,
+    ``--correctness-resolution``, ``--warmup-per-step``, ``--measurement-frames``).
+
+By default it loads the run's reference shader, the candidate's persisted
+inference shader + artifacts, the run's evaluation trajectory, and the run's
+evaluation config, then writes a fresh ``eval_report.json`` (plus reference /
+inference / error-map images) to ``<run-dir>/analysis/<trial-id>/``. The original
+run directory is never mutated.
+
+It reuses the replay stack: :func:`visualization.run_context.load_run_render_context`
+resolves backend / trial dir / shader paths, and
+:func:`visualization.surrogates.load_surrogate` builds the per-backend
+``attach_inference`` closure that ``run_evaluation`` needs.
+
+W&B is run in ``disabled`` mode — ``run_evaluation`` requires a non-None run, but
+nothing is uploaded. All numbers land in ``eval_report.json``.
+
+Usage:
+    uv run tools/evaluate_candidate.py RUN_DIR TRIAL_ID [options]
+
+Examples:
+    uv run tools/evaluate_candidate.py output/runs/AbC_..._922d trial_pysr_0000
+    uv run tools/evaluate_candidate.py output/runs/AbC_..._569f 69vctc41 \
+        --trajectory output/runs/OtherRun/trajectory.json
+    uv run tools/evaluate_candidate.py output/runs/AbC_..._922d trial_pysr_0000 \
+        --inference-shader /tmp/my_edited_candidate.slang
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+import wandb  # noqa: E402
+
+from adapter.BufferLUTAttachment import BufferLUTAttachment  # noqa: E402
+from adapter.NeuralAttachment import NeuralAttachment  # noqa: E402
+from lut_buffer import FillableBufferLUT  # noqa: E402
+from pipeline.config import (  # noqa: E402
+    EvaluationConfig,
+    RenderConfig,
+    _build_evaluation,
+    _build_render,
+)
+from pipeline.evaluation_stage import run_evaluation  # noqa: E402
+from pipeline.runtime import build_device  # noqa: E402
+from renderer.Renderer import FragmentRenderer  # noqa: E402
+from rtxns.NeuralModules import InferenceModule  # noqa: E402
+from training_loop.trajectory import EvaluationTrajectory  # noqa: E402
+from visualization.run_context import load_run_render_context  # noqa: E402
+from visualization.surrogates import load_surrogate  # noqa: E402
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Re-evaluate a single trained candidate against the reference.",
+    )
+    p.add_argument("run_dir", type=Path, help="Path to the run directory.")
+    p.add_argument(
+        "trial_id",
+        type=str,
+        help="Trial id as named under sweep/trials/ (e.g. '69vctc41', "
+        "'trial_pysr_0000').",
+    )
+    p.add_argument(
+        "--trajectory",
+        type=Path,
+        default=None,
+        help="Alternate trajectory.json ({'uniforms': [...]}). "
+        "Default: the run's own trajectory.json.",
+    )
+    p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output directory. Default: <run-dir>/analysis/<trial-id>.",
+    )
+    # Evaluation-config overrides (default: the run's resolved evaluation config).
+    p.add_argument(
+        "--metric",
+        choices=["mse_gpu", "mse_cpu", "flip_gpu", "flip_cpu"],
+        default=None,
+    )
+    p.add_argument(
+        "--correctness-resolution",
+        type=int,
+        nargs=2,
+        metavar=("W", "H"),
+        default=None,
+    )
+    p.add_argument("--warmup-per-step", type=int, default=None)
+    p.add_argument("--measurement-frames", type=int, default=None)
+    p.add_argument("--image-trajectory-point", type=float, default=None)
+    p.add_argument(
+        "--no-save-images",
+        action="store_true",
+        help="Skip writing reference/inference images.",
+    )
+    # Shader / artifact overrides (for manual edits and what-if analysis).
+    p.add_argument(
+        "--inference-shader",
+        type=Path,
+        default=None,
+        help="Hand-edited candidate .slang to evaluate (any backend).",
+    )
+    p.add_argument(
+        "--reference-shader",
+        type=Path,
+        default=None,
+        help="Override the reference shader (default: run's canonical shader).",
+    )
+    p.add_argument(
+        "--weights",
+        type=Path,
+        default=None,
+        help="Alternate MLP weights.json to attach.",
+    )
+    p.add_argument(
+        "--lut",
+        type=Path,
+        default=None,
+        help="Alternate LUT lut.npz to attach.",
+    )
+    # Performance render-size override (default: the run's render config).
+    p.add_argument("--render-width", type=int, default=None)
+    p.add_argument("--render-height", type=int, default=None)
+    return p.parse_args(argv)
+
+
+def _load_trajectory(path: Path) -> EvaluationTrajectory:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    uniforms = payload.get("uniforms")
+    if not isinstance(uniforms, list) or not uniforms:
+        raise ValueError(f"Trajectory file {path} has no non-empty 'uniforms' list.")
+    return EvaluationTrajectory(uniforms=[dict(u) for u in uniforms])
+
+
+def _read_lut_sampling(trial_dir: Path) -> str:
+    hparams_path = trial_dir / "hparams.json"
+    if hparams_path.is_file():
+        hparams = json.loads(hparams_path.read_text(encoding="utf-8"))
+        return str(hparams.get("sampling", "linear")).strip().lower()
+    return "linear"
+
+
+def _build_attach_inference(
+    *,
+    backend: str,
+    device: Any,
+    trial_dir: Path,
+    weights_override: Path | None,
+    lut_override: Path | None,
+) -> Callable[[FragmentRenderer], None]:
+    """Build the per-backend ``attach_inference`` closure.
+
+    Mirrors :mod:`visualization.surrogates`; the explicit ``--weights`` / ``--lut``
+    overrides load the artifact from an arbitrary path instead of the trial dir.
+    """
+    if weights_override is not None:
+        module_dict = json.loads(weights_override.read_text(encoding="utf-8"))
+        inference_module = InferenceModule(device, module_dict)
+
+        def _attach_mlp(renderer: FragmentRenderer) -> None:
+            renderer.attach(NeuralAttachment(inference_module, buffer_name="weights"))
+
+        return _attach_mlp
+
+    if lut_override is not None:
+        fillable, mapping = FillableBufferLUT.load(device, lut_override)
+        if mapping is None:
+            raise ValueError(
+                f"LUT artifact {lut_override} is missing the persisted Mapping."
+            )
+        linear = _read_lut_sampling(trial_dir) == "linear"
+        ro_lut = fillable.to_lerp_buffer_lut() if linear else fillable.to_buffer_lut()
+
+        def _attach_lut(renderer: FragmentRenderer) -> None:
+            renderer.attach(BufferLUTAttachment(ro_lut, mapping))
+
+        return _attach_lut
+
+    # No artifact override: defer to the registered loader for this backend.
+    surrogate = load_surrogate(backend, device=device, trial_dir=trial_dir)
+    return surrogate.attach
+
+
+def _apply_eval_overrides(
+    eval_config: EvaluationConfig, args: argparse.Namespace
+) -> EvaluationConfig:
+    changes: dict[str, Any] = {}
+    if args.metric is not None:
+        changes["metric"] = args.metric
+    if args.correctness_resolution is not None:
+        w, h = args.correctness_resolution
+        changes["correctness_resolution"] = (int(w), int(h))
+    if args.warmup_per_step is not None:
+        changes["warmup_per_step"] = int(args.warmup_per_step)
+    if args.measurement_frames is not None:
+        changes["measurement_frames"] = int(args.measurement_frames)
+    if args.image_trajectory_point is not None:
+        changes["image_trajectory_point"] = float(args.image_trajectory_point)
+    if args.no_save_images:
+        changes["save_reference_image"] = False
+        changes["save_inference_image"] = False
+    return dataclasses.replace(eval_config, **changes)
+
+
+def _print_comparison(
+    original_path: Path, new_report: dict[str, Any], *, eval_target_changed: bool
+) -> None:
+    if not original_path.is_file():
+        print(f"\n(no original eval_report.json at {original_path} to compare against)")
+        return
+    orig = json.loads(original_path.read_text(encoding="utf-8"))
+
+    def _fmt(v: Any) -> str:
+        return f"{v:.6g}" if isinstance(v, (int, float)) else str(v)
+
+    fields = [
+        "metric_name",
+        "error_mean",
+        "error_std",
+        "reference_time_ms_mean",
+        "inference_time_ms_mean",
+        "speedup_ratio",
+    ]
+    print("\n  field                      original          re-eval")
+    print("  " + "-" * 56)
+    for f in fields:
+        print(f"  {f:<24} {_fmt(orig.get(f)):>14}   {_fmt(new_report.get(f)):>14}")
+
+    if eval_target_changed:
+        print(
+            "\n  NOTE: the evaluation target changed (trajectory / metric / "
+            "correctness\n        resolution / reference). The 'original' column "
+            "is not a\n        like-for-like baseline."
+        )
+        return
+    oe, ne = orig.get("error_mean"), new_report.get("error_mean")
+    if isinstance(oe, (int, float)) and isinstance(ne, (int, float)) and oe != 0:
+        print(f"\n  error_mean relative delta: {(ne - oe) / abs(oe):+.3%}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    run_dir: Path = args.run_dir
+    if not run_dir.is_dir():
+        print(f"ERROR: run dir not found: {run_dir}", file=sys.stderr)
+        return 2
+
+    # Resolve backend / trial dir / shader paths via the replay stack. We ignore
+    # its render-size and trajectory outputs (they normalize to the correctness
+    # resolution); for faithful parity we take render/eval from resolved_config
+    # and the trajectory verbatim from disk.
+    ctx = load_run_render_context(run_dir, trial_id=args.trial_id)
+
+    resolved_config = json.loads(
+        (run_dir / "resolved_config.json").read_text(encoding="utf-8")
+    )
+    render: RenderConfig = _build_render(resolved_config.get("render", {}))
+    if args.render_width is not None:
+        render = dataclasses.replace(render, width=int(args.render_width))
+    if args.render_height is not None:
+        render = dataclasses.replace(render, height=int(args.render_height))
+
+    eval_config = _apply_eval_overrides(
+        _build_evaluation(resolved_config.get("evaluation", {})), args
+    )
+
+    trajectory_path = args.trajectory or (run_dir / "trajectory.json")
+    if not trajectory_path.is_file():
+        print(f"ERROR: trajectory file not found: {trajectory_path}", file=sys.stderr)
+        return 2
+    trajectory = _load_trajectory(trajectory_path)
+
+    canonical = args.reference_shader or ctx.canonical_shader_path
+    inference = args.inference_shader or ctx.inference_shader_path
+    for label, path in (("reference", canonical), ("inference", inference)):
+        if not Path(path).is_file():
+            print(f"ERROR: {label} shader not found: {path}", file=sys.stderr)
+            return 2
+
+    output_dir = args.output or (run_dir / "analysis" / ctx.trial_id)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    device = build_device(include_paths=[ctx.shader_dir])
+
+    attach_inference = _build_attach_inference(
+        backend=ctx.backend,
+        device=device,
+        trial_dir=ctx.trial_dir,
+        weights_override=args.weights,
+        lut_override=args.lut,
+    )
+
+    print(f"Re-evaluating {ctx.backend} candidate '{ctx.trial_id}'")
+    print(f"  reference : {canonical}")
+    print(f"  inference : {inference}")
+    print(f"  trajectory: {trajectory_path} ({len(trajectory)} steps)")
+    print(
+        f"  metric    : {eval_config.metric}  "
+        f"render={render.width}x{render.height}  "
+        f"corr_res={eval_config.correctness_resolution}  "
+        f"warmup={eval_config.warmup_per_step}  "
+        f"frames={eval_config.measurement_frames}"
+    )
+    print(f"  output    : {output_dir}")
+
+    run = wandb.init(mode="disabled", project="candidate-eval", reinit=True)
+    try:
+        result = run_evaluation(
+            device=device,
+            shader_config=ctx.shader_config,
+            canonical_shader_path=Path(canonical),
+            inference_shader_path=Path(inference),
+            render=render,
+            eval_config=eval_config,
+            trajectory=trajectory,
+            attach_inference=attach_inference,
+            output_dir=output_dir,
+            wandb_run=run,
+            eval_run_name=ctx.trial_id,
+        )
+    finally:
+        run.finish()
+
+    print(
+        f"\nDone. {result.metric_name}={result.error_mean:.6g}  "
+        f"speedup={result.speedup_ratio:.3f}x"
+    )
+    print(f"Wrote {output_dir / 'eval_report.json'}")
+    run_metric = _build_evaluation(resolved_config.get("evaluation", {})).metric
+    eval_target_changed = bool(
+        args.trajectory
+        or args.correctness_resolution
+        or args.reference_shader
+        or (args.metric is not None and args.metric != run_metric)
+    )
+    _print_comparison(
+        ctx.trial_dir / "eval_report.json",
+        dataclasses.asdict(result),
+        eval_target_changed=eval_target_changed,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
