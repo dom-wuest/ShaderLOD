@@ -1,0 +1,7 @@
+{
+  "name": "100M",
+  "experiment": "dataset",
+  "dataset": {
+    "train_samples": 1e8
+  }
+}
