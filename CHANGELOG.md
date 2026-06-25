@@ -1,5 +1,83 @@
 # Changelog
 
+## v0.4.0 (2026-06-25)
+
+### BREAKING CHANGE
+
+- The config now takes speedup_min, error_max and score_min constraints and resturns status succeeded, constraint_violated or error.
+- The config structure has been modified significantly by separating `model`, `hpo` and `logging`, also added typed parameters to support Ax.
+- Changed error metric terminology from "MSE" to a more generic "error" across pipeline and the dashboard.
+
+### Feat
+
+- add dataset size configuration files for varying sizes (1M, 10M, 100M) to evaluate MLP training
+- add evaluate_candidate script for re-evaluating trained candidates
+- add view-driven vs. function-level MLP comparison scripts and configurations
+- add option to disable MLP early stopping
+- add multi-run comparison video rendering functionality WIP
+- implement comparison image labeling and export functionality
+- add non-finite cell diagnostics in LUT
+- add max LUT upload size configuration and handling in B2 sync
+- select trials from pareto plot in run inspector
+- enhance multi-run comparison with per-run trial selection and error metrics
+- add PySR statistics tracking and overview in dashboard
+- add PySR profiling and duration tracking
+- Implement PySR backend and inference shader generation
+- add symbolic regression example and update dependencies
+- enhance Pareto visualization in dashboards to highlight pareto-optimal trials
+- add duration axis unit handling and improve duration breakdown figures in dashboard
+- add CPU profiling utility to track performance during trial generation, MLP training and evaluation
+- add constraint visualization, highlight pareto-optimal trials and makr constraint violations in dashboard
+- add GPU profiling utility and integrate into training and evaluation pipeline
+- add buffer reduction in ParallelReducer
+- add Ax optimizer for MOBO as alternative to WandB sweeps
+- add Ax dependency and MOBO samples
+- add FLIP visualization in dashboard and refactor error metric handling
+- add FLIP implementations for CPU and GPU
+- add support for EXR image format in framebuffer saving and loading
+- introduce experiment management and parent configs
+- add video rendering functionality to dashboard
+- update training batch handling to include epoch indices and batch offset
+- add compare view for run analysis
+- add Additive objective class with customizable weighting
+- add new objective 'speedup_only' and update Pareto figure visualization
+- replace old TextureLUT in pipeline with new buffer-based LUT
+- add buffer-based LUT implementation and sample
+- implement new objective system with neg_mse and refactor efficiency calculations
+- add download tool for shadertoys
+- add objective score visualization in dashboard
+- add support for 6D LUTs with corresponding shader and buffer updates
+- extended visualization dashboard with pareto plot, better layout, perf stats
+
+### Fix
+
+- fix mipmap sampling methods for 2D textures and Cubemaps
+- filtering for invalid rows (NaN, Inf) in dataset preparation
+- handle optimization completion in Ax backend and log appropriate messages
+- use correct trial names for Ax runs in video generation and add flip error to video options
+- exclude constraint-violated trials from best-so-far line calculation
+- minor bugfixes on run data loading to support PySR trials and update dashboard for PySR backend
+- update feasibility checks for outcome constraints in demo scripts
+- add W&B trial directory mapping for data loading on fixed or Ax runs
+- update sweep metric name for objective scoring
+- add missing objective functions configuration and improve pipeline error handling
+- adapt visualization for new HPO logs and config options
+- correct constant k in objective equation
+- export trial hparams.json if LUT trial execution fails
+- select best trial based on objective score in LUT and MLP stages and log the score for analysis
+- store correct wandb run id in dataset stats.json
+
+### Refactor
+
+- move shadertoy_browser to tools
+- split monolithic visualization dashboard into modules and reusable plotting and loading components
+- change constraint handling from regex to predefined error, speedup and score constraints and updated example configs
+
+### Perf
+
+- use GPU loss tracking and reductione in training loop to reduce CPU load and memory transfer of loss buffer
+- removed vector copy from rtxns::EncodeFrequencyN function
+
 ## v0.3.0 (2026-05-15)
 
 ### BREAKING CHANGE
