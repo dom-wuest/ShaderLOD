@@ -8,8 +8,13 @@ evaluation on an already-trained candidate so you can:
     (``--trajectory``),
   * re-measure after a manual edit to a candidate's SR shader, or with swapped
     weights / LUT (``--inference-shader`` / ``--weights`` / ``--lut``),
-  * re-measure with a different eval config (``--metric``,
-    ``--correctness-resolution``, ``--warmup-per-step``, ``--measurement-frames``).
+  * re-measure with a different eval config (``--metric``, ``--width`` /
+    ``--height``, ``--warmup-per-step``, ``--measurement-frames``).
+
+This tool collects no dataset, so it uses a single evaluation resolution for
+both timing and correctness (keeping render time and the error metric
+comparable). Override it with ``--width`` / ``--height``; the default is the
+run's own evaluation resolution.
 
 By default it loads the run's reference shader, the candidate's persisted
 inference shader + artifacts, the run's evaluation trajectory, and the run's
@@ -99,11 +104,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
     )
     p.add_argument(
-        "--correctness-resolution",
+        "--width",
         type=int,
-        nargs=2,
-        metavar=("W", "H"),
         default=None,
+        help="Evaluation resolution width (timing + correctness). "
+        "Default: the run's own evaluation resolution.",
+    )
+    p.add_argument(
+        "--height",
+        type=int,
+        default=None,
+        help="Evaluation resolution height (timing + correctness). "
+        "Default: the run's own evaluation resolution.",
     )
     p.add_argument("--warmup-per-step", type=int, default=None)
     p.add_argument("--measurement-frames", type=int, default=None)
@@ -138,9 +150,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Alternate LUT lut.npz to attach.",
     )
-    # Performance render-size override (default: the run's render config).
-    p.add_argument("--render-width", type=int, default=None)
-    p.add_argument("--render-height", type=int, default=None)
     return p.parse_args(argv)
 
 
@@ -207,9 +216,6 @@ def _apply_eval_overrides(
     changes: dict[str, Any] = {}
     if args.metric is not None:
         changes["metric"] = args.metric
-    if args.correctness_resolution is not None:
-        w, h = args.correctness_resolution
-        changes["correctness_resolution"] = (int(w), int(h))
     if args.warmup_per_step is not None:
         changes["warmup_per_step"] = int(args.warmup_per_step)
     if args.measurement_frames is not None:
@@ -249,8 +255,8 @@ def _print_comparison(
     if eval_target_changed:
         print(
             "\n  NOTE: the evaluation target changed (trajectory / metric / "
-            "correctness\n        resolution / reference). The 'original' column "
-            "is not a\n        like-for-like baseline."
+            "resolution\n        / reference). The 'original' column is not a"
+            "\n        like-for-like baseline."
         )
         return
     oe, ne = orig.get("error_mean"), new_report.get("error_mean")
@@ -266,22 +272,30 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     # Resolve backend / trial dir / shader paths via the replay stack. We ignore
-    # its render-size and trajectory outputs (they normalize to the correctness
-    # resolution); for faithful parity we take render/eval from resolved_config
-    # and the trajectory verbatim from disk.
+    # its render-size and trajectory outputs; for faithful parity we take
+    # render/eval from resolved_config and the trajectory verbatim from disk.
     ctx = load_run_render_context(run_dir, trial_id=args.trial_id)
 
     resolved_config = json.loads(
         (run_dir / "resolved_config.json").read_text(encoding="utf-8")
     )
-    render: RenderConfig = _build_render(resolved_config.get("render", {}))
-    if args.render_width is not None:
-        render = dataclasses.replace(render, width=int(args.render_width))
-    if args.render_height is not None:
-        render = dataclasses.replace(render, height=int(args.render_height))
+    # Single evaluation resolution for both timing and correctness (no dataset
+    # is collected here). Default to the run's own evaluation resolution
+    # (correctness_resolution if set, else the render size); --width/--height
+    # override it. We route the chosen size through ``render`` and clear
+    # correctness_resolution so run_evaluation evaluates at exactly this size.
+    cfg_render = _build_render(resolved_config.get("render", {}))
+    cfg_eval = _build_evaluation(resolved_config.get("evaluation", {}))
+    default_w, default_h = cfg_eval.correctness_resolution or (
+        cfg_render.width,
+        cfg_render.height,
+    )
+    eval_w = int(args.width) if args.width is not None else default_w
+    eval_h = int(args.height) if args.height is not None else default_h
+    render = RenderConfig(width=eval_w, height=eval_h)
 
-    eval_config = _apply_eval_overrides(
-        _build_evaluation(resolved_config.get("evaluation", {})), args
+    eval_config = dataclasses.replace(
+        _apply_eval_overrides(cfg_eval, args), correctness_resolution=None
     )
 
     trajectory_path = args.trajectory or (run_dir / "trajectory.json")
@@ -316,8 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  trajectory: {trajectory_path} ({len(trajectory)} steps)")
     print(
         f"  metric    : {eval_config.metric}  "
-        f"render={render.width}x{render.height}  "
-        f"corr_res={eval_config.correctness_resolution}  "
+        f"resolution={render.width}x{render.height} (timing+correctness)  "
         f"warmup={eval_config.warmup_per_step}  "
         f"frames={eval_config.measurement_frames}"
     )
@@ -346,10 +359,10 @@ def main(argv: list[str] | None = None) -> int:
         f"speedup={result.speedup_ratio:.3f}x"
     )
     print(f"Wrote {output_dir / 'eval_report.json'}")
-    run_metric = _build_evaluation(resolved_config.get("evaluation", {})).metric
+    run_metric = cfg_eval.metric
     eval_target_changed = bool(
         args.trajectory
-        or args.correctness_resolution
+        or (eval_w, eval_h) != (default_w, default_h)
         or args.reference_shader
         or (args.metric is not None and args.metric != run_metric)
     )

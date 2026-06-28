@@ -118,66 +118,51 @@ def run_evaluation(
     wandb_run: wandb.Run | None,
     eval_run_name: str,
 ) -> EvaluationResult:
-    """Render reference vs. inference, measure correctness then performance.
+    """Render reference vs. inference, measuring correctness and performance.
 
-    Two renderer pairs may be created when ``correctness_resolution`` differs
-    from ``render`` resolution.  The backend supplies ``attach_inference`` to
-    wire its model/resources onto every inference renderer.
+    Both metrics are measured at a single evaluation resolution so render time
+    and error are directly comparable: ``correctness_resolution`` when set,
+    otherwise the ``render`` resolution (which also drives dataset collection).
+    The backend supplies ``attach_inference`` to wire its model/resources onto
+    the inference renderer.
     """
     logger = log()
 
-    # Performance renderers — always at the configured render resolution.
-    perf_ref = create_renderer_from_config(
+    # Evaluation resolution: correctness_resolution overrides the render-size
+    # default. One renderer pair serves both correctness and performance so the
+    # error metric and render time are measured at the same resolution.
+    cr = eval_config.correctness_resolution
+    eval_w, eval_h = cr if cr is not None else (render.width, render.height)
+
+    ref = create_renderer_from_config(
         device=device,
         config=shader_config,
-        width=render.width,
-        height=render.height,
+        width=eval_w,
+        height=eval_h,
         slang_path_override=canonical_shader_path,
     )
-    perf_inf = create_renderer_from_config(
+    inf = create_renderer_from_config(
         device=device,
         config=shader_config,
-        width=render.width,
-        height=render.height,
+        width=eval_w,
+        height=eval_h,
         slang_path_override=inference_shader_path,
     )
-    attach_inference(perf_inf)
-
-    # Correctness renderers — separate pair only when resolution differs.
-    cr = eval_config.correctness_resolution
-    if cr is not None and cr != (render.width, render.height):
-        corr_ref = create_renderer_from_config(
-            device=device,
-            config=shader_config,
-            width=cr[0],
-            height=cr[1],
-            slang_path_override=canonical_shader_path,
-        )
-        corr_inf = create_renderer_from_config(
-            device=device,
-            config=shader_config,
-            width=cr[0],
-            height=cr[1],
-            slang_path_override=inference_shader_path,
-        )
-        attach_inference(corr_inf)
-    else:
-        corr_ref = perf_ref
-        corr_inf = perf_inf
+    attach_inference(inf)
 
     metric = _build_metric(eval_config.metric, device)
 
-    # Still images — rendered at correctness resolution from the configured point.
+    # Still images — rendered at the evaluation resolution from the configured point.
     # When the metric is FLIP we additionally save the per-pixel error map as EXR.
     still_idx = round(eval_config.image_trajectory_point * (len(trajectory) - 1))
     still_uniforms = trajectory[still_idx]
     is_flip = metric.name.startswith("flip")
 
     if eval_config.save_reference_image or eval_config.save_inference_image or is_flip:
-        ref_still = corr_ref.render(still_uniforms)
+        ref_still = ref.render(still_uniforms)
         if eval_config.save_reference_image:
             save_framebuffer_to_image(ref_still, str(output_dir / "reference.exr"))
-        inf_still = corr_inf.render(still_uniforms)
+        inf_still = inf.render(still_uniforms)
         if eval_config.save_inference_image:
             save_framebuffer_to_image(inf_still, str(output_dir / "inference.exr"))
         if is_flip:
@@ -206,10 +191,10 @@ def run_evaluation(
         )
 
     result = evaluate_renderer_pair(
-        correctness_reference_renderer=corr_ref,
-        correctness_inference_renderer=corr_inf,
-        performance_reference_renderer=perf_ref,
-        performance_inference_renderer=perf_inf,
+        correctness_reference_renderer=ref,
+        correctness_inference_renderer=inf,
+        performance_reference_renderer=ref,
+        performance_inference_renderer=inf,
         metric=metric,
         trajectory=trajectory,
         warmup_per_step=eval_config.warmup_per_step,

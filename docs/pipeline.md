@@ -89,6 +89,11 @@ A pipeline config is a single JSON object that combines six top-level sections:
 { "width": 256, "height": 256 }
 ```
 
+This resolution drives **dataset collection** and is the **default evaluation
+resolution** (timing + correctness). When `evaluation.correctness_resolution` is
+set it overrides the evaluation resolution; dataset collection always uses
+`render`.
+
 ### dataset
 
 | Key                       | Type    | Default     | Notes                                          |
@@ -343,7 +348,7 @@ sweep id (W&B mode) or the synthesised `ax-<run-id>` token (Ax mode);
 |---------------------------|----------|-------------|-------|
 | `trajectory`              | object   | linear time | Replay trajectory (see source). |
 | `metric`                  | string   | `"mse_gpu"` | `mse_gpu`, `mse_cpu`, `flip_gpu`, `flip_cpu`. |
-| `correctness_resolution`  | `[w, h]` | render res  | Higher-res renders for correctness measurement. |
+| `correctness_resolution`  | `[w, h]` | render res  | Overrides the evaluation resolution for **both** timing and correctness, so render time and error are measured at the same resolution. Unset → evaluate at `render` resolution. Dataset collection always uses `render`. |
 | `image_trajectory_point`  | float    | `0.0`       | `[0,1]` → still-image frame index. |
 | `save_reference_image`    | bool     | `true`      | Save `reference.exr` per trial. |
 | `save_inference_image`    | bool     | `true`      | Save `inference.exr` per trial. |
