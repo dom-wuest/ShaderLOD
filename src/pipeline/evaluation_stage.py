@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import slangpy as spy
 import wandb
@@ -99,6 +99,34 @@ def _save_flip_error_map(
     save_scalar_exr(scalar_map, path)
 
 
+def _retarget_trajectory_resolution(
+    trajectory: EvaluationTrajectory, width: int, height: int
+) -> EvaluationTrajectory:
+    """Copy *trajectory* with every ``iResolution`` forced to ``width × height``.
+
+    The renderer binds whatever ``iResolution`` the uniforms carry — it never
+    derives it from the framebuffer. The trajectory bakes ``iResolution`` once at
+    build time (from the ``render`` size), so rendering it into a differently
+    sized framebuffer (``correctness_resolution`` override, or an older run
+    replayed at a new resolution via ``evaluate_candidate``) leaves the shader
+    with a mismatched aspect ratio and stretches the output. Forcing
+    ``iResolution`` to the actual evaluation resolution keeps the two in sync.
+    The pixel-aspect/depth third component is preserved when present, else 1.0.
+    """
+    retargeted: list[dict[str, Any]] = []
+    for uniforms in trajectory.uniforms:
+        out = dict(uniforms)
+        prev = out.get("iResolution")
+        depth = (
+            float(prev[2])
+            if isinstance(prev, (tuple, list)) and len(prev) >= 3
+            else 1.0
+        )
+        out["iResolution"] = (float(width), float(height), depth)
+        retargeted.append(out)
+    return EvaluationTrajectory(uniforms=retargeted)
+
+
 def _save_eval_report(result: EvaluationResult, path: Path) -> None:
     payload = asdict(result)
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
@@ -133,6 +161,10 @@ def run_evaluation(
     # error metric and render time are measured at the same resolution.
     cr = eval_config.correctness_resolution
     eval_w, eval_h = cr if cr is not None else (render.width, render.height)
+
+    # Keep the shader's iResolution in lockstep with the framebuffer so output
+    # is never stretched (see _retarget_trajectory_resolution).
+    trajectory = _retarget_trajectory_resolution(trajectory, eval_w, eval_h)
 
     ref = create_renderer_from_config(
         device=device,
