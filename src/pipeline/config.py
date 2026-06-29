@@ -33,6 +33,22 @@ VALID_LOSS_NAMES: frozenset[str] = frozenset(
     ["L1", "L1Relative", "MAPE", "SMAPE", "L2", "L2Relative"]
 )
 
+# Keep in sync with ``_ACTIVATIONS`` in pipeline.mlp_stage, which maps these
+# names to the rtxns ``Activation`` classes in rtxns.NeuralModules.
+VALID_ACTIVATION_NAMES: frozenset[str] = frozenset(
+    [
+        "none",
+        "linear",
+        "exponential",
+        "shifted_exponential",
+        "relu",
+        "leaky_relu",
+        "sigmoid",
+        "swish",
+        "tanh",
+    ]
+)
+
 VALID_METRIC_NAMES: frozenset[str] = frozenset(
     ["mse_gpu", "mse_cpu", "flip_gpu", "flip_cpu"]
 )
@@ -369,13 +385,26 @@ def _validate_loss(name: str) -> str:
     return name
 
 
+def _validate_activation(name: str, field_name: str) -> str:
+    if name.lower() not in VALID_ACTIVATION_NAMES:
+        raise PipelineError(
+            f"Unknown {field_name} '{name}'. "
+            f"Valid values: {sorted(VALID_ACTIVATION_NAMES)}"
+        )
+    return name
+
+
 def _build_mlp_defaults(d: dict[str, Any]) -> MLPDefaults:
     return MLPDefaults(
         dtype=str(d.get("dtype", "float16")),
         hidden_layers=int(d.get("hidden_layers", 1)),
         hidden_width=int(d.get("hidden_width", 32)),
-        hidden_act=str(d.get("hidden_act", "leaky_relu")),
-        output_act=str(d.get("output_act", "none")),
+        hidden_act=_validate_activation(
+            str(d.get("hidden_act", "leaky_relu")), "model.mlp.hidden_act"
+        ),
+        output_act=_validate_activation(
+            str(d.get("output_act", "none")), "model.mlp.output_act"
+        ),
         frequency_encoding_freqs=int(d.get("frequency_encoding_freqs", 0)),
         learning_rate=float(d.get("learning_rate", 5e-4)),
         grad_scale=float(d.get("grad_scale", 128.0)),

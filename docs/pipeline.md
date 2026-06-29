@@ -128,7 +128,7 @@ defaults during each trial.
 | `dtype`                     | string  | `"float16"`           | Currently only `float16` is fully supported by `train_model` |
 | `hidden_layers`             | int     | `1`                   | |
 | `hidden_width`              | int     | `32`                  | |
-| `hidden_act` / `output_act` | string  | `leaky_relu` / `none` | `none`, `linear`, `relu`, `leaky_relu`, `sigmoid`, `tanh` |
+| `hidden_act` / `output_act` | string  | `leaky_relu` / `none` | One of `none`, `linear`, `exponential`, `shifted_exponential`, `relu`, `leaky_relu`, `sigmoid`, `swish`, `tanh` (see [activations](#activations)). Validated at config load. |
 | `frequency_encoding_freqs`  | int     | `0`                   | `0` disables the encoding |
 | `learning_rate`             | float   | `5e-4`                | |
 | `grad_scale`                | float   | `128.0`               | |
@@ -137,6 +137,29 @@ defaults during each trial.
 | `early_stopping`            | object  | `{true, 18, 1e-7}`    | `enabled` (default `true`), `patience`, `min_delta`. Set `enabled: false` to disable early stopping and train to `max_iterations` |
 | `loss`                      | string  | `"L2Relative"`        | Slang loss name. Valid: `L1`, `L1Relative`, `MAPE`, `SMAPE`, `L2`, `L2Relative` |
 | `shuffle_training_samples`  | bool    | `true`                | Shuffle sample order each epoch |
+
+##### Activations
+
+`hidden_act` (applied to every intermediate layer output) and `output_act`
+(applied to the final output) accept any of the following names. Each maps to
+the matching `rtxns::mlp::*Act` activation in `src/rtxns/NeuralModules.py`.
+Unknown names are rejected at config load.
+
+| Name                  | rtxns activation        | Notes |
+|-----------------------|-------------------------|-------|
+| `none`                | `NoneAct`               | Identity — no activation. |
+| `linear`              | `LinearAct`             | Identity scaled by a constant (defaults to `1`). |
+| `exponential`         | `ExponentialAct`        | `exp(x)`. |
+| `shifted_exponential` | `ShiftedExponentialAct` | `exp(x) − 1`-style shifted exponential. |
+| `relu`                | `ReLUAct`               | `max(0, x)`. |
+| `leaky_relu`          | `LeakyReLUAct`          | Leaky ReLU (negative slope defaults to `0.01`). |
+| `sigmoid`             | `SigmoidAct`            | Logistic sigmoid, output in `(0, 1)`. |
+| `swish`               | `SwishAct`              | `x · sigmoid(x)`. |
+| `tanh`                | `TanhAct`               | Hyperbolic tangent, output in `(−1, 1)`. |
+
+A common pattern is a non-linear `hidden_act` (e.g. `leaky_relu`) with
+`output_act: "none"` for unbounded regression, or `sigmoid` / `tanh` when the
+target is bounded.
 
 #### model.lut
 

@@ -26,6 +26,7 @@ from renderer.Renderer import FragmentRenderer
 from rtxns.NeuralModules import (
     Activation,
     CoopVecModule,
+    ExponentialAct,
     FrequencyEncoding,
     InferenceModule,
     LeakyReLUAct,
@@ -33,7 +34,9 @@ from rtxns.NeuralModules import (
     ModuleChain,
     NoneAct,
     ReLUAct,
+    ShiftedExponentialAct,
     SigmoidAct,
+    SwishAct,
     TanhAct,
     TrainableMLP,
 )
@@ -66,9 +69,12 @@ from .surrogate import ModelContext
 _ACTIVATIONS: dict[str, type[Activation]] = {
     "none": NoneAct,
     "linear": LinearAct,
+    "exponential": ExponentialAct,
+    "shifted_exponential": ShiftedExponentialAct,
     "relu": ReLUAct,
     "leaky_relu": LeakyReLUAct,
     "sigmoid": SigmoidAct,
+    "swish": SwishAct,
     "tanh": TanhAct,
 }
 
