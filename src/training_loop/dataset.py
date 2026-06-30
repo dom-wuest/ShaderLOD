@@ -36,6 +36,10 @@ class DatasetCollectionConfig:
     max_collection_renders: int = 10_000
     log_dataset_artifact: bool = True
     dataset_artifact_name: str = "training-dataset"
+    # Per-sample acceptance probability applied in the collection shader.
+    # 1.0 accepts everything; lower values reject samples so more frames render
+    # to fill the buffer. Seeded with random_seed for reproducibility.
+    acceptance_probability: float = 1.0
 
 
 @dataclass
@@ -179,6 +183,8 @@ def collect_dataset(
     attachment = AtomicTrainingSampleBufferAttachment(
         collector_buffer,
         name_prefix=config.buffer_name_prefix,
+        acceptance_probability=config.acceptance_probability,
+        seed=config.random_seed,
     )
 
     uniforms_used: list[dict[str, Any]] = []

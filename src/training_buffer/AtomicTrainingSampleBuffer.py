@@ -125,15 +125,24 @@ class AtomicTrainingSampleBufferAttachment(RenderAttachment):
     - `tb_data`
     - `tb_counter`
     - `tb_maxEntries`
+
+    Optional fields (bound only when the shader declares them) drive the
+    per-sample acceptance gate emitted by the data-collection shader generator:
+    - `tb_acceptanceProbability`
+    - `tb_seed`
     """
 
     def __init__(
         self,
         training_buffer: AtomicTrainingSampleBuffer,
         name_prefix: str = "tb",
+        acceptance_probability: float = 1.0,
+        seed: int = 0,
     ):
         self.training_buffer = training_buffer
         self.name_prefix = name_prefix
+        self.acceptance_probability = acceptance_probability
+        self.seed = seed
 
     def attach(self, cursor: spy.ShaderCursor) -> None:
         """Attach the collector buffer to the target shader cursor.
@@ -158,3 +167,13 @@ class AtomicTrainingSampleBufferAttachment(RenderAttachment):
         cursor[data_name] = self.training_buffer.data
         cursor[counter_name] = self.training_buffer.counter
         cursor[max_entries_name] = self.training_buffer.num_elems
+
+        # Optional acceptance-gate uniforms — only present in collection shaders
+        # generated with the acceptance-probability feature. Guard with
+        # has_field so older shaders / other consumers of this attachment work.
+        acceptance_name = f"{self.name_prefix}_acceptanceProbability"
+        seed_name = f"{self.name_prefix}_seed"
+        if cursor.has_field(acceptance_name):
+            cursor[acceptance_name] = float(self.acceptance_probability)
+        if cursor.has_field(seed_name):
+            cursor[seed_name] = np.uint32(self.seed & 0xFFFFFFFF)

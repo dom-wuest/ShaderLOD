@@ -239,6 +239,7 @@ def _collect_fresh_dataset(
         buffer_name_prefix="tb",
         random_seed=dataset_config.random_seed,
         max_collection_renders=dataset_config.max_collection_renders,
+        acceptance_probability=dataset_config.acceptance_probability,
         log_dataset_artifact=False,  # we save locally, not to W&B
     )
 
@@ -283,6 +284,7 @@ def _collect_fresh_dataset(
     extra = {
         "frames_rendered": int(collected.frames_rendered),
         "samples_per_frame_first_10": collected.samples_per_frame[:10],
+        "acceptance_probability": float(dataset_config.acceptance_probability),
         "wandb_run_id": wandb_run_id,
         "wandb_run_name": run_name,
     }

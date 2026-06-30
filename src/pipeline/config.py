@@ -81,6 +81,11 @@ class DatasetConfig:
     buffer_dtype: str = "float32"  # "float32" | "float16"
     random_seed: int = 12345
     time_interval: tuple[float, float] = (0.0, 0.0)
+    # Per-sample acceptance probability during collection. 1.0 accepts every
+    # candidate sample; lower values reject samples in the collection shader so
+    # more frames must render to fill a fixed-size buffer (isolates frame-count
+    # from dataset-size effects). Raise max_collection_renders accordingly.
+    acceptance_probability: float = 1.0
 
 
 @dataclass
@@ -342,6 +347,12 @@ def _build_dataset(d: dict[str, Any]) -> DatasetConfig:
         raise PipelineError(
             "dataset section must include 'train_samples' and 'validation_samples'"
         )
+    acceptance_probability = float(d.get("acceptance_probability", 1.0))
+    if not 0.0 < acceptance_probability <= 1.0:
+        raise PipelineError(
+            "dataset.acceptance_probability must be in (0, 1], got "
+            f"{acceptance_probability}"
+        )
     return DatasetConfig(
         train_samples=int(d["train_samples"]),
         validation_samples=int(d["validation_samples"]),
@@ -351,6 +362,7 @@ def _build_dataset(d: dict[str, Any]) -> DatasetConfig:
         time_interval=_coerce_interval(
             d.get("time_interval", [0.0, 0.0]), "dataset.time_interval"
         ),
+        acceptance_probability=acceptance_probability,
     )
 
 

@@ -102,11 +102,25 @@ set it overrides the evaluation resolution; dataset collection always uses
 | `validation_samples`      | int     | required    | Number of validation rows                      |
 | `max_collection_renders`  | int     | `10000`     | Frame budget for collection                    |
 | `buffer_dtype`            | string  | `"float32"` | `float32` is required by `train_model`         |
-| `random_seed`             | int     | `12345`     | Used for sampler + train/val split             |
+| `random_seed`             | int     | `12345`     | Used for sampler + train/val split + acceptance RNG |
 | `time_interval`           | `[f,f]` | `[0,0]`     | iTime sampling range during collection         |
+| `acceptance_probability`  | float   | `1.0`       | Per-sample accept probability in the collection shader. Must be in `(0, 1]`. |
 
 If `dataset_path` is set, the named `.npz` file is loaded instead of running
 collection.
+
+**Acceptance probability.** Each candidate sample produced during collection is
+appended to the buffer only with probability `acceptance_probability` (default
+`1.0` = accept everything). Lowering it to `p` means a fixed-size buffer needs
+roughly `1/p`× more rendered frames to fill — useful for isolating whether lower
+evaluation error comes from a larger *dataset* or simply from rendering more
+*frames* (broader coverage of the input/time space). The accept/reject decision
+uses a per-sample RNG seeded from the target function's input values, the frame
+index, and `random_seed`, so runs are reproducible.
+
+The render budget is **not** auto-scaled: when you lower `acceptance_probability`
+you must raise `max_collection_renders` accordingly (≈`1/p`×), otherwise
+collection aborts once the frame budget is exhausted before the buffer fills.
 
 ### model
 

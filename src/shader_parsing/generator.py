@@ -621,17 +621,26 @@ class ShaderVariantGenerator:
         else:
             body.append(f"    {orig_name}({param_names_str});")
 
-        # c) Append to buffer
-        # Inputs: 'in' params and '_in_<name>' snapshots of 'inout' params
-        append_components = (
-            func_info.expand_inputs_presaved() + func_info.expand_outputs()
-        )
+        # c) Acceptance-gated append to buffer.
+        # Inputs: 'in' params and '_in_<name>' snapshots of 'inout' params.
+        # Seed a per-sample RNG from the input-value bits combined with the frame
+        # index and a configurable seed, then append only with probability
+        # tb_acceptanceProbability. At 1.0 every sample is accepted (next_1d() is
+        # in [0, 1) and therefore always < 1.0), so default behaviour is unchanged.
+        input_components = func_info.expand_inputs_presaved()
+        append_components = input_components + func_info.expand_outputs()
         append_str = ", ".join(append_components)
+        body.append("    uint _seed = tb_seed ^ (uint(pc.iFrame) * 103643u);")
+        for comp in input_components:
+            body.append(f"    _seed = _seed * 1000000007u ^ asuint({comp});")
+        body.append("    var _rng = RNG(_seed);")
+        body.append("    if (_rng.next_1d() < tb_acceptanceProbability) {")
         body.append(
-            f"    var _tb = AtomicTrainingSampleBuffer<float, {n_total}>"
+            f"        var _tb = AtomicTrainingSampleBuffer<float, {n_total}>"
             f"(tb_data, tb_counter, tb_maxEntries);"
         )
-        body.append(f"    _tb.append({{ {append_str} }});")
+        body.append(f"        _tb.append({{ {append_str} }});")
+        body.append("    }")
 
         # d) Return (if non-void)
         if func_info.return_type != "void":
@@ -650,10 +659,13 @@ class ShaderVariantGenerator:
             "RWStructuredBuffer<float> tb_data;\n"
             "RWByteAddressBuffer tb_counter;\n"
             "uniform uint tb_maxEntries;\n"
+            "uniform float tb_acceptanceProbability;\n"
+            "uniform uint tb_seed;\n"
         )
 
         result = (
-            "import AtomicTrainingSampleBuffer;\n\n"
+            "import AtomicTrainingSampleBuffer;\n"
+            "import rng;\n\n"
             + source[:decl_start]
             + "\n\n"
             + renamed_func_text
