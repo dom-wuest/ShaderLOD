@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import sympy
 
 from common.Logger import LogCategory
 from shader_parsing.generator import ShaderVariantGenerator
@@ -82,6 +83,54 @@ class _Candidate:
 # ---------------------------------------------------------------------------
 
 
+# Operators whose faithful Slang transpilation needs a SymPy class that PySR's
+# default export does not produce, and/or a Julia inline definition:
+#   - min/max export to ``Piecewise`` by default; redirect to ``Min``/``Max`` so
+#     the transpiler emits Slang ``min``/``max``.
+#   - frac is not a native Julia op, so it needs both an inline definition and a
+#     SymPy mapping (PySR rejects custom operators without one).
+_PYSR_SYMPY_OVERRIDES: dict[str, Any] = {
+    "min": sympy.Min,
+    "max": sympy.Max,
+    "frac": sympy.frac,
+}
+_PYSR_INLINE_DEFS: dict[str, str] = {
+    "frac": "frac(x) = x - floor(x)",
+}
+
+
+def _prepare_pysr_operators(
+    binary_operators: list[str],
+    unary_operators: list[str],
+    user_extra_sympy_mappings: dict[str, Any] | None,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Expand friendly operator names into what ``PySRRegressor`` expects.
+
+    Returns ``(binary_ops, unary_ops, extra_sympy_mappings)``:
+
+    * ``unary_ops`` has any ``frac`` replaced by its Julia inline definition
+      (``frac(x) = x - floor(x)``); binary ops pass through unchanged.
+    * ``extra_sympy_mappings`` registers the SymPy overrides for every configured
+      operator in :data:`_PYSR_SYMPY_OVERRIDES` (so exported expressions use the
+      class the transpiler understands), with any user-supplied mappings merged
+      on top so the user always wins.
+
+    Pure and PySR-free so it is unit-testable without booting Julia.
+    """
+    configured = set(binary_operators) | set(unary_operators)
+
+    unary_ops = [_PYSR_INLINE_DEFS.get(op, op) for op in unary_operators]
+    binary_ops = [_PYSR_INLINE_DEFS.get(op, op) for op in binary_operators]
+
+    extra_sympy_mappings: dict[str, Any] = {
+        op: fn for op, fn in _PYSR_SYMPY_OVERRIDES.items() if op in configured
+    }
+    if user_extra_sympy_mappings:
+        extra_sympy_mappings.update(user_extra_sympy_mappings)
+
+    return binary_ops, unary_ops, extra_sympy_mappings
+
+
 def build_regressor(defaults: PySRDefaults, output_dir: Path) -> Any:
     """Construct a :class:`PySRRegressor` from the config defaults.
 
@@ -89,6 +138,17 @@ def build_regressor(defaults: PySRDefaults, output_dir: Path) -> Any:
     and refit with adjusted options.
     """
     from pysr import PySRRegressor  # local import: heavy (boots Julia)
+
+    # An escape-hatch extra_sympy_mappings may live in extra_options; pull it out
+    # so it merges with our operator overrides instead of clobbering them.
+    extra_options = dict(defaults.extra_options)
+    user_sympy_mappings = extra_options.pop("extra_sympy_mappings", None)
+
+    binary_ops, unary_ops, extra_sympy_mappings = _prepare_pysr_operators(
+        list(defaults.binary_operators),
+        list(defaults.unary_operators),
+        user_sympy_mappings,
+    )
 
     kwargs: dict[str, Any] = dict(
         niterations=defaults.niterations,
@@ -98,13 +158,15 @@ def build_regressor(defaults: PySRDefaults, output_dir: Path) -> Any:
         maxsize=defaults.maxsize,
         parsimony=defaults.parsimony,
         model_selection=defaults.model_selection,
-        binary_operators=list(defaults.binary_operators),
-        unary_operators=list(defaults.unary_operators),
+        binary_operators=binary_ops,
+        unary_operators=unary_ops,
         output_directory=str(output_dir),
         temp_equation_file=False,
         progress=False,
         verbosity=0,
     )
+    if extra_sympy_mappings:
+        kwargs["extra_sympy_mappings"] = extra_sympy_mappings
     if defaults.maxdepth is not None:
         kwargs["maxdepth"] = defaults.maxdepth
     if defaults.complexity_of_operators is not None:
@@ -115,7 +177,7 @@ def build_regressor(defaults: PySRDefaults, output_dir: Path) -> Any:
         kwargs["parallelism"] = defaults.parallelism
     if defaults.deterministic:
         kwargs["deterministic"] = True
-    kwargs.update(defaults.extra_options)
+    kwargs.update(extra_options)
     return PySRRegressor(**kwargs)
 
 
@@ -496,7 +558,9 @@ class PySRStage:
 
         # --- Evaluate each candidate as its own trial -----------------------
         generator = ShaderVariantGenerator()
-        allowed_funcs = set(defaults.unary_operators)
+        # Include binary op names (min/max/mod) so the transpiler's allowed-set
+        # check accepts them alongside the unary intrinsics.
+        allowed_funcs = set(defaults.unary_operators) | set(defaults.binary_operators)
         objective = (
             build_objective(
                 pipeline_cfg.hpo.objective.formula_name,

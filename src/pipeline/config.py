@@ -155,7 +155,9 @@ class PySRDefaults:
 
     A single ``pysr.fit`` yields a whole Pareto front of expressions; the stage
     evaluates each one as its own trial. Field defaults mirror PySR's own
-    defaults, except for a GPU-sensible operator vocabulary.
+    defaults, except for a GPU-sensible operator vocabulary. Operator strings must
+    be Slang-translatable (see ``shader_parsing.pysr_transpile``); ``frac`` is
+    auto-defined as ``x - floor(x)`` and wired up in ``pysr_stage.build_regressor``.
 
     ``multi_output_strategy`` selects how, for ``fan_out > 1``, per-output Pareto
     fronts are combined into evaluatable candidates: ``rank_align`` pairs the
@@ -175,9 +177,22 @@ class PySRDefaults:
     maxdepth: int | None = None
     parsimony: float = 0.0
     model_selection: str = "best"
-    binary_operators: list[str] = field(default_factory=lambda: ["+", "-", "*", "/"])
+    binary_operators: list[str] = field(
+        default_factory=lambda: ["+", "-", "*", "/", "min", "max", "pow", "mod"]
+    )
     unary_operators: list[str] = field(
-        default_factory=lambda: ["sin", "cos", "exp", "sqrt", "tanh", "abs", "log"]
+        default_factory=lambda: [
+            "sin",
+            "cos",
+            "exp",
+            "sqrt",
+            "tanh",
+            "abs",
+            "log",
+            "acos",
+            "tan",
+            "frac",
+        ]
     )
     complexity_of_operators: dict[str, int] | None = None
     random_state: int | None = None

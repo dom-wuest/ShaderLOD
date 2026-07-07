@@ -26,8 +26,19 @@ def _cfg(pysr: dict) -> dict:
 def test_defaults_match_pysr_stock_and_gpu_operators() -> None:
     d = PySRDefaults()
     assert d.niterations == 100
-    assert d.binary_operators == ["+", "-", "*", "/"]
-    assert d.unary_operators == ["sin", "cos", "exp", "sqrt", "tanh", "abs", "log"]
+    assert d.binary_operators == ["+", "-", "*", "/", "min", "max", "pow", "mod"]
+    assert d.unary_operators == [
+        "sin",
+        "cos",
+        "exp",
+        "sqrt",
+        "tanh",
+        "abs",
+        "log",
+        "acos",
+        "tan",
+        "frac",
+    ]
     assert d.multi_output_strategy == "rank_align"
     assert d.fit_subsample == 10_000
 

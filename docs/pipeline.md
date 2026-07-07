@@ -212,8 +212,24 @@ defaults pass straight through to `PySRRegressor`.
 | `maxdepth`                | int \| null     | `null`  | Optional max tree depth. |
 | `parsimony`               | float           | `0.0`   | Global pressure toward simpler expressions. |
 | `model_selection`         | string          | `"best"`| PySR's own knee pick. Only used for `best` strategy / when reported. |
-| `binary_operators`        | string[]        | `["+","-","*","/"]` | Allowed binary ops (must map to Slang). |
-| `unary_operators`         | string[]        | `["sin","cos","exp","sqrt","tanh","abs","log"]` | Allowed unary ops. `/`, `exp`, `sqrt`, `log` can yield Inf/NaN → high render error, not a crash. |
+| `binary_operators`        | string[]        | `["+","-","*","/","min","max","pow","mod"]` | Allowed binary ops (must map to Slang). |
+| `unary_operators`         | string[]        | `["sin","cos","exp","sqrt","tanh","abs","log","acos","tan","frac"]` | Allowed unary ops. `/`, `exp`, `sqrt`, `log`, `pow`, `acos` can yield Inf/NaN → high render error, not a crash. |
+
+**Supported operators.** Any operator listed here must be translatable to a Slang
+expression (see `src/shader_parsing/pysr_transpile.py`); an untranslatable
+operator makes that candidate a per-trial failure rather than aborting the run.
+Notes on the non-obvious ones:
+
+- `pow` is PySR's `^`; `pow(a, b)` is undefined for a negative base with a
+  non-integer exponent (→ NaN), same caveat as `sqrt`/`log`.
+- `mod` uses **floored** modulo matching SymPy/Julia (`a - b·floor(a/b)`), not
+  Slang's truncated `fmod`, so the rendered expression matches what PySR fit.
+- `min`/`max` emit nested Slang `min`/`max`; PySR's default `Piecewise` export is
+  redirected to `Min`/`Max` internally so it round-trips.
+- `acos` is undefined outside `[-1, 1]` (→ NaN, high render error, not a crash).
+- `frac` is not a native Julia operator: it is auto-defined as `frac(x) = x -
+  floor(x)` (Slang's `frac` intrinsic) and registered with the SymPy exporter, so
+  listing `"frac"` in `unary_operators` is all that's required.
 | `complexity_of_operators` | object \| null  | `null`  | Per-op complexity weights, e.g. `{"sin": 3}` — the hook for GPU-cost-aware search. |
 | `fit_subsample`           | int \| null     | `10000` | Randomly subsample the training set before fitting (SR doesn't need millions of points). `null` = use all. |
 | `multi_output_strategy`   | string          | `"rank_align"` | For `fan_out > 1`: `rank_align` (pair the k-th member of each output's front), `best` (each output's selected best → one candidate), `exhaustive` (reserved). |

@@ -25,6 +25,8 @@ Design notes
 
 from __future__ import annotations
 
+from functools import reduce
+
 import sympy
 from sympy.printing.c import C99CodePrinter
 
@@ -38,12 +40,21 @@ _FUNC_MAP: dict[str, str] = {
     "sin": "sin",
     "cos": "cos",
     "tan": "tan",
+    "acos": "acos",
     "exp": "exp",
     "log": "log",
     "sqrt": "sqrt",
     "tanh": "tanh",
     "Abs": "abs",
+    "frac": "frac",
 }
+
+
+def _require_allowed(name: str, allowed: set[str] | None) -> None:
+    if allowed is not None and name not in allowed:
+        raise UnsupportedExpressionError(
+            f"'{name}' is not in the allowed operator set {sorted(allowed)}"
+        )
 
 
 def _validate(expr: sympy.Expr, allowed: set[str] | None) -> None:
@@ -54,6 +65,15 @@ def _validate(expr: sympy.Expr, allowed: set[str] | None) -> None:
                 raise UnsupportedExpressionError(
                     f"'sqrt' is not in the allowed operator set {sorted(allowed)}"
                 )
+        # Min/Max are not sympy.Function subclasses; Mod is, but has no
+        # single-intrinsic _FUNC_MAP entry — handle all three explicitly before
+        # the generic Function branch so they resolve to their Slang printers.
+        elif isinstance(node, sympy.Min):
+            _require_allowed("min", allowed)
+        elif isinstance(node, sympy.Max):
+            _require_allowed("max", allowed)
+        elif isinstance(node, sympy.Mod):
+            _require_allowed("mod", allowed)
         elif isinstance(node, sympy.Function):
             name = type(node).__name__
             target = _FUNC_MAP.get(name)
@@ -83,6 +103,26 @@ class _SlangPrinter(C99CodePrinter):
 
     def _print_Abs(self, expr: sympy.Expr) -> str:
         return f"abs({self._print(expr.args[0])})"
+
+    def _print_frac(self, expr: sympy.Expr) -> str:
+        # Slang intrinsic frac(x) == x - floor(x), matching SymPy's frac.
+        return f"frac({self._print(expr.args[0])})"
+
+    def _print_Min(self, expr: sympy.Expr) -> str:
+        # Slang min() is binary; nest for the (rare) n-ary case.
+        args = [self._print(a) for a in expr.args]
+        return reduce(lambda a, b: f"min({a}, {b})", args)
+
+    def _print_Max(self, expr: sympy.Expr) -> str:
+        args = [self._print(a) for a in expr.args]
+        return reduce(lambda a, b: f"max({a}, {b})", args)
+
+    def _print_Mod(self, expr: sympy.Expr) -> str:
+        # Floored modulo matching SymPy's Mod (result takes the divisor's sign).
+        # Slang's fmod is truncated, so emit the explicit floor formula instead.
+        a = self._print(expr.args[0])
+        b = self._print(expr.args[1])
+        return f"(({a}) - ({b}) * floor(({a}) / ({b})))"
 
     def _print_Pow(self, expr: sympy.Pow) -> str:
         base, exp = expr.base, expr.exp

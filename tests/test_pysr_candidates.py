@@ -10,10 +10,49 @@ import pandas as pd
 import pytest
 
 from pipeline.errors import PipelineError
-from pipeline.pysr_stage import enumerate_candidates, extract_fronts
+from pipeline.pysr_stage import (
+    _prepare_pysr_operators,
+    enumerate_candidates,
+    extract_fronts,
+)
 
 
 x0 = sympy.symbols("x0")
+
+
+# ---------------------------------------------------------------------------
+# _prepare_pysr_operators (PySR-free operator wiring)
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_operators_frac_inline_def_and_sympy_mapping() -> None:
+    binary, unary, mappings = _prepare_pysr_operators(
+        ["+", "min", "max"], ["sin", "frac"], None
+    )
+    # frac becomes its Julia inline definition; others pass through.
+    assert unary == ["sin", "frac(x) = x - floor(x)"]
+    assert binary == ["+", "min", "max"]
+    # Only configured overrides are registered, mapped to the right SymPy class.
+    assert set(mappings) == {"min", "max", "frac"}
+    assert mappings["min"] is sympy.Min
+    assert mappings["max"] is sympy.Max
+    assert mappings["frac"] is sympy.frac
+
+
+def test_prepare_operators_no_overrides_when_not_configured() -> None:
+    binary, unary, mappings = _prepare_pysr_operators(["+", "-"], ["sin", "cos"], None)
+    assert unary == ["sin", "cos"]
+    assert binary == ["+", "-"]
+    assert mappings == {}
+
+
+def test_prepare_operators_user_mappings_win() -> None:
+    sentinel = object()
+    _, _, mappings = _prepare_pysr_operators(
+        ["min"], [], {"min": sentinel, "inv": sentinel}
+    )
+    assert mappings["min"] is sentinel  # user override beats the default Min
+    assert mappings["inv"] is sentinel  # extra user mappings are preserved
 
 
 def _front(rows: list[tuple]) -> pd.DataFrame:
