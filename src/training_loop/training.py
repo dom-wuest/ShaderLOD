@@ -235,6 +235,7 @@ def train_model(
     profiler: GpuProfiler,
     cpu_profiler: CpuProfiler | None = None,
     profile_log_per_epoch: bool = True,
+    on_epoch_end: Callable[[int], None] | None = None,
 ) -> TrainingLoopResult:
     """Train a `CoopVecModule` from pre-collected dataset buffers.
 
@@ -517,6 +518,13 @@ def train_model(
         with cpu_profiler.region("wandb_log", level=ProfileLevel.FINE):
             run.log(epoch_log)
         history.append(epoch_log)
+
+        # Optional per-epoch hook (e.g. weight checkpointing). When None this is
+        # a single truthiness check — no GPU readback and no I/O. The callback
+        # decides for itself whether the current epoch is a checkpoint epoch.
+        if on_epoch_end is not None:
+            with cpu_profiler.region("checkpoint", level=ProfileLevel.COARSE):
+                on_epoch_end(epoch)
 
         # Drain the CPU profiler and log it in a SEPARATE W&B call so CPU timing
         # never mixes into the training-metrics row. Regions recorded after this

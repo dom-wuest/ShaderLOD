@@ -340,6 +340,20 @@ class ProfilingConfig:
     cpu_level: str = "off"
 
 
+@dataclass
+class CheckpointConfig:
+    """Opt-in dump of intermediate MLP weights at log-spaced epochs.
+
+    Disabled by default — when disabled the training loop performs no GPU
+    readback and no disk I/O for checkpointing. When enabled, the model is
+    serialized and written to the trial directory at epochs ``ceil(base**k)``
+    for ``k = 0, 1, 2, …`` (deduped): ``base=2`` → 1, 2, 4, 8, 16, …
+    """
+
+    enabled: bool = False
+    base: float = 2.0
+
+
 # ---------------------------------------------------------------------------
 # Top-level container
 # ---------------------------------------------------------------------------
@@ -361,6 +375,7 @@ class PipelineConfig:
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     profiling: ProfilingConfig = field(default_factory=ProfilingConfig)
+    checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -795,6 +810,20 @@ def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
     )
 
 
+def _build_checkpoint(d: dict[str, Any]) -> CheckpointConfig:
+    if not isinstance(d, dict):
+        raise PipelineError("'checkpoint' must be an object when present")
+    base = float(d.get("base", 2.0))
+    if base <= 1.0:
+        raise PipelineError(
+            f"checkpoint.base must be > 1.0 (log-spaced schedule), got {base}"
+        )
+    return CheckpointConfig(
+        enabled=bool(d.get("enabled", False)),
+        base=base,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Top-level parse + load
 # ---------------------------------------------------------------------------
@@ -869,6 +898,8 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
     else:
         raise PipelineError("'profiling' must be an object when present")
 
+    checkpoint = _build_checkpoint(raw.get("checkpoint", {}))
+
     raw_name = raw.get("name")
     if raw_name is not None and not isinstance(raw_name, str):
         raise PipelineError("'name' must be a string when present")
@@ -892,6 +923,7 @@ def parse_config(raw: dict[str, Any], *, source: str = "<dict>") -> PipelineConf
         evaluation=_build_evaluation(raw.get("evaluation", {})),
         sync=sync,
         profiling=profiling,
+        checkpoint=checkpoint,
     )
 
     # Cross-section validation: some objectives bake in metric-specific math.

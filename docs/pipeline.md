@@ -63,7 +63,8 @@ A pipeline config is a single JSON object that combines six top-level sections:
   "hpo":              { ... },     // optimizer-agnostic hyperparameter search
   "logging":          { ... },     // W&B logging settings (logger only)
   "evaluation":       { ... },
-  "sync":             { ... }      // B2 upload (optional)
+  "sync":             { ... },     // B2 upload (optional)
+  "checkpoint":       { ... }      // intermediate MLP weight dumps (optional)
 }
 ```
 
@@ -82,6 +83,7 @@ A pipeline config is a single JSON object that combines six top-level sections:
 | `logging`            | object  | `{ "wandb": {...} }` | See [logging](#logging) |
 | `evaluation`         | object  | defaults | See [evaluation](#evaluation) |
 | `sync`               | object  | `{ "enabled": true, "upload_dataset": false }` | B2 upload toggle |
+| `checkpoint`         | object  | `{ "enabled": false }` | Opt-in intermediate MLP weight dumps — see [checkpoint](#checkpoint) |
 
 ### render
 
@@ -437,6 +439,32 @@ clock/thermal shift during a long sweep would bias speedups — use
 | `measurement_frames`    | int  | `200`   | Timed renders per step (deliberately larger than the per-candidate budget). |
 | `remeasure_after_sweep` | bool | `false` | Drift check: re-measure the reference with identical settings after all trials and write `reference_eval_report_post.json` including a `drift_vs_initial` block (overall + per-step relative deltas; a warning is logged above ±5%). Diagnostic only — speedups always use the initial measurement. |
 
+### checkpoint
+
+Opt-in dump of **intermediate MLP weights** during training, for experiments
+that inspect how weights evolve rather than only the final model. **MLP backend
+only** — the LUT and PySR backends ignore this section.
+
+| Key       | Type  | Default | Notes |
+|-----------|-------|---------|-------|
+| `enabled` | bool  | `false` | Master switch. When `false` there is **zero overhead** — no GPU readback and no disk I/O (see below). |
+| `base`    | float | `2.0`   | Logarithmic spacing. Must be `> 1.0`. |
+
+When enabled, the model is serialised and written at the end of epochs
+`ceil(base**k)` for `k = 0, 1, 2, …` (deduped), capped at the run's maximum
+possible epoch count. `base = 2.0` checkpoints at epochs 1, 2, 4, 8, 16, …;
+`base = 1.5` at 1, 2, 3, 4, 6, 8, 12, 18, …. Each checkpoint is written to the
+trial directory as `weights_epoch<NNNNN>.json` (same content as the final
+`weights.json`, zero-padded so files sort by epoch). The final post-training
+`weights.json` is always written regardless of this setting.
+
+**Zero overhead when disabled.** The GPU→CPU weight download happens exclusively
+inside `model.serialize()`. When `checkpoint.enabled` is `false`, no per-epoch
+callback is installed, so `serialize()` is never called mid-training and the
+training loop performs no extra readback or disk writes — the only cost is a
+single `is not None` check per epoch. When enabled, the download runs **only on
+scheduled epochs** (non-scheduled epochs cost one set lookup).
+
 ## Experiment inheritance
 
 A folder of configs may include `*.experiment.json` parent files. Children
@@ -484,6 +512,7 @@ output/runs/<shader-id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/
 │           ├── hparams.json                    # MLP/LUT trial hyperparameters
 │           ├── candidate.json                  # PySR: chosen expression(s) + complexity/loss/score
 │           ├── weights.json                    # MLP: serialised weights
+│           ├── weights_epoch<NNNNN>.json        # MLP: intermediate weights (only with checkpoint.enabled)
 │           ├── model_initializer_autogen.h     # MLP: defines for this trial
 │           ├── lut.npz                         # LUT: data + geometry + Mapping
 │           ├── reference.exr

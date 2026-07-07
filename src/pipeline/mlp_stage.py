@@ -190,6 +190,24 @@ def _loss_name(loss: str, fan_out: int) -> str:
     return f"rtxns::mlp::{loss}<float, {fan_out}>"
 
 
+def _log_spaced_epochs(base: float, max_epoch: int) -> set[int]:
+    """Epochs ``ceil(base**k)`` for ``k = 0, 1, 2, …`` up to ``max_epoch``.
+
+    Deduped (successive powers can round to the same epoch). ``base > 1`` is
+    enforced by config validation, so the sequence is strictly growing and the
+    loop always terminates.
+    """
+    epochs: set[int] = set()
+    k = 0
+    while True:
+        epoch = math.ceil(base**k)
+        if epoch > max_epoch:
+            break
+        epochs.add(epoch)
+        k += 1
+    return epochs
+
+
 def _serialise_inference(
     *,
     device: spy.Device,
@@ -304,6 +322,26 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
     # presence on the hot path is near-free and needs no None-checks downstream.
     cpu_profiler = CpuProfiler(level=profiling_cfg.cpu_level)
 
+    # Optional intermediate-weight checkpointing at log-spaced epochs. Built only
+    # when enabled — otherwise on_epoch_end stays None and the training loop does
+    # no GPU readback and no disk I/O for it. serialize() (the GPU->CPU download)
+    # runs only on scheduled epochs.
+    on_epoch_end = None
+    checkpoint_cfg = pipeline_cfg.checkpoint
+    if checkpoint_cfg.enabled:
+        max_epochs = max(1, math.ceil(hp.max_iterations / batches_per_epoch))
+        checkpoint_epochs = _log_spaced_epochs(checkpoint_cfg.base, max_epochs)
+
+        def _write_checkpoint(epoch: int) -> None:
+            if epoch not in checkpoint_epochs:
+                return
+            model_dict = model.serialize()
+            (trial_dir / f"weights_epoch{epoch:05d}.json").write_text(
+                json.dumps(model_dict), encoding="utf-8"
+            )
+
+        on_epoch_end = _write_checkpoint
+
     train_result = train_model(
         model=model,
         device=ctx.device,
@@ -316,6 +354,7 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
         profiler=train_profiler,
         cpu_profiler=cpu_profiler,
         profile_log_per_epoch=profiling_cfg.log_per_step_to_wandb,
+        on_epoch_end=on_epoch_end,
     )
     run.summary["train/finish_reason"] = train_result.finish_reason
     run.summary["train/iterations"] = train_result.iterations_completed
