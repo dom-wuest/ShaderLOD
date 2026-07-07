@@ -45,6 +45,7 @@ from shader_parsing.types import FLOAT_TYPES, FunctionInfo
 from .config import PipelineConfig, dump_config, load_config
 from .dataset_stage import DatasetPayload, prepare_dataset
 from .errors import PipelineError
+from .evaluation_stage import append_reference_drift, measure_reference_performance
 from .experiments import (
     ExperimentDef,
     ResolvedRun,
@@ -538,6 +539,19 @@ def _run_single_target(
             target=target,
         )
 
+        # Phase 7.5: shared reference timing — measured once, right before the
+        # sweep (GPU state closest to trial conditions), and reused by every
+        # trial as its speedup denominator.
+        reference_performance = measure_reference_performance(
+            device=device,
+            shader_config=shader_config,
+            canonical_shader_path=canonical_path,
+            render=config.render,
+            eval_config=config.evaluation,
+            trajectory=evaluation_trajectory,
+            output_path=paths.reference_eval_report,
+        )
+
         # Phase 8: surrogate optimisation.
         _bootstrap()
         backend = get_backend(config.model.type)
@@ -552,8 +566,28 @@ def _run_single_target(
             target_info=target,
             dataset_payload=dataset_payload,
             evaluation_trajectory=evaluation_trajectory,
+            reference_performance=reference_performance,
         )
         surrogate_result = backend.optimize(ctx)
+
+        # Optional drift check: re-measure the reference after all trials and
+        # report how much its timing moved. Diagnostic only — trial speedups
+        # keep the initial measurement.
+        if config.evaluation.reference.remeasure_after_sweep:
+            post_reference = measure_reference_performance(
+                device=device,
+                shader_config=shader_config,
+                canonical_shader_path=canonical_path,
+                render=config.render,
+                eval_config=config.evaluation,
+                trajectory=evaluation_trajectory,
+                output_path=paths.reference_eval_report_post,
+            )
+            append_reference_drift(
+                initial=reference_performance,
+                post=post_reference,
+                report_path=paths.reference_eval_report_post,
+            )
 
     except KeyboardInterrupt:
         error = "interrupted by user (KeyboardInterrupt)"

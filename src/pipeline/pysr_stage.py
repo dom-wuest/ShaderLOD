@@ -381,6 +381,7 @@ def _evaluate_candidate(
         output_dir=trial_dir,
         wandb_run=run,
         eval_run_name=trial_id,
+        reference_performance=ctx.reference_performance,
     )
 
     metrics: dict[str, float] = {
@@ -516,6 +517,7 @@ class PySRStage:
             target_info=ctx.target_info,
             dataset_payload=payload,
             evaluation_trajectory=ctx.evaluation_trajectory,
+            reference_performance=ctx.reference_performance,
         )
 
         outcomes: list[TrialOutcome] = []

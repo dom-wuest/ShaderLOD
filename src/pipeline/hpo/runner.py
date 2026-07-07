@@ -232,6 +232,7 @@ def _run_one_trial(
             target_info=ctx.target_info,
             dataset_payload=ctx.dataset_payload,
             evaluation_trajectory=ctx.evaluation_trajectory,
+            reference_performance=ctx.reference_performance,
             wandb_run=run,
         )
 

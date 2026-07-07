@@ -362,6 +362,7 @@ def _make_lut_trial_body(state: _LUTStageState):
             output_dir=trial_dir,
             wandb_run=run,
             eval_run_name=trial_id,
+            reference_performance=ctx.reference_performance,
         )
 
         metrics: dict[str, float] = {
@@ -433,6 +434,7 @@ class LUTStage:
             target_info=ctx.target_info,
             dataset_payload=ctx.dataset_payload,
             evaluation_trajectory=ctx.evaluation_trajectory,
+            reference_performance=ctx.reference_performance,
         )
         return run_hpo(
             spec=spec,

@@ -24,6 +24,104 @@ class _StepPerf:
 
 
 @dataclass
+class ReferencePerformance:
+    """Once-per-run reference timing, reused by every candidate evaluation.
+
+    Stored per-step so per-trial reports and W&B plots keep their per-step
+    reference series. Only valid for the exact (retargeted) trajectory and
+    evaluation resolution it was measured at — consumers must validate
+    ``num_trajectory_steps`` / ``resolution`` before reuse.
+    """
+
+    num_trajectory_steps: int
+    resolution: tuple[int, int]  # (width, height) of the evaluation framebuffer
+    startup_frames: int
+    warmup_per_step: int
+    measurement_frames: int
+    # Per-step timing stats: {"mean_ms", "min_ms", "max_ms", "std_ms"} each.
+    steps: list[dict[str, float]]
+    # Aggregates over the per-step means.
+    time_ms_mean: float
+    time_ms_min: float
+    time_ms_max: float
+    total_duration_s: float
+
+    @classmethod
+    def from_step_perfs(
+        cls,
+        step_perfs: list[_StepPerf],
+        *,
+        resolution: tuple[int, int],
+        startup_frames: int,
+        warmup_per_step: int,
+        measurement_frames: int,
+        total_duration_s: float,
+    ) -> "ReferencePerformance":
+        means = np.asarray([p.mean_ms for p in step_perfs], dtype=np.float64)
+        return cls(
+            num_trajectory_steps=len(step_perfs),
+            resolution=(int(resolution[0]), int(resolution[1])),
+            startup_frames=startup_frames,
+            warmup_per_step=warmup_per_step,
+            measurement_frames=measurement_frames,
+            steps=[
+                {
+                    "mean_ms": p.mean_ms,
+                    "min_ms": p.min_ms,
+                    "max_ms": p.max_ms,
+                    "std_ms": p.std_ms,
+                }
+                for p in step_perfs
+            ],
+            time_ms_mean=float(np.mean(means)),
+            time_ms_min=float(np.min(means)),
+            time_ms_max=float(np.max(means)),
+            total_duration_s=total_duration_s,
+        )
+
+    def step_perfs(self) -> list[_StepPerf]:
+        return [
+            _StepPerf(
+                mean_ms=float(s["mean_ms"]),
+                min_ms=float(s["min_ms"]),
+                max_ms=float(s["max_ms"]),
+                std_ms=float(s["std_ms"]),
+            )
+            for s in self.steps
+        ]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "num_trajectory_steps": self.num_trajectory_steps,
+            "resolution": list(self.resolution),
+            "startup_frames": self.startup_frames,
+            "warmup_per_step": self.warmup_per_step,
+            "measurement_frames": self.measurement_frames,
+            "time_ms_mean": self.time_ms_mean,
+            "time_ms_min": self.time_ms_min,
+            "time_ms_max": self.time_ms_max,
+            "total_duration_s": self.total_duration_s,
+            "steps": self.steps,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ReferencePerformance":
+        res = d["resolution"]
+        return cls(
+            num_trajectory_steps=int(d["num_trajectory_steps"]),
+            resolution=(int(res[0]), int(res[1])),
+            startup_frames=int(d["startup_frames"]),
+            warmup_per_step=int(d["warmup_per_step"]),
+            measurement_frames=int(d["measurement_frames"]),
+            steps=[{k: float(v) for k, v in s.items()} for s in d["steps"]],
+            time_ms_mean=float(d["time_ms_mean"]),
+            time_ms_min=float(d["time_ms_min"]),
+            time_ms_max=float(d["time_ms_max"]),
+            total_duration_s=float(d["total_duration_s"]),
+        )
+
+
+@dataclass
 class EvaluationResult:
     metric_name: str
     num_trajectory_steps: int
@@ -36,6 +134,10 @@ class EvaluationResult:
     error_max: float
     # Performance — trajectory-level aggregates of per-step timing means
     measurement_frames_per_step: int
+    startup_frames: int
+    # "precomputed" when reference times came from a shared once-per-run
+    # measurement; "measured" when this evaluation timed the reference itself.
+    reference_time_source: str
     reference_time_ms_mean: float
     reference_time_ms_min: float
     reference_time_ms_max: float
@@ -185,53 +287,91 @@ def _evaluate_correctness(
     return metric_name, errors, history
 
 
+def measure_renderer_performance(
+    *,
+    renderer: FragmentRenderer,
+    trajectory: EvaluationTrajectory,
+    startup_frames: int,
+    warmup_per_step: int,
+    measurement_frames: int,
+    device: spy.Device,
+) -> list[_StepPerf]:
+    """Time one renderer along the trajectory.
+
+    Renders ``startup_frames`` discarded frames with the first step's uniforms
+    (ramps up GPU clocks once), then per step: ``warmup_per_step`` discarded
+    renders followed by ``measurement_frames`` timed renders.
+    """
+    if len(trajectory) == 0:
+        raise ValueError("trajectory must contain at least one frame")
+
+    first_uniforms = trajectory.uniforms[0]
+    for _ in range(startup_frames):
+        renderer.render(first_uniforms)
+        device.wait()
+
+    step_perfs: list[_StepPerf] = []
+    for uniforms in trajectory.uniforms:
+        for _ in range(warmup_per_step):
+            renderer.render(uniforms)
+            device.wait()
+        times = _measure_renderer_step(
+            renderer=renderer,
+            uniforms=uniforms,
+            device=device,
+            measurement_frames=measurement_frames,
+        )
+        step_perfs.append(_step_perf(times))
+    return step_perfs
+
+
 def _evaluate_performance(
     *,
     reference_renderer: FragmentRenderer,
     inference_renderer: FragmentRenderer,
     trajectory: EvaluationTrajectory,
+    startup_frames: int,
     warmup_per_step: int,
     measurement_frames: int,
+    reference_performance: ReferencePerformance | None,
     run: wandb.Run,
     device: spy.Device,
 ) -> tuple[list[_StepPerf], list[_StepPerf], list[dict[str, Any]]]:
-    """Per-step: M discarded warmup renders, then N timed renders for each renderer.
+    """Time the inference renderer; reference times come from the precomputed
+    ``reference_performance`` when given, else from a fresh measurement.
 
-    Returns ``(ref_step_perfs, inf_step_perfs, history)``.
+    Returns ``(ref_step_perfs, inf_step_perfs, history)``. The per-step W&B
+    log keeps the ``perf/reference/*`` series in both cases so dashboards stay
+    uniform (precomputed values are replayed).
     """
     run.define_metric("perf/step")
     run.define_metric("perf/*", step_metric="perf/step")
 
-    ref_step_perfs: list[_StepPerf] = []
-    inf_step_perfs: list[_StepPerf] = []
-    history: list[dict[str, Any]] = []
-
-    for step_idx, uniforms in enumerate(trajectory.uniforms):
-        # Reference: warmup then measure
-        for _ in range(warmup_per_step):
-            reference_renderer.render(uniforms)
-            device.wait()
-        ref_times = _measure_renderer_step(
+    if reference_performance is not None:
+        ref_step_perfs = reference_performance.step_perfs()
+    else:
+        ref_step_perfs = measure_renderer_performance(
             renderer=reference_renderer,
-            uniforms=uniforms,
-            device=device,
+            trajectory=trajectory,
+            startup_frames=startup_frames,
+            warmup_per_step=warmup_per_step,
             measurement_frames=measurement_frames,
+            device=device,
         )
 
-        # Inference: warmup then measure
-        for _ in range(warmup_per_step):
-            inference_renderer.render(uniforms)
-            device.wait()
-        inf_times = _measure_renderer_step(
-            renderer=inference_renderer,
-            uniforms=uniforms,
-            device=device,
-            measurement_frames=measurement_frames,
-        )
+    inf_step_perfs = measure_renderer_performance(
+        renderer=inference_renderer,
+        trajectory=trajectory,
+        startup_frames=startup_frames,
+        warmup_per_step=warmup_per_step,
+        measurement_frames=measurement_frames,
+        device=device,
+    )
 
-        ref_perf = _step_perf(ref_times)
-        inf_perf = _step_perf(inf_times)
-
+    history: list[dict[str, Any]] = []
+    for step_idx, (ref_perf, inf_perf) in enumerate(
+        zip(ref_step_perfs, inf_step_perfs)
+    ):
         entry: dict[str, Any] = {
             "perf/step": step_idx + 1,
             "perf/reference/mean_ms": ref_perf.mean_ms,
@@ -244,8 +384,6 @@ def _evaluate_performance(
             "perf/inference/std_ms": inf_perf.std_ms,
         }
         run.log(entry)
-        ref_step_perfs.append(ref_perf)
-        inf_step_perfs.append(inf_perf)
         history.append(entry)
 
     return ref_step_perfs, inf_step_perfs, history
@@ -263,9 +401,19 @@ def evaluate_renderer_pair(
     measurement_frames: int,
     run: wandb.Run,
     device: spy.Device,
+    startup_frames: int = 0,
+    reference_performance: ReferencePerformance | None = None,
 ) -> EvaluationResult:
     if len(trajectory) == 0:
         raise ValueError("trajectory must contain at least one frame")
+    if reference_performance is not None and (
+        reference_performance.num_trajectory_steps != len(trajectory)
+    ):
+        raise ValueError(
+            "precomputed reference performance covers "
+            f"{reference_performance.num_trajectory_steps} step(s) but the "
+            f"trajectory has {len(trajectory)}"
+        )
 
     start = time.perf_counter()
 
@@ -282,8 +430,10 @@ def evaluate_renderer_pair(
         reference_renderer=performance_reference_renderer,
         inference_renderer=performance_inference_renderer,
         trajectory=trajectory,
+        startup_frames=startup_frames,
         warmup_per_step=warmup_per_step,
         measurement_frames=measurement_frames,
+        reference_performance=reference_performance,
         run=run,
         device=device,
     )
@@ -337,6 +487,10 @@ def evaluate_renderer_pair(
         error_min=error_min,
         error_max=error_max,
         measurement_frames_per_step=measurement_frames,
+        startup_frames=startup_frames,
+        reference_time_source=(
+            "precomputed" if reference_performance is not None else "measured"
+        ),
         reference_time_ms_mean=ref_time_mean,
         reference_time_ms_min=ref_time_min,
         reference_time_ms_max=ref_time_max,

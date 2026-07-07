@@ -152,6 +152,9 @@ class TrialContext:
     target_info: Any
     dataset_payload: Any
     evaluation_trajectory: Any
+    # training_loop.evaluation.ReferencePerformance — the shared once-per-run
+    # reference timing every trial reuses as its speedup denominator.
+    reference_performance: Any = None
     wandb_run: Any = None  # set per-trial by the runner
 
 

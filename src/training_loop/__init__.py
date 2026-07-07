@@ -1,6 +1,8 @@
 from .evaluation import (
     EvaluationResult,
+    ReferencePerformance,
     evaluate_renderer_pair,
+    measure_renderer_performance,
 )
 from .trajectory import EvaluationTrajectory
 from .metrics import (
@@ -38,6 +40,8 @@ from .training import (
 __all__ = [
     "EvaluationResult",
     "EvaluationTrajectory",
+    "ReferencePerformance",
+    "measure_renderer_performance",
     "MSETextureMetric",
     "MSETextureMetricGPU",
     "TextureMetric",

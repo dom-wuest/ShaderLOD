@@ -17,6 +17,7 @@ import slangpy as spy
 
 from shader_cfg.ShaderConfig import ShaderConfig
 from shader_parsing.types import FunctionInfo
+from training_loop.evaluation import ReferencePerformance
 from training_loop.trajectory import EvaluationTrajectory
 
 from .config import PipelineConfig
@@ -43,6 +44,9 @@ class ModelContext:
     target_info: FunctionInfo
     dataset_payload: "DatasetPayload"
     evaluation_trajectory: EvaluationTrajectory
+    # Shared once-per-run reference timing; every trial reuses it as its
+    # speedup denominator instead of re-measuring the reference shader.
+    reference_performance: ReferencePerformance
 
 
 class ModelStage(Protocol):

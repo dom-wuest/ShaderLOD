@@ -9,7 +9,9 @@ attach their own resources.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,7 +27,12 @@ from flip import FLIPTextureMetric, FLIPTextureMetricGPU
 from renderer.Renderer import FragmentRenderer
 from shader_cfg.ShaderConfig import ShaderConfig
 from shader_cfg.ShaderConfigUtils import create_renderer_from_config
-from training_loop.evaluation import EvaluationResult, evaluate_renderer_pair
+from training_loop.evaluation import (
+    EvaluationResult,
+    ReferencePerformance,
+    evaluate_renderer_pair,
+    measure_renderer_performance,
+)
 from training_loop.metrics import MSETextureMetric, MSETextureMetricGPU, TextureMetric
 from training_loop.trajectory import EvaluationTrajectory
 
@@ -132,6 +139,127 @@ def _save_eval_report(result: EvaluationResult, path: Path) -> None:
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
 
+def _resolve_eval_resolution(
+    render: RenderConfig, eval_config: EvaluationConfig
+) -> tuple[int, int]:
+    """Evaluation resolution: ``correctness_resolution`` overrides the render size."""
+    cr = eval_config.correctness_resolution
+    return cr if cr is not None else (render.width, render.height)
+
+
+def measure_reference_performance(
+    *,
+    device: spy.Device,
+    shader_config: ShaderConfig,
+    canonical_shader_path: Path,
+    render: RenderConfig,
+    eval_config: EvaluationConfig,
+    trajectory: EvaluationTrajectory,
+    output_path: Path,
+) -> ReferencePerformance:
+    """Measure the reference shader's per-step render time once, for reuse.
+
+    Uses the ``evaluation.reference`` frame budget (typically larger than the
+    per-candidate one) at the same resolution and retargeted trajectory as
+    :func:`run_evaluation`, so the stored per-step means are a valid speedup
+    denominator for every candidate. Writes the JSON report to *output_path*.
+    """
+    logger = log()
+    ref_cfg = eval_config.reference
+    eval_w, eval_h = _resolve_eval_resolution(render, eval_config)
+    trajectory = _retarget_trajectory_resolution(trajectory, eval_w, eval_h)
+
+    logger.info(
+        f"Measuring reference performance over {len(trajectory)} step(s) at "
+        f"{eval_w}x{eval_h} (startup={ref_cfg.startup_frames}, "
+        f"warmup={ref_cfg.warmup_per_step}, frames={ref_cfg.measurement_frames}).",
+        category=LogCategory.EVALUATION,
+    )
+
+    ref = create_renderer_from_config(
+        device=device,
+        config=shader_config,
+        width=eval_w,
+        height=eval_h,
+        slang_path_override=canonical_shader_path,
+    )
+
+    start = time.perf_counter()
+    step_perfs = measure_renderer_performance(
+        renderer=ref,
+        trajectory=trajectory,
+        startup_frames=ref_cfg.startup_frames,
+        warmup_per_step=ref_cfg.warmup_per_step,
+        measurement_frames=ref_cfg.measurement_frames,
+        device=device,
+    )
+    duration = time.perf_counter() - start
+
+    performance = ReferencePerformance.from_step_perfs(
+        step_perfs,
+        resolution=(eval_w, eval_h),
+        startup_frames=ref_cfg.startup_frames,
+        warmup_per_step=ref_cfg.warmup_per_step,
+        measurement_frames=ref_cfg.measurement_frames,
+        total_duration_s=duration,
+    )
+
+    payload = performance.to_dict()
+    payload["measured_at"] = datetime.now().isoformat(timespec="seconds")
+    output_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+    logger.info(
+        f"  reference time_ms_mean={performance.time_ms_mean:.4f} "
+        f"(min={performance.time_ms_min:.4f}, max={performance.time_ms_max:.4f}) "
+        f"in {duration:.1f}s — report: {output_path}",
+        category=LogCategory.EVALUATION,
+    )
+    return performance
+
+
+def append_reference_drift(
+    *,
+    initial: ReferencePerformance,
+    post: ReferencePerformance,
+    report_path: Path,
+) -> None:
+    """Embed a ``drift_vs_initial`` block into the post-sweep reference report.
+
+    Diagnostic only — trial speedups always use the initial measurement. A
+    large relative delta means the GPU clock/thermal state changed between the
+    start and end of the sweep, so speedups carry a systematic bias.
+    """
+    logger = log()
+    initial_mean = initial.time_ms_mean
+    delta_ms = post.time_ms_mean - initial_mean
+    rel_delta = delta_ms / initial_mean if initial_mean > 0.0 else float("inf")
+    per_step_rel = [
+        (float(p["mean_ms"]) - float(i["mean_ms"])) / float(i["mean_ms"])
+        if float(i["mean_ms"]) > 0.0
+        else float("inf")
+        for i, p in zip(initial.steps, post.steps)
+    ]
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload["drift_vs_initial"] = {
+        "initial_time_ms_mean": initial_mean,
+        "post_time_ms_mean": post.time_ms_mean,
+        "delta_ms": delta_ms,
+        "relative_delta": rel_delta,
+        "per_step_relative_delta": per_step_rel,
+    }
+    report_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+    message = (
+        f"Reference drift check: {initial_mean:.4f} ms -> "
+        f"{post.time_ms_mean:.4f} ms ({rel_delta:+.2%})."
+    )
+    if abs(rel_delta) > 0.05:
+        logger.warn(message, category=LogCategory.EVALUATION)
+    else:
+        logger.info(message, category=LogCategory.EVALUATION)
+
+
 def run_evaluation(
     *,
     device: spy.Device,
@@ -145,6 +273,7 @@ def run_evaluation(
     output_dir: Path,
     wandb_run: wandb.Run | None,
     eval_run_name: str,
+    reference_performance: ReferencePerformance | None = None,
 ) -> EvaluationResult:
     """Render reference vs. inference, measuring correctness and performance.
 
@@ -153,14 +282,32 @@ def run_evaluation(
     otherwise the ``render`` resolution (which also drives dataset collection).
     The backend supplies ``attach_inference`` to wire its model/resources onto
     the inference renderer.
+
+    When ``reference_performance`` (from :func:`measure_reference_performance`)
+    is given, only the inference renderer is timed and every candidate shares
+    the same precomputed reference times as its speedup denominator.
     """
     logger = log()
 
     # Evaluation resolution: correctness_resolution overrides the render-size
     # default. One renderer pair serves both correctness and performance so the
     # error metric and render time are measured at the same resolution.
-    cr = eval_config.correctness_resolution
-    eval_w, eval_h = cr if cr is not None else (render.width, render.height)
+    eval_w, eval_h = _resolve_eval_resolution(render, eval_config)
+
+    if reference_performance is not None:
+        if reference_performance.resolution != (eval_w, eval_h):
+            raise PipelineError(
+                "Precomputed reference performance was measured at "
+                f"{reference_performance.resolution[0]}x"
+                f"{reference_performance.resolution[1]} but this evaluation "
+                f"runs at {eval_w}x{eval_h}."
+            )
+        if reference_performance.num_trajectory_steps != len(trajectory):
+            raise PipelineError(
+                "Precomputed reference performance covers "
+                f"{reference_performance.num_trajectory_steps} trajectory "
+                f"step(s) but this evaluation has {len(trajectory)}."
+            )
 
     # Keep the shader's iResolution in lockstep with the framebuffer so output
     # is never stretched (see _retarget_trajectory_resolution).
@@ -229,8 +376,10 @@ def run_evaluation(
         performance_inference_renderer=inf,
         metric=metric,
         trajectory=trajectory,
+        startup_frames=eval_config.startup_frames,
         warmup_per_step=eval_config.warmup_per_step,
         measurement_frames=eval_config.measurement_frames,
+        reference_performance=reference_performance,
         run=wandb_run,
         device=device,
     )

@@ -9,7 +9,14 @@ evaluation on an already-trained candidate so you can:
   * re-measure after a manual edit to a candidate's SR shader, or with swapped
     weights / LUT (``--inference-shader`` / ``--weights`` / ``--lut``),
   * re-measure with a different eval config (``--metric``, ``--width`` /
-    ``--height``, ``--warmup-per-step``, ``--measurement-frames``).
+    ``--height``, ``--startup-frames``, ``--warmup-per-step``,
+    ``--measurement-frames``, and the ``--reference-*`` timing knobs).
+
+The reference render time is always measured fresh (never reused from the
+run's ``reference_eval_report.json``): CLI overrides can change the
+trajectory/resolution/reference shader, and a stored measurement stems from a
+different GPU session. The fresh measurement is written to
+``reference_eval_report.json`` in the output directory.
 
 This tool collects no dataset, so it uses a single evaluation resolution for
 both timing and correctness (keeping render time and the error metric
@@ -64,7 +71,10 @@ from pipeline.config import (  # noqa: E402
     _build_evaluation,
     _build_render,
 )
-from pipeline.evaluation_stage import run_evaluation  # noqa: E402
+from pipeline.evaluation_stage import (  # noqa: E402
+    measure_reference_performance,
+    run_evaluation,
+)
 from pipeline.runtime import build_device  # noqa: E402
 from renderer.Renderer import FragmentRenderer  # noqa: E402
 from rtxns.NeuralModules import InferenceModule  # noqa: E402
@@ -117,8 +127,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Evaluation resolution height (timing + correctness). "
         "Default: the run's own evaluation resolution.",
     )
-    p.add_argument("--warmup-per-step", type=int, default=None)
-    p.add_argument("--measurement-frames", type=int, default=None)
+    p.add_argument(
+        "--startup-frames",
+        type=int,
+        default=None,
+        help="Candidate-side frames rendered before the first step (clock ramp).",
+    )
+    p.add_argument(
+        "--warmup-per-step",
+        type=int,
+        default=None,
+        help="Candidate-side warmup renders per step (the reference pass has "
+        "its own --reference-* knobs).",
+    )
+    p.add_argument(
+        "--measurement-frames",
+        type=int,
+        default=None,
+        help="Candidate-side timed renders per step.",
+    )
+    # Reference-pass overrides. The tool always measures a fresh reference (a
+    # stored one is invalid under trajectory/resolution/shader overrides and
+    # was taken in a different GPU session anyway).
+    p.add_argument("--reference-startup-frames", type=int, default=None)
+    p.add_argument("--reference-warmup-per-step", type=int, default=None)
+    p.add_argument("--reference-measurement-frames", type=int, default=None)
     p.add_argument("--image-trajectory-point", type=float, default=None)
     p.add_argument(
         "--no-save-images",
@@ -216,6 +249,8 @@ def _apply_eval_overrides(
     changes: dict[str, Any] = {}
     if args.metric is not None:
         changes["metric"] = args.metric
+    if args.startup_frames is not None:
+        changes["startup_frames"] = int(args.startup_frames)
     if args.warmup_per_step is not None:
         changes["warmup_per_step"] = int(args.warmup_per_step)
     if args.measurement_frames is not None:
@@ -225,6 +260,16 @@ def _apply_eval_overrides(
     if args.no_save_images:
         changes["save_reference_image"] = False
         changes["save_inference_image"] = False
+
+    ref_changes: dict[str, Any] = {}
+    if args.reference_startup_frames is not None:
+        ref_changes["startup_frames"] = int(args.reference_startup_frames)
+    if args.reference_warmup_per_step is not None:
+        ref_changes["warmup_per_step"] = int(args.reference_warmup_per_step)
+    if args.reference_measurement_frames is not None:
+        ref_changes["measurement_frames"] = int(args.reference_measurement_frames)
+    if ref_changes:
+        changes["reference"] = dataclasses.replace(eval_config.reference, **ref_changes)
     return dataclasses.replace(eval_config, **changes)
 
 
@@ -331,10 +376,29 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"  metric    : {eval_config.metric}  "
         f"resolution={render.width}x{render.height} (timing+correctness)  "
+        f"startup={eval_config.startup_frames}  "
         f"warmup={eval_config.warmup_per_step}  "
         f"frames={eval_config.measurement_frames}"
     )
+    print(
+        f"  ref pass  : startup={eval_config.reference.startup_frames}  "
+        f"warmup={eval_config.reference.warmup_per_step}  "
+        f"frames={eval_config.reference.measurement_frames}  (measured fresh)"
+    )
     print(f"  output    : {output_dir}")
+
+    # Always measure a fresh reference: a stored one is invalid under the
+    # trajectory/resolution/shader overrides above and stems from a different
+    # GPU session anyway. Same code path as the pipeline.
+    reference_performance = measure_reference_performance(
+        device=device,
+        shader_config=ctx.shader_config,
+        canonical_shader_path=Path(canonical),
+        render=render,
+        eval_config=eval_config,
+        trajectory=trajectory,
+        output_path=output_dir / "reference_eval_report.json",
+    )
 
     run = wandb.init(mode="disabled", project="candidate-eval", reinit=True)
     try:
@@ -350,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=output_dir,
             wandb_run=run,
             eval_run_name=ctx.trial_id,
+            reference_performance=reference_performance,
         )
     finally:
         run.finish()

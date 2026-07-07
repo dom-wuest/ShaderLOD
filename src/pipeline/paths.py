@@ -63,6 +63,14 @@ class RunPaths:
         return self.root / "summary.json"
 
     @property
+    def reference_eval_report(self) -> Path:
+        return self.root / "reference_eval_report.json"
+
+    @property
+    def reference_eval_report_post(self) -> Path:
+        return self.root / "reference_eval_report_post.json"
+
+    @property
     def sweep_id_file(self) -> Path:
         return self.sweep / "sweep_id.txt"
 

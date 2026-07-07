@@ -261,6 +261,24 @@ class TrajectoryConfig:
 
 
 @dataclass
+class ReferenceEvaluationConfig:
+    """Settings for the once-per-run reference timing measurement.
+
+    The reference render time is identical for every candidate, so it is
+    measured once (with a larger frame budget than any candidate could afford)
+    and reused as the shared speedup denominator for all trials.
+    """
+
+    startup_frames: int = 100
+    warmup_per_step: int = 10
+    measurement_frames: int = 200
+    # Re-measure the reference with identical settings after the sweep and
+    # write reference_eval_report_post.json — a diagnostic drift check only;
+    # trial speedups always use the initial measurement.
+    remeasure_after_sweep: bool = False
+
+
+@dataclass
 class EvaluationConfig:
     trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
     metric: str = "mse_gpu"  # mse_gpu | mse_cpu | flip_gpu | flip_cpu
@@ -268,8 +286,14 @@ class EvaluationConfig:
     image_trajectory_point: float = 0.0
     save_reference_image: bool = True
     save_inference_image: bool = True
+    # Frames rendered (and discarded) once before the first trajectory step so
+    # GPU clocks ramp up; warmup_per_step then only handles per-step effects.
+    startup_frames: int = 100
     warmup_per_step: int = 10
     measurement_frames: int = 50
+    reference: ReferenceEvaluationConfig = field(
+        default_factory=ReferenceEvaluationConfig
+    )
 
 
 @dataclass
@@ -687,6 +711,33 @@ def _build_trajectory(d: dict[str, Any]) -> TrajectoryConfig:
     )
 
 
+def _build_frame_count(
+    d: dict[str, Any], key: str, default: int, *, prefix: str
+) -> int:
+    value = int(d.get(key, default))
+    minimum = 1 if key == "measurement_frames" else 0
+    if value < minimum:
+        raise PipelineError(f"{prefix}.{key} must be >= {minimum}, got {value}")
+    return value
+
+
+def _build_reference_evaluation(d: dict[str, Any]) -> ReferenceEvaluationConfig:
+    if not isinstance(d, dict):
+        raise PipelineError("'evaluation.reference' must be an object")
+    return ReferenceEvaluationConfig(
+        startup_frames=_build_frame_count(
+            d, "startup_frames", 100, prefix="evaluation.reference"
+        ),
+        warmup_per_step=_build_frame_count(
+            d, "warmup_per_step", 10, prefix="evaluation.reference"
+        ),
+        measurement_frames=_build_frame_count(
+            d, "measurement_frames", 200, prefix="evaluation.reference"
+        ),
+        remeasure_after_sweep=bool(d.get("remeasure_after_sweep", False)),
+    )
+
+
 def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
     cr = d.get("correctness_resolution")
     if cr is not None:
@@ -716,8 +767,16 @@ def _build_evaluation(d: dict[str, Any]) -> EvaluationConfig:
         image_trajectory_point=image_trajectory_point,
         save_reference_image=bool(d.get("save_reference_image", True)),
         save_inference_image=bool(d.get("save_inference_image", True)),
-        warmup_per_step=int(d.get("warmup_per_step", 10)),
-        measurement_frames=int(d.get("measurement_frames", 50)),
+        startup_frames=_build_frame_count(
+            d, "startup_frames", 100, prefix="evaluation"
+        ),
+        warmup_per_step=_build_frame_count(
+            d, "warmup_per_step", 10, prefix="evaluation"
+        ),
+        measurement_frames=_build_frame_count(
+            d, "measurement_frames", 50, prefix="evaluation"
+        ),
+        reference=_build_reference_evaluation(d.get("reference", {})),
     )
 
 

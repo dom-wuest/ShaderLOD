@@ -348,6 +348,7 @@ def _mlp_trial_body(suggestion: TrialSuggestion, ctx: TrialContext) -> TrialOutc
             output_dir=trial_dir,
             wandb_run=run,
             eval_run_name=suggestion.trial_id,
+            reference_performance=ctx.reference_performance,
         )
 
     metrics: dict[str, float] = {
@@ -398,6 +399,7 @@ class MLPStage:
             target_info=ctx.target_info,
             dataset_payload=ctx.dataset_payload,
             evaluation_trajectory=ctx.evaluation_trajectory,
+            reference_performance=ctx.reference_performance,
         )
         return run_hpo(
             spec=spec, ctx=trial_ctx, trial_fn=_mlp_trial_body, backend_name=self.name

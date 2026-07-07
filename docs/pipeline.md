@@ -389,8 +389,37 @@ sweep id (W&B mode) or the synthesised `ax-<run-id>` token (Ax mode);
 | `image_trajectory_point`  | float    | `0.0`       | `[0,1]` → still-image frame index. |
 | `save_reference_image`    | bool     | `true`      | Save `reference.exr` per trial. |
 | `save_inference_image`    | bool     | `true`      | Save `inference.exr` per trial. |
+| `startup_frames`          | int      | `100`       | Discarded renders **once before the first step** of each candidate's timing pass (GPU clock ramp-up). |
 | `warmup_per_step`         | int      | `10`        | Discarded renders before timing each step. |
 | `measurement_frames`      | int      | `50`        | Timed renders per step. |
+| `reference`               | object   | see below   | Once-per-run reference timing — see [evaluation.reference](#evaluationreference). |
+
+**Timing methodology.** The reference shader's render time is identical for
+every candidate, so it is measured **once per run** (after dataset
+preparation, right before the sweep) with the `evaluation.reference` frame
+budget and stored in `reference_eval_report.json` at the run root. Every
+trial then times only its own candidate and reuses the stored per-step
+reference means as the speedup denominator — less compute per trial, and
+speedups are directly comparable across trials because they share the exact
+same reference numbers. `startup_frames` renders discarded frames once before
+the first trajectory step (for the reference pass and for each candidate) so
+GPU clocks ramp up without needing a large `warmup_per_step`. Correctness is
+unaffected: the reference image is still rendered once per step for every
+candidate. Per-trial `eval_report.json` files keep the full
+`reference_time_ms_*` fields (identical across trials) plus
+`reference_time_source: "precomputed"` for backward compatibility. Caveat:
+reference and candidate timings are taken at different moments, so a GPU
+clock/thermal shift during a long sweep would bias speedups — use
+`remeasure_after_sweep` to check for such drift.
+
+#### evaluation.reference
+
+| Key                     | Type | Default | Notes |
+|-------------------------|------|---------|-------|
+| `startup_frames`        | int  | `100`   | Discarded renders before the first step of the reference pass. |
+| `warmup_per_step`       | int  | `10`    | Discarded renders before timing each step. |
+| `measurement_frames`    | int  | `200`   | Timed renders per step (deliberately larger than the per-candidate budget). |
+| `remeasure_after_sweep` | bool | `false` | Drift check: re-measure the reference with identical settings after all trials and write `reference_eval_report_post.json` including a `drift_vs_initial` block (overall + per-step relative deltas; a warning is logged above ±5%). Diagnostic only — speedups always use the initial measurement. |
 
 ## Experiment inheritance
 
@@ -416,6 +445,8 @@ output/runs/<shader-id>_<target>_<YYYY-MM-DD_HHMMSS>_<hex4>/
 ├── config.json                 # verbatim input
 ├── resolved_config.json        # after defaults
 ├── trajectory.json             # resolved evaluation trajectory samples
+├── reference_eval_report.json       # shared reference timing (per-step stats)
+├── reference_eval_report_post.json  # only with reference.remeasure_after_sweep
 ├── shaders/
 │   ├── <id>_collect.slang                    # data-collection variant
 │   ├── <id>_infer.slang                      # MLP base inference template
