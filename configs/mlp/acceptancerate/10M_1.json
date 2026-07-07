@@ -1,0 +1,8 @@
+{
+  "name": "10M - 1.0",
+  "experiment": "acceptancerate",
+  "dataset": {
+    "train_samples": 1e7,
+    "acceptance_probability": 1.0
+  }
+}

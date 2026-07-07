@@ -1,0 +1,72 @@
+{
+  "name": "Acceptance rate",
+  "description": "Evaluating the impact of acceptance rate on MLP performance.",
+  "shader_id": "7fBSWy",
+  "target_function": "sceneProbe",
+  "transitive_globals": false,
+  "render": { "width": 480, "height": 360 },
+  "dataset": {
+    "train_samples": 1e7,
+    "validation_samples": 655360,
+    "max_collection_renders": 1000000,
+    "buffer_dtype": "float32",
+    "random_seed": 9,
+    "time_interval": [0.0, 30.0]
+  },
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "grid",
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "neg_error" }
+    },
+    "trials": 2,
+    "parameters": [
+      { "name": "learning_rate", "type": "float", "choices": [0.001, 0.01] }
+    ]
+  },
+  "model": {
+    "type": "mlp",
+    "mlp": {
+      "dtype": "float16",
+      "hidden_layers": 3,
+      "hidden_width": 64,
+      "hidden_act": "sigmoid",
+      "output_act": "none",
+      "frequency_encoding_freqs": 0,
+      "learning_rate": 0.0001,
+      "grad_scale": 128.0,
+      "batch_size": 65536,
+      "max_iterations": 5e5,
+      "early_stopping": { "enabled": false },
+      "loss": "L2",
+      "shuffle_training_samples": false
+    }
+  },
+  "logging": {
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["pipeline", "mlp", "acceptancerate", "sceneProbe"],
+      "mode": "online"
+    }
+  },
+  "profiling": {
+    "cpu_level": "fine"
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 30,
+      "time_interval": [0.0, 30.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "flip_gpu",
+    "correctness_resolution": [1280, 720],
+    "image_trajectory_point": 0.7,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "warmup_per_step": 100,
+    "measurement_frames": 500
+  }
+}
