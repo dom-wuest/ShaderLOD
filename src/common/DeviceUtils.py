@@ -69,5 +69,5 @@ def create_spy_device(
         enable_compilation_reports=enable_compilation_reports,
     )
 
-    print("Selected adapter", device.info.adapter_name)
+    print(f"Selected adapter {device.info.adapter_name} (API: {device.info.api_name})")
     return device
