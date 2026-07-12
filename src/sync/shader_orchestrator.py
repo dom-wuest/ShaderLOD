@@ -23,6 +23,9 @@ from .orchestrator import SyncError, _load_dotenv
 # Input channel types whose `src` is not a local file path.
 _NON_FILE_CTYPES = frozenset({"keyboard", "buffer", "writeonly"})
 
+# Input channel types that reference a cubemap (6 face files behind one src).
+_CUBEMAP_CTYPES = frozenset({"cubemap", "cube", "texturecube"})
+
 
 # ---------------------------------------------------------------------------
 # Upload report
@@ -159,6 +162,37 @@ class ShaderSyncOrchestrator:
     # Media file discovery
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _cubemap_face_paths(base_path: Path) -> list[Path]:
+        """Expand a single cubemap base path into its 6 face file paths.
+
+        Shadertoy stores only the base face path in ``shader.json``; the other
+        five faces live beside it as ``<stem>_1..5<suffix>``.  On disk the faces
+        may instead use ``_0..5`` or ``_1..6`` numbering, so prefer whichever
+        layout is fully present locally (upload case).  When no faces exist yet
+        (download case) fall back to the canonical ``<base> + _1..5`` layout.
+
+        Mirrors ``_discover_cubemap_faces`` in ShaderConfigUtils, but without the
+        slangpy/renderer imports that module pulls in at import time.
+        """
+        parent = base_path.parent
+        stem = base_path.stem
+        suffix = base_path.suffix
+
+        base_plus_1_to_5 = [base_path] + [
+            parent / f"{stem}_{i}{suffix}" for i in range(1, 6)
+        ]
+        candidate_layouts = [
+            [parent / f"{stem}_{i}{suffix}" for i in range(6)],  # _0..5
+            base_plus_1_to_5,  # <base> + _1..5
+            [parent / f"{stem}_{i}{suffix}" for i in range(1, 7)],  # _1..6
+        ]
+        for faces in candidate_layouts:
+            if all(p.exists() for p in faces):
+                return faces
+        # Nothing on disk yet (e.g. before download) — assume Shadertoy layout.
+        return base_plus_1_to_5
+
     def _list_shader_media(self, shader_id: str) -> list[Path]:
         """Return local paths of all media files referenced by a slangtoy.
 
@@ -190,7 +224,11 @@ class ShaderSyncOrchestrator:
         for inp in all_inputs:
             if inp.ctype in _NON_FILE_CTYPES:
                 continue
-            srcs = inp.src if isinstance(inp.src, list) else [inp.src]
+            src_is_list = isinstance(inp.src, list)
+            # A cubemap whose src is a single base path stands in for 6 face
+            # files; an explicit list of faces is already complete.
+            expand_cubemap = inp.ctype in _CUBEMAP_CTYPES and not src_is_list
+            srcs = inp.src if src_is_list else [inp.src]
             for src in srcs:
                 if not src:
                     continue
@@ -202,9 +240,20 @@ class ShaderSyncOrchestrator:
                 local = Path(resolved)
                 if not local.is_absolute():
                     local = self._repo_root / local
-                paths.append(local)
+                if expand_cubemap:
+                    paths.extend(self._cubemap_face_paths(local))
+                else:
+                    paths.append(local)
 
-        return paths
+        # De-duplicate while preserving order — a cubemap base face may also be
+        # referenced as a plain texture, and channels can share media.
+        seen: set[Path] = set()
+        unique: list[Path] = []
+        for p in paths:
+            if p not in seen:
+                seen.add(p)
+                unique.append(p)
+        return unique
 
     # ------------------------------------------------------------------
     # Low-level rclone helpers (idempotent)
