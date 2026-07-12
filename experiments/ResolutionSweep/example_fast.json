@@ -1,0 +1,25 @@
+{
+  "reference_run": "output/runs/7fBSWy_sceneProbe_2026-07-08_052433_8bdd",
+  "metric": "flip_gpu",
+  "startup_frames": 10,
+  "measurement_frames": 20,
+  "warmup_per_step": 0,
+  "repeats": 1,
+  "cooldown": 0,
+  "resolutions": [
+    {"label": "720p", "width": 1280, "height": 720},
+    {"label": "144p", "width": 256, "height": 144}
+  ],
+  "candidates": [
+    {
+      "label": "SR",
+      "run_dir": "output/runs/7fBSWy_sceneProbe_2026-07-08_052433_8bdd",
+      "trial_id": "trial_pysr_0000"
+    },
+    {
+      "label": "MLP",
+      "run_dir": "output/runs/7fBSWy_sceneProbe_2026-07-08_013603_69b2",
+      "trial_id": "trial_0023"
+    }
+  ]
+}
