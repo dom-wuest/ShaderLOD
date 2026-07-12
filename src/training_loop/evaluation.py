@@ -126,8 +126,8 @@ class EvaluationResult:
     metric_name: str
     num_trajectory_steps: int
     # Correctness — trajectory-level aggregates of per-step error scalar.
-    # The metric type is configured (mse_gpu/mse_cpu/flip_gpu/flip_cpu); the name
-    # is generic so this dataclass works regardless of which one is active.
+    # The metric type is configured (mse/rmse/mrse/flip, gpu or cpu variant); the
+    # name is generic so this dataclass works regardless of which one is active.
     error_mean: float
     error_std: float
     error_min: float

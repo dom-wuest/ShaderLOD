@@ -168,7 +168,8 @@ class RunIndexData:
     is_local: bool = True  # False for remote-only runs not yet downloaded
     objective_name: str | None = None
     objective_k: float = 50.0
-    # Configured texture metric for this run (mse_gpu | mse_cpu | flip_gpu | flip_cpu).
+    # Configured texture metric for this run (mse_gpu | mse_cpu | rmse_gpu |
+    # rmse_cpu | mrse_gpu | mrse_cpu | flip_gpu | flip_cpu).
     # Read from the run's config; used by dashboards to label the active error metric.
     metric_name: str | None = None
     # HPO metadata pulled from the run's config.hpo block.

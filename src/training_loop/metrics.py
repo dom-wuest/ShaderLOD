@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TypeAlias
@@ -17,7 +18,12 @@ from common.TextureValidation import (
 )
 
 EVALUATION_SHADER_PATH = Path(__file__).parent / "shaders" / "mse.slang"
+MRSE_SHADER_PATH = Path(__file__).parent / "shaders" / "mrse.slang"
 _SUPPORTED_GPU_CHANNEL_COUNTS = {1, 2, 3, 4}
+
+# Relative-squared-error denominator floor. Mirrors MRSE_EPSILON in mrse.slang;
+# keep the two in sync so the CPU and GPU metrics agree numerically.
+MRSE_EPSILON = 0.01
 
 
 class TextureMetric(Protocol):
@@ -99,6 +105,95 @@ class MSETextureMetric:
 
 
 @dataclass
+class RMSETextureMetric:
+    """CPU root mean squared error metric: ``sqrt`` of :class:`MSETextureMetric`.
+
+    ``channel_count`` follows the same semantics as :class:`MSETextureMetric`
+    (derived from the format by default; an upper bound when provided).
+    """
+
+    channel_count: int | None = None
+    name: str = "rmse"
+
+    def compute(
+        self, *, reference_texture: spy.Texture, inference_texture: spy.Texture
+    ) -> float:
+        """Compute RMSE for a validated reference/inference texture pair on CPU."""
+        mse = MSETextureMetric(channel_count=self.channel_count).compute(
+            reference_texture=reference_texture,
+            inference_texture=inference_texture,
+        )
+        return math.sqrt(mse)
+
+
+@dataclass
+class MRSETextureMetric:
+    """CPU mean relative squared error (relMSE) metric.
+
+    Per channel the squared error is normalized by ``reference**2 + epsilon``
+    (the reference is the ground truth), then averaged over channels and pixels.
+    Mirrors :class:`MSETextureMetric`'s validation and RGBA→RGB rule; the epsilon
+    matches ``MRSE_EPSILON`` in ``mrse.slang`` so CPU and GPU agree.
+    """
+
+    channel_count: int | None = None
+    epsilon: float = MRSE_EPSILON
+    name: str = "mrse"
+
+    def compute(
+        self, *, reference_texture: spy.Texture, inference_texture: spy.Texture
+    ) -> float:
+        """Compute MRSE for a validated reference/inference texture pair on CPU."""
+        format_info = validate_matching_texture_pair_for_float_ops(
+            reference_texture=reference_texture,
+            inference_texture=inference_texture,
+            owner_name="MRSETextureMetric",
+        )
+        channel_count = resolve_channel_count(
+            format_channel_count=format_info.channel_count,
+            configured_channel_count=self.channel_count,
+            strict_match=False,
+            owner_name="MRSETextureMetric",
+        )
+
+        reference_np = reference_texture.to_numpy()
+        inference_np = inference_texture.to_numpy()
+
+        if reference_np.shape != inference_np.shape:
+            raise ValueError(
+                "MRSETextureMetric numpy shape mismatch after texture validation: "
+                f"reference={reference_np.shape}, inference={inference_np.shape}"
+            )
+
+        if reference_np.ndim not in (2, 3):
+            raise ValueError(
+                "MRSETextureMetric expects 2D or 3D numpy arrays from textures, got "
+                f"{reference_np.ndim} dims"
+            )
+
+        if reference_np.ndim == 2:
+            reference_view = reference_np[..., np.newaxis]
+            inference_view = inference_np[..., np.newaxis]
+        else:
+            reference_view = reference_np
+            inference_view = inference_np
+
+        if channel_count > reference_view.shape[-1]:
+            raise ValueError(
+                "MRSETextureMetric resolved channel count exceeds numpy channel dimension: "
+                f"resolved={channel_count}, available={reference_view.shape[-1]}"
+            )
+
+        # Keep CPU behavior consistent with the shader variant: for RGBA compare RGB only.
+        compared_channels = 3 if channel_count == 4 else channel_count
+        reference_cmp = reference_view[..., :compared_channels].astype(np.float64)
+        inference_cmp = inference_view[..., :compared_channels].astype(np.float64)
+        diff = reference_cmp - inference_cmp
+        relative = (diff * diff) / (reference_cmp * reference_cmp + self.epsilon)
+        return float(np.mean(relative))
+
+
+@dataclass
 class _MSETextureMetricGPUContext:
     """Cached GPU context for one input channel count."""
 
@@ -108,10 +203,20 @@ class _MSETextureMetricGPUContext:
     error_texture_resolution: tuple[int, int] | None = None
 
 
-class MSETextureMetricGPU:
-    """GPU mean squared error metric with lazy per-channel context caching."""
+class _PerPixelScalarTextureMetricGPU:
+    """Base for GPU metrics that reduce a per-pixel scalar error to a mean.
 
-    name: str = "mse_gpu"
+    Subclasses declare a Slang module (``_SHADER_PATH``) exposing per-channel
+    entry points named ``{_FUNCTION_BASE_NAME}{1,2,3,4}`` with the signature
+    ``(floatN reference, floatN candidate, inout float1 output)``. Each writes a
+    scalar error into an ``r32_float`` texture that is summed by a shared
+    :class:`ParallelReducer` and divided by the pixel count. Per-channel Slang
+    functions and the scratch error texture are cached lazily.
+    """
+
+    name: str = "scalar_gpu"
+    _SHADER_PATH: Path = EVALUATION_SHADER_PATH
+    _FUNCTION_BASE_NAME: str = "MeanSquaredError"
 
     def __init__(self, device: spy.Device) -> None:
         """Create the metric with reusable module state and one scalar reducer."""
@@ -119,7 +224,7 @@ class MSETextureMetricGPU:
         try:
             # In Slangpy 0.38.1, loading from file path is more robust than module name lookup.
             self.module = spy.Module.load_from_file(
-                device, EVALUATION_SHADER_PATH.as_posix()
+                device, self._SHADER_PATH.as_posix()
             )
         except Exception as exc:
             raise RuntimeError(
@@ -131,12 +236,11 @@ class MSETextureMetricGPU:
         self._contexts: dict[int, _MSETextureMetricGPUContext] = {}
         self._active_channel_count: int | None = None
 
-    @staticmethod
-    def _error_function_name(channel_count: int) -> str:
+    def _error_function_name(self, channel_count: int) -> str:
         if channel_count in _SUPPORTED_GPU_CHANNEL_COUNTS:
-            return f"MeanSquaredError{channel_count}"
+            return f"{self._FUNCTION_BASE_NAME}{channel_count}"
         raise ValueError(
-            "Unsupported channel_count for GPU MSE metric: "
+            f"Unsupported channel_count for GPU {self.name} metric: "
             f"{channel_count}. Supported channel counts are 1, 2, 3, and 4."
         )
 
@@ -196,11 +300,11 @@ class MSETextureMetricGPU:
     def compute(
         self, *, reference_texture: spy.Texture, inference_texture: spy.Texture
     ) -> float:
-        """Compute MSE for a validated reference/inference texture pair on GPU."""
+        """Compute the metric for a validated reference/inference pair on GPU."""
         format_info = validate_matching_texture_pair_for_float_ops(
             reference_texture=reference_texture,
             inference_texture=inference_texture,
-            owner_name="MSETextureMetricGPU",
+            owner_name=type(self).__name__,
         )
         channel_count = format_info.channel_count
 
@@ -212,6 +316,51 @@ class MSETextureMetricGPU:
         )
 
         context.squared_error_fn(reference_texture, inference_texture, error_texture)
-        total_squared_error = float(self.reducer.reduce_texture_sum(error_texture)[0])
+        total_error = float(self.reducer.reduce_texture_sum(error_texture)[0])
         pixel_count = reference_texture.width * reference_texture.height
-        return total_squared_error / float(pixel_count)
+        return total_error / float(pixel_count)
+
+
+class MSETextureMetricGPU(_PerPixelScalarTextureMetricGPU):
+    """GPU mean squared error metric with lazy per-channel context caching."""
+
+    name: str = "mse_gpu"
+    _SHADER_PATH: Path = EVALUATION_SHADER_PATH
+    _FUNCTION_BASE_NAME: str = "MeanSquaredError"
+
+
+class MRSETextureMetricGPU(_PerPixelScalarTextureMetricGPU):
+    """GPU mean relative squared error (relMSE) metric.
+
+    Identical machinery to :class:`MSETextureMetricGPU`; only the shader module
+    and entry-point name differ. The relative denominator and epsilon live in
+    ``mrse.slang`` (``MRSE_EPSILON``), kept in sync with :data:`MRSE_EPSILON`.
+    """
+
+    name: str = "mrse_gpu"
+    _SHADER_PATH: Path = MRSE_SHADER_PATH
+    _FUNCTION_BASE_NAME: str = "RelativeSquaredError"
+
+
+class RMSETextureMetricGPU:
+    """GPU root mean squared error metric: ``sqrt`` of :class:`MSETextureMetricGPU`.
+
+    Wraps an MSE metric instance so it inherits the per-channel context caching
+    and validation, taking the square root of the reduced mean.
+    """
+
+    name: str = "rmse_gpu"
+
+    def __init__(self, device: spy.Device) -> None:
+        """Create the metric backed by a reusable GPU MSE metric."""
+        self._mse = MSETextureMetricGPU(device)
+
+    def compute(
+        self, *, reference_texture: spy.Texture, inference_texture: spy.Texture
+    ) -> float:
+        """Compute RMSE for a validated reference/inference texture pair on GPU."""
+        mse = self._mse.compute(
+            reference_texture=reference_texture,
+            inference_texture=inference_texture,
+        )
+        return math.sqrt(mse)

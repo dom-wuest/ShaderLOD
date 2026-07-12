@@ -50,7 +50,16 @@ VALID_ACTIVATION_NAMES: frozenset[str] = frozenset(
 )
 
 VALID_METRIC_NAMES: frozenset[str] = frozenset(
-    ["mse_gpu", "mse_cpu", "flip_gpu", "flip_cpu"]
+    [
+        "mse_gpu",
+        "mse_cpu",
+        "rmse_gpu",
+        "rmse_cpu",
+        "mrse_gpu",
+        "mrse_cpu",
+        "flip_gpu",
+        "flip_cpu",
+    ]
 )
 
 VALID_MODEL_TYPES: frozenset[str] = frozenset(["mlp", "lut", "pysr"])
@@ -296,7 +305,8 @@ class ReferenceEvaluationConfig:
 @dataclass
 class EvaluationConfig:
     trajectory: TrajectoryConfig = field(default_factory=TrajectoryConfig)
-    metric: str = "mse_gpu"  # mse_gpu | mse_cpu | flip_gpu | flip_cpu
+    # mse_gpu | mse_cpu | rmse_gpu | rmse_cpu | mrse_gpu | mrse_cpu | flip_gpu | flip_cpu
+    metric: str = "mse_gpu"
     correctness_resolution: tuple[int, int] | None = None
     image_trajectory_point: float = 0.0
     save_reference_image: bool = True

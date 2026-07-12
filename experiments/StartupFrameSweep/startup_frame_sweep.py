@@ -141,7 +141,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--metric",
-        choices=["mse_gpu", "mse_cpu", "flip_gpu", "flip_cpu"],
+        choices=[
+            "mse_gpu",
+            "mse_cpu",
+            "rmse_gpu",
+            "rmse_cpu",
+            "mrse_gpu",
+            "mrse_cpu",
+            "flip_gpu",
+            "flip_cpu",
+        ],
         default=None,
         help="Correctness metric (candidate target only). Default: the run's own.",
     )

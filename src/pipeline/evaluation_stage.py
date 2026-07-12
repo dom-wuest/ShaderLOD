@@ -33,7 +33,15 @@ from training_loop.evaluation import (
     evaluate_renderer_pair,
     measure_renderer_performance,
 )
-from training_loop.metrics import MSETextureMetric, MSETextureMetricGPU, TextureMetric
+from training_loop.metrics import (
+    MRSETextureMetric,
+    MRSETextureMetricGPU,
+    MSETextureMetric,
+    MSETextureMetricGPU,
+    RMSETextureMetric,
+    RMSETextureMetricGPU,
+    TextureMetric,
+)
 from training_loop.trajectory import EvaluationTrajectory
 
 from .config import EvaluationConfig, RenderConfig
@@ -50,6 +58,14 @@ def _build_metric(name: str, device: spy.Device) -> TextureMetric:
         return MSETextureMetricGPU(device=device)
     if name == "mse_cpu":
         return MSETextureMetric()
+    if name == "rmse_gpu":
+        return RMSETextureMetricGPU(device=device)
+    if name == "rmse_cpu":
+        return RMSETextureMetric()
+    if name == "mrse_gpu":
+        return MRSETextureMetricGPU(device=device)
+    if name == "mrse_cpu":
+        return MRSETextureMetric()
     if name == "flip_gpu":
         return FLIPTextureMetricGPU(device=device)
     if name == "flip_cpu":

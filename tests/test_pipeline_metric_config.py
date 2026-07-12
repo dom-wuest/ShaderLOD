@@ -56,9 +56,38 @@ def test_flip_metric_names_are_valid() -> None:
     assert "mse_cpu" in VALID_METRIC_NAMES
 
 
+def test_rmse_mrse_metric_names_are_valid() -> None:
+    for name in ("rmse_gpu", "rmse_cpu", "mrse_gpu", "mrse_cpu"):
+        assert name in VALID_METRIC_NAMES
+
+
 def test_parse_config_accepts_flip_metric() -> None:
     cfg = parse_config(_base_config(evaluation={"metric": "flip_gpu"}))
     assert cfg.evaluation.metric == "flip_gpu"
+
+
+@pytest.mark.parametrize("metric", ["rmse_gpu", "rmse_cpu", "mrse_gpu", "mrse_cpu"])
+def test_parse_config_accepts_rmse_mrse_metric(metric: str) -> None:
+    cfg = parse_config(_base_config(evaluation={"metric": metric}))
+    assert cfg.evaluation.metric == metric
+
+
+@pytest.mark.parametrize("metric", ["rmse_gpu", "mrse_gpu"])
+def test_psnr_objective_rejects_rmse_mrse_metric(metric: str) -> None:
+    # PSNR's 10*log10(1/error) assumes error == MSE; rmse/mrse do not start with
+    # "mse", so the PSNR objective must reject them at config time.
+    with pytest.raises(PipelineError, match="log_speedup_psnr"):
+        parse_config(
+            _base_config(
+                evaluation={"metric": metric},
+                hpo={
+                    "objective": {
+                        "mode": "single",
+                        "formula": {"name": "log_speedup_psnr"},
+                    }
+                },
+            )
+        )
 
 
 def test_parse_config_rejects_unknown_metric() -> None:

@@ -402,7 +402,7 @@ sweep id (W&B mode) or the synthesised `ax-<run-id>` token (Ax mode);
 | Key                       | Type     | Default     | Notes |
 |---------------------------|----------|-------------|-------|
 | `trajectory`              | object   | linear time | Replay trajectory (see source). |
-| `metric`                  | string   | `"mse_gpu"` | `mse_gpu`, `mse_cpu`, `flip_gpu`, `flip_cpu`. |
+| `metric`                  | string   | `"mse_gpu"` | `mse_gpu`, `mse_cpu`, `rmse_gpu`, `rmse_cpu`, `mrse_gpu`, `mrse_cpu`, `flip_gpu`, `flip_cpu`. RMSE = `sqrt(MSE)`; MRSE is the mean relative squared error `(ref−cand)²/(ref²+0.01)`. |
 | `correctness_resolution`  | `[w, h]` | render res  | Overrides the evaluation resolution for **both** timing and correctness, so render time and error are measured at the same resolution. Unset → evaluate at `render` resolution. Dataset collection always uses `render`. |
 | `image_trajectory_point`  | float    | `0.0`       | `[0,1]` → still-image frame index. |
 | `save_reference_image`    | bool     | `true`      | Save `reference.exr` per trial. |

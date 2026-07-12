@@ -107,7 +107,7 @@ The evaluation loop logs one entry per frame under `eval/*` and summary values u
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `eval/metric_name` | string | Metric identifier used for the run (`mse_gpu`, `mse_cpu`, `flip_gpu`, `flip_cpu`). |
+| `eval/metric_name` | string | Metric identifier used for the run (`mse_gpu`, `mse_cpu`, `rmse_gpu`, `rmse_cpu`, `mrse_gpu`, `mrse_cpu`, `flip_gpu`, `flip_cpu`). |
 | `eval/num_frames` | int | Number of evaluated frame pairs. |
 | `eval/error_mean` | float | Mean frame-wise error scalar (MSE or FLIP, see `metric_name`). |
 | `eval/error_std` | float | Standard deviation of frame-wise error. |
