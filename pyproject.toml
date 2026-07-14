@@ -19,6 +19,7 @@ dependencies = [
     "pandas>=2.3.3",
     "pillow>=12.1.0",
     "plotly>=6.7.0",
+    "pynvml>=13.0.1",
     "pysr>=1.5.10",
     "scipy>=1.15.3",
     "seaborn>=0.13.2",

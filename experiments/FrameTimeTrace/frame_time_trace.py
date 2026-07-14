@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +67,18 @@ _C_MEAN = "#4c78a8"
 _C_STEADY = "#54a24b"
 _C_WARM = "#f58518"
 _C_OFF = "#b279a2"
+
+# GPU-metric palette (timeline / panel plots).
+_C_SM = "#e45756"  # SM clock
+_C_MEM = "#4c78a8"  # memory clock
+_C_GFX = "#f58518"  # graphics clock
+_C_UTILG = "#54a24b"  # gpu utilisation
+_C_UTILM = "#b279a2"  # memory utilisation
+_C_TEMP = "#e45756"  # temperature
+_C_POWER = "#f58518"  # power
+_C_DT = "#4c78a8"  # sample spacing diagnostic
+_C_THR = "#b279a2"  # throttle bits
+_C_REGION = "#54a24b"  # render-window shading
 
 
 # --------------------------------------------------------------------------- #
@@ -232,6 +246,34 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip the untimed pipeline pre-warm render (includes the one-time "
         "compile/upload cost in frame 0 of the first trace).",
+    )
+    # GPU monitoring (opt-in; zero overhead when absent — no subprocess is launched).
+    p.add_argument(
+        "--gpu-monitor",
+        action="store_true",
+        help="Record GPU clocks / throttle / util / temp / power in a separate process "
+        "(gpu_monitor.py) throughout cooldown+render, and emit the timeline plots. "
+        "Off by default so the experiment carries no monitoring overhead.",
+    )
+    p.add_argument(
+        "--gpu-sample-interval-ms",
+        type=float,
+        default=5.0,
+        help="[--gpu-monitor] NVML sampling interval in ms (default 5).",
+    )
+    p.add_argument(
+        "--gpu-device-index",
+        type=int,
+        default=0,
+        help="[--gpu-monitor] NVML device index to sample (default 0).",
+    )
+    p.add_argument(
+        "--gpu-zoom-pad-frac",
+        type=float,
+        default=0.5,
+        help="[--gpu-monitor] Padding around each render window in the render-zoom plot, "
+        "as a fraction of the window width (default 0.5; captures the post-submit GPU "
+        "drain burst).",
     )
     p.add_argument("--output", type=Path, default=None)
     return p.parse_args(argv)
@@ -475,6 +517,447 @@ def _plot_log(path, traces, smooth, *, cutoff, steady_mean, title):
 
 
 # --------------------------------------------------------------------------- #
+# GPU monitor (separate process)
+# --------------------------------------------------------------------------- #
+class _GpuMonitor:
+    """Handle to the gpu_monitor.py subprocess sampling NVML alongside the render."""
+
+    def __init__(self, proc: subprocess.Popen, metrics_csv: Path, stop_file: Path):
+        self.proc = proc
+        self.metrics_csv = metrics_csv
+        self.stop_file = stop_file
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Signal a clean exit via the stop-file, then wait / terminate as fallback."""
+        try:
+            self.stop_file.touch()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        try:
+            self.stop_file.unlink()
+        except OSError:
+            pass
+
+
+def _start_gpu_monitor(
+    out_dir: Path, *, interval_ms: float, device_index: int
+) -> _GpuMonitor | None:
+    """Launch gpu_monitor.py as its own OS process. Returns None if it fails to start."""
+    script = _THIS_DIR / "gpu_monitor.py"
+    metrics_csv = out_dir / "gpu_metrics.csv"
+    stop_file = out_dir / ".monitor_stop"
+    if stop_file.exists():
+        stop_file.unlink()
+    cmd = [
+        sys.executable,
+        str(script),
+        "--out",
+        str(metrics_csv),
+        "--interval-ms",
+        str(interval_ms),
+        "--device-index",
+        str(device_index),
+        "--stop-file",
+        str(stop_file),
+    ]
+    print(
+        f"  starting GPU monitor (every {interval_ms:g} ms, device {device_index}) ..."
+    )
+    proc = subprocess.Popen(cmd)
+    time.sleep(0.3)  # let NVML init + the first samples land before we cool / render
+    if proc.poll() is not None:
+        print(
+            "  WARNING: GPU monitor exited immediately; continuing without GPU metrics"
+        )
+        return None
+    return _GpuMonitor(proc, metrics_csv, stop_file)
+
+
+def _write_monitor_windows(path: Path, windows: list[dict[str, float]]) -> None:
+    """Per-repeat cooldown/render epoch bounds so the plot can align to the metrics."""
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(
+            ["repeat", "cooldown_start_epoch", "render_start_epoch", "render_end_epoch"]
+        )
+        for win in windows:
+            w.writerow(
+                [
+                    int(win["repeat"]),
+                    f"{win['cooldown_start_epoch']:.6f}",
+                    f"{win['render_start_epoch']:.6f}",
+                    f"{win['render_end_epoch']:.6f}",
+                ]
+            )
+
+
+_GPU_NUM_COLS = [
+    "epoch",
+    "sm_mhz",
+    "mem_mhz",
+    "gfx_mhz",
+    "util_gpu",
+    "util_mem",
+    "temp_c",
+    "power_w",
+    "pstate",
+    "throttle_bits",
+]
+
+
+def _load_gpu_metrics(path: Path) -> dict[str, Any]:
+    """Read gpu_metrics.csv -> numeric columns as float arrays (blanks -> NaN)."""
+    with path.open("r", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+
+    def _col(name: str) -> np.ndarray:
+        out = np.empty(len(rows), dtype=np.float64)
+        for i, r in enumerate(rows):
+            try:
+                out[i] = float(r.get(name, "") or "nan")
+            except ValueError:
+                out[i] = np.nan
+        return out
+
+    data: dict[str, Any] = {name: _col(name) for name in _GPU_NUM_COLS}
+    data["throttle_reasons"] = [r.get("throttle_reasons", "") for r in rows]
+    return data
+
+
+def _shade_render_regions(ax, windows, t0: float, *, label: bool = True) -> None:
+    """Shade each render window + draw its start/end lines on the shared time axis."""
+    for i, win in enumerate(windows):
+        s = win["render_start_epoch"] - t0
+        e = win["render_end_epoch"] - t0
+        ax.axvspan(
+            s,
+            e,
+            color=_C_REGION,
+            alpha=0.10,
+            lw=0,
+            zorder=0,
+            label=("render window" if (label and i == 0) else None),
+        )
+        ax.axvline(s, color=_C_REGION, ls="--", lw=0.8, alpha=0.7, zorder=1)
+        ax.axvline(e, color=_C_REGION, ls="--", lw=0.8, alpha=0.7, zorder=1)
+
+
+def _plot_gpu_timeline(
+    path: Path,
+    gpu: dict[str, Any],
+    windows: list[dict[str, float]],
+    np_traces: list[np.ndarray],
+    *,
+    cutoff: int,
+    ignore_first: int,
+    shader_id: str,
+) -> None:
+    """Render-time trace stacked above SM/memory clocks on a shared wall-clock axis."""
+    epoch = gpu["epoch"]
+    if epoch.size == 0 or not windows:
+        return
+    t0 = float(np.nanmin(epoch))
+    rel = epoch - t0
+
+    fig, (ax_top, ax_clk) = plt.subplots(
+        2,
+        1,
+        sharex=True,
+        figsize=(12, 7.5),
+        gridspec_kw={"height_ratios": [1.0, 1.5]},
+    )
+
+    # Top: per-frame render time, frames even-spread across each recorded render window.
+    matrix = _stack(np_traces)
+    lo, hi = _fine_band(matrix, ignore_first, None, None)
+    for r, trace in enumerate(np_traces):
+        if r >= len(windows):
+            break
+        s = windows[r]["render_start_epoch"] - t0
+        e = windows[r]["render_end_epoch"] - t0
+        xs = np.linspace(s, e, trace.size) if trace.size > 1 else np.array([s])
+        ax_top.plot(
+            xs,
+            trace,
+            "-",
+            lw=0.7,
+            alpha=0.85,
+            color=_C_RAW,
+            label=("per-frame render time" if r == 0 else None),
+        )
+    steady_mean = float(matrix[:, cutoff:].mean())
+    ax_top.axhline(
+        steady_mean,
+        ls="--",
+        lw=1.0,
+        color=_C_STEADY,
+        label=f"steady mean ({steady_mean:.3f} ms)",
+    )
+    ax_top.set_ylim(lo, hi)
+    ax_top.set_ylabel("render time (ms)")
+    ax_top.set_title(f"GPU clocks vs render time — {shader_id}")
+    _shade_render_regions(ax_top, windows, t0)
+    ax_top.legend(frameon=False, fontsize=8, loc="upper right")
+
+    # Bottom: SM (+graphics) clock on the left axis, memory clock on a separate right axis.
+    ax_mem = ax_clk.twinx()
+    ax_mem.grid(False)
+    ax_clk.plot(
+        rel, gpu["sm_mhz"], "-", lw=1.0, color=_C_SM, marker=".", ms=2, label="SM clock"
+    )
+    ax_clk.plot(
+        rel,
+        gpu["gfx_mhz"],
+        "--",
+        lw=0.8,
+        color=_C_GFX,
+        alpha=0.7,
+        label="graphics clock",
+    )
+    ax_mem.plot(
+        rel,
+        gpu["mem_mhz"],
+        "-",
+        lw=1.0,
+        color=_C_MEM,
+        marker=".",
+        ms=2,
+        label="memory clock",
+    )
+    _shade_render_regions(ax_clk, windows, t0, label=False)
+    ax_clk.set_xlabel("time since monitor start (s)")
+    ax_clk.set_ylabel("SM / graphics clock (MHz)", color=_C_SM)
+    ax_mem.set_ylabel("memory clock (MHz)", color=_C_MEM)
+    ax_clk.tick_params(axis="y", colors=_C_SM)
+    ax_mem.tick_params(axis="y", colors=_C_MEM)
+    l1, la1 = ax_clk.get_legend_handles_labels()
+    l2, la2 = ax_mem.get_legend_handles_labels()
+    ax_clk.legend(l1 + l2, la1 + la2, frameon=False, fontsize=8, loc="upper right")
+
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _plot_gpu_metrics_panels(
+    path: Path,
+    gpu: dict[str, Any],
+    windows: list[dict[str, float]],
+    *,
+    shader_id: str,
+) -> None:
+    """Multi-panel timeline: clocks, util, temp+power, sample-Δt diagnostic, throttle."""
+    epoch = gpu["epoch"]
+    if epoch.size == 0:
+        return
+    t0 = float(np.nanmin(epoch))
+    rel = epoch - t0
+
+    fig, axes = plt.subplots(
+        5,
+        1,
+        sharex=True,
+        figsize=(12, 12),
+        gridspec_kw={"height_ratios": [1.4, 1.0, 1.0, 1.0, 0.8]},
+    )
+    ax_clk, ax_util, ax_tp, ax_dt, ax_thr = axes
+
+    # Clocks (SM/graphics left, memory right).
+    ax_mem = ax_clk.twinx()
+    ax_mem.grid(False)
+    ax_clk.plot(
+        rel, gpu["sm_mhz"], "-", lw=1.0, color=_C_SM, marker=".", ms=2, label="SM"
+    )
+    ax_clk.plot(
+        rel, gpu["gfx_mhz"], "--", lw=0.8, color=_C_GFX, alpha=0.7, label="graphics"
+    )
+    ax_mem.plot(
+        rel, gpu["mem_mhz"], "-", lw=1.0, color=_C_MEM, marker=".", ms=2, label="memory"
+    )
+    ax_clk.set_ylabel("SM / gfx (MHz)", color=_C_SM)
+    ax_mem.set_ylabel("mem (MHz)", color=_C_MEM)
+    ax_clk.tick_params(axis="y", colors=_C_SM)
+    ax_mem.tick_params(axis="y", colors=_C_MEM)
+    ax_clk.set_title(f"GPU metrics timeline — {shader_id}")
+    l1, la1 = ax_clk.get_legend_handles_labels()
+    l2, la2 = ax_mem.get_legend_handles_labels()
+    ax_clk.legend(l1 + l2, la1 + la2, frameon=False, fontsize=8, loc="upper right")
+
+    # Utilisation.
+    ax_util.plot(rel, gpu["util_gpu"], "-", lw=1.0, color=_C_UTILG, label="GPU util %")
+    ax_util.plot(rel, gpu["util_mem"], "-", lw=1.0, color=_C_UTILM, label="mem util %")
+    ax_util.set_ylabel("utilisation (%)")
+    ax_util.set_ylim(-2, 102)
+    ax_util.legend(frameon=False, fontsize=8, loc="upper right")
+
+    # Temperature + power.
+    ax_pw = ax_tp.twinx()
+    ax_pw.grid(False)
+    ax_tp.plot(rel, gpu["temp_c"], "-", lw=1.0, color=_C_TEMP, label="temp")
+    ax_pw.plot(rel, gpu["power_w"], "-", lw=1.0, color=_C_POWER, label="power")
+    ax_tp.set_ylabel("temp (°C)", color=_C_TEMP)
+    ax_pw.set_ylabel("power (W)", color=_C_POWER)
+    ax_tp.tick_params(axis="y", colors=_C_TEMP)
+    ax_pw.tick_params(axis="y", colors=_C_POWER)
+
+    # Sample-spacing diagnostic: Δt between consecutive samples (flat == even sampling).
+    if rel.size > 1:
+        dt_ms = np.diff(rel) * 1000.0
+        ax_dt.plot(rel[1:], dt_ms, "-", lw=0.7, color=_C_DT, alpha=0.8)
+        med = float(np.nanmedian(dt_ms))
+        ax_dt.axhline(
+            med, ls="--", lw=1.0, color=_C_SMOOTH, label=f"median Δt {med:.2f} ms"
+        )
+        ax_dt.legend(frameon=False, fontsize=8, loc="upper right")
+    ax_dt.set_ylabel("sample Δt (ms)")
+
+    # Throttle-reason bitmask.
+    ax_thr.step(rel, gpu["throttle_bits"], where="post", lw=1.0, color=_C_THR)
+    ax_thr.set_ylabel("throttle bits")
+    ax_thr.set_xlabel("time since monitor start (s)")
+
+    for ax in (ax_clk, ax_util, ax_tp, ax_dt, ax_thr):
+        _shade_render_regions(ax, windows, t0, label=False)
+
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _plot_gpu_render_zoom(
+    path: Path,
+    gpu: dict[str, Any],
+    windows: list[dict[str, float]],
+    *,
+    shader_id: str,
+    pad_frac: float = 0.5,
+) -> None:
+    """Zoom to each render window only: clocks (SM/mem) + utilisation, one column/repeat.
+
+    A ``pad_frac`` margin around each window is included because the actual GPU-busy burst
+    lands slightly after ``render_end`` (frames drain in the single ``device.wait()``).
+    """
+    epoch = gpu["epoch"]
+    if epoch.size == 0 or not windows:
+        return
+    t0 = float(np.nanmin(epoch))
+    rel = epoch - t0
+    ncol = len(windows)
+
+    fig, axes = plt.subplots(
+        2,
+        ncol,
+        figsize=(6.5 * ncol, 7.0),
+        squeeze=False,
+        gridspec_kw={"height_ratios": [1.4, 1.0]},
+    )
+    for c, win in enumerate(windows):
+        s = win["render_start_epoch"] - t0
+        e = win["render_end_epoch"] - t0
+        pad = pad_frac * max(e - s, 1e-3)
+        x0, x1 = s - pad, e + pad
+        mask = (rel >= x0) & (rel <= x1)
+
+        ax_clk = axes[0][c]
+        ax_util = axes[1][c]
+
+        # Clocks: SM/graphics left, memory right (separate scale).
+        ax_mem = ax_clk.twinx()
+        ax_mem.grid(False)
+        ax_clk.plot(
+            rel[mask],
+            gpu["sm_mhz"][mask],
+            "-",
+            lw=1.2,
+            color=_C_SM,
+            marker=".",
+            ms=3,
+            label="SM clock",
+        )
+        ax_clk.plot(
+            rel[mask],
+            gpu["gfx_mhz"][mask],
+            "--",
+            lw=0.9,
+            color=_C_GFX,
+            alpha=0.7,
+            label="graphics clock",
+        )
+        ax_mem.plot(
+            rel[mask],
+            gpu["mem_mhz"][mask],
+            "-",
+            lw=1.2,
+            color=_C_MEM,
+            marker=".",
+            ms=3,
+            label="memory clock",
+        )
+        ax_clk.set_ylabel("SM / graphics clock (MHz)", color=_C_SM)
+        ax_mem.set_ylabel("memory clock (MHz)", color=_C_MEM)
+        ax_clk.tick_params(axis="y", colors=_C_SM)
+        ax_mem.tick_params(axis="y", colors=_C_MEM)
+        ax_clk.set_title(f"render {c}" if ncol > 1 else f"{shader_id} — render window")
+
+        # Utilisation.
+        ax_util.plot(
+            rel[mask],
+            gpu["util_gpu"][mask],
+            "-",
+            lw=1.2,
+            color=_C_UTILG,
+            marker=".",
+            ms=3,
+            label="GPU util %",
+        )
+        ax_util.plot(
+            rel[mask],
+            gpu["util_mem"][mask],
+            "-",
+            lw=1.2,
+            color=_C_UTILM,
+            marker=".",
+            ms=3,
+            label="mem util %",
+        )
+        ax_util.set_ylabel("utilisation (%)")
+        ax_util.set_ylim(-2, 102)
+        ax_util.set_xlabel("time since monitor start (s)")
+
+        # Shade the exact render window on both panels.
+        for ax in (ax_clk, ax_util):
+            ax.axvspan(
+                s,
+                e,
+                color=_C_REGION,
+                alpha=0.12,
+                lw=0,
+                label=("render window" if ax is ax_clk else None),
+            )
+            ax.axvline(s, color=_C_REGION, ls="--", lw=0.9, alpha=0.8)
+            ax.axvline(e, color=_C_REGION, ls="--", lw=0.9, alpha=0.8)
+            ax.set_xlim(x0, x1)
+
+        l1, la1 = ax_clk.get_legend_handles_labels()
+        l2, la2 = ax_mem.get_legend_handles_labels()
+        ax_clk.legend(l1 + l2, la1 + la2, frameon=False, fontsize=8, loc="upper right")
+        ax_util.legend(frameon=False, fontsize=8, loc="upper right")
+
+    fig.suptitle(f"GPU clocks + utilisation during rendering — {shader_id}")
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+
+
+# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> int:
@@ -517,6 +1000,16 @@ def main(argv: list[str] | None = None) -> int:
         device, config, width=int(args.width), height=int(args.height)
     )
 
+    # Optional GPU monitor: launched before pre-warm so it samples the whole timeline
+    # (pre-warm + every cooldown + every render). Off by default -> no subprocess at all.
+    monitor = None
+    if args.gpu_monitor:
+        monitor = _start_gpu_monitor(
+            out_dir,
+            interval_ms=float(args.gpu_sample_interval_ms),
+            device_index=int(args.gpu_device_index),
+        )
+
     # Force shader-pipeline + resource creation up front so the one-time compile/upload
     # cost is not counted as frame-0 warmup (the following cooldown re-cools the clocks).
     if not args.no_prewarm:
@@ -525,27 +1018,44 @@ def main(argv: list[str] | None = None) -> int:
         device.wait()
 
     traces: list[list[float]] = []
-    for r in range(repeats):
-        print(f"\n[trace {r + 1}/{repeats}]")
-        _cooldown(args.cooldown)
-        t0 = time.perf_counter()
-        trace = _capture_trace(
-            renderer=renderer,
-            uniforms=uniforms,
-            device=device,
-            num_frames=n,
-            chunk=int(args.chunk_size),
-        )
-        dt = time.perf_counter() - t0
-        arr = np.asarray(trace, dtype=np.float64)
-        warm_mean = float(arr[:cutoff].mean()) if cutoff > 0 else float("nan")
-        steady = arr[cutoff:]
-        print(
-            f"    captured {arr.size} frames in {dt:.1f}s  "
-            f"warmup_mean={warm_mean:.4f}  steady_mean={steady.mean():.4f}  "
-            f"steady_std={steady.std():.4f} ms"
-        )
-        traces.append(trace)
+    windows: list[dict[str, float]] = []
+    try:
+        for r in range(repeats):
+            print(f"\n[trace {r + 1}/{repeats}]")
+            cooldown_start = time.time()
+            _cooldown(args.cooldown)
+            render_start = time.time()
+            t0 = time.perf_counter()
+            trace = _capture_trace(
+                renderer=renderer,
+                uniforms=uniforms,
+                device=device,
+                num_frames=n,
+                chunk=int(args.chunk_size),
+            )
+            dt = time.perf_counter() - t0
+            render_end = time.time()
+            arr = np.asarray(trace, dtype=np.float64)
+            warm_mean = float(arr[:cutoff].mean()) if cutoff > 0 else float("nan")
+            steady = arr[cutoff:]
+            print(
+                f"    captured {arr.size} frames in {dt:.1f}s  "
+                f"warmup_mean={warm_mean:.4f}  steady_mean={steady.mean():.4f}  "
+                f"steady_std={steady.std():.4f} ms"
+            )
+            traces.append(trace)
+            windows.append(
+                {
+                    "repeat": r,
+                    "cooldown_start_epoch": cooldown_start,
+                    "render_start_epoch": render_start,
+                    "render_end_epoch": render_end,
+                }
+            )
+    finally:
+        # Always stop the monitor (even on error) so it never lingers sampling forever.
+        if monitor is not None:
+            monitor.stop()
 
     # CSVs.
     np_traces = [np.asarray(t, dtype=np.float64) for t in traces]
@@ -590,6 +1100,45 @@ def main(argv: list[str] | None = None) -> int:
         shader_id=args.shader_id,
     )
 
+    # GPU timeline plots (only when the monitor ran and produced samples).
+    gpu_names: list[str] = []
+    metrics_csv = out_dir / "gpu_metrics.csv"
+    if monitor is not None and metrics_csv.exists():
+        _write_monitor_windows(out_dir / "monitor_windows.csv", windows)
+        gpu = _load_gpu_metrics(metrics_csv)
+        if gpu["epoch"].size:
+            _plot_gpu_timeline(
+                out_dir / "gpu_timeline.png",
+                gpu,
+                windows,
+                np_traces,
+                cutoff=cutoff,
+                ignore_first=ignore_first,
+                shader_id=args.shader_id,
+            )
+            _plot_gpu_metrics_panels(
+                out_dir / "gpu_metrics_panels.png",
+                gpu,
+                windows,
+                shader_id=args.shader_id,
+            )
+            _plot_gpu_render_zoom(
+                out_dir / "gpu_render_zoom.png",
+                gpu,
+                windows,
+                shader_id=args.shader_id,
+                pad_frac=float(args.gpu_zoom_pad_frac),
+            )
+            gpu_names = [
+                "gpu_metrics.csv",
+                "monitor_windows.csv",
+                "gpu_timeline.png",
+                "gpu_metrics_panels.png",
+                "gpu_render_zoom.png",
+            ]
+        else:
+            print("  WARNING: GPU monitor produced no samples; skipping GPU plots")
+
     print("\nDone. Wrote:")
     names = ["frametimes.csv", "summary.csv"]
     if repeats > 1:
@@ -599,6 +1148,7 @@ def main(argv: list[str] | None = None) -> int:
         "frametime_log.png",
         "steady_state_hist.png",
     ]
+    names += gpu_names
     for name in names:
         print(f"  {out_dir / name}")
     return 0
