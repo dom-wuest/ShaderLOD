@@ -14,7 +14,9 @@ from .spec import PlotSpec, SubPlotSpec
 
 
 def _has_training(run: RunData) -> bool:
-    return any(getattr(t, "training_history", None) is not None for t in run.trials)
+    # Cheap flag computed at load time (no protobuf parse). The loss history
+    # itself is parsed lazily when the Training tab is opened.
+    return run.has_wandb_history
 
 
 def _profiling_on(run: RunData) -> bool:
@@ -39,6 +41,7 @@ INSPECTOR_PLOTS: list[PlotSpec] = [
         "Training",
         training.make_training_figure,
         applies_to=_has_training,
+        lazy=True,
     ),
     PlotSpec("pareto", "Pareto", pareto.make_pareto_figure),
     PlotSpec(
@@ -53,6 +56,7 @@ INSPECTOR_PLOTS: list[PlotSpec] = [
         duration.make_duration_breakdown_figure,
         applies_to=_profiling_on,
         reacts_to_selection=False,
+        lazy=True,
         graph_config={"displayModeBar": False},
         graph_style={"height": "160px"},
         subplots=(
@@ -86,19 +90,26 @@ class _GraphEntry:
     applies_to: Callable[[RunData], bool]
     reacts_to_selection: bool
     is_subplot: bool
+    lazy: bool
 
 
 def flatten_inspector_graphs() -> list[_GraphEntry]:
     """All graph ids (tabs + their subplots) in DOM order, with build info.
 
-    Subplots inherit their parent's ``reacts_to_selection`` (the fine duration
-    breakdowns, like the parent duration plot, are built on run-open only).
+    Subplots inherit their parent's ``reacts_to_selection`` and ``lazy`` (the
+    fine duration breakdowns, like the parent duration plot, are built on tab
+    open only).
     """
     entries: list[_GraphEntry] = []
     for spec in INSPECTOR_PLOTS:
         entries.append(
             _GraphEntry(
-                spec.id, spec.build, spec.applies_to, spec.reacts_to_selection, False
+                spec.id,
+                spec.build,
+                spec.applies_to,
+                spec.reacts_to_selection,
+                False,
+                spec.lazy,
             )
         )
         for sub in spec.subplots:
@@ -109,9 +120,18 @@ def flatten_inspector_graphs() -> list[_GraphEntry]:
                     sub.applies_to,
                     spec.reacts_to_selection,
                     True,
+                    spec.lazy,
                 )
             )
     return entries
+
+
+def tab_graph_ids() -> dict[str, list[str]]:
+    """Map each tab id → the graph ids rendered inside it (tab + its subplots)."""
+    return {
+        spec.id: [spec.id, *(sub.id for sub in spec.subplots)]
+        for spec in INSPECTOR_PLOTS
+    }
 
 
 def spec_by_id() -> dict[str, PlotSpec]:

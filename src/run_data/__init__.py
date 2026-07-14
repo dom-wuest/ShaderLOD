@@ -19,10 +19,11 @@ from .models import (
     TrialData,
 )
 from .objective import is_multi_objective, objective_mode, score_objective
-from .run import load_run
+from .run import ensure_training_history, load_run
 
 __all__ = [
     "load_run",
+    "ensure_training_history",
     "load_output_index",
     "RunData",
     "RunIndexData",

@@ -5,13 +5,15 @@ from __future__ import annotations
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from run_data import RunData
+from run_data import RunData, ensure_training_history
 
 from .style import COLORS, axis, trial_label
 
 
 def make_training_figure(run: RunData, selected_id: str | None) -> go.Figure:
     """Side-by-side: training loss (left) and validation loss (right)."""
+    # Parse the W&B loss protobufs on demand (deferred out of ``load_run``).
+    ensure_training_history(run)
     loss_metric = next(
         (
             t.training_history.loss_metric

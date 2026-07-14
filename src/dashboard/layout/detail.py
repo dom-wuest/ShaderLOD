@@ -44,11 +44,21 @@ def _build_plot_tabs() -> dcc.Tabs:
         tabs.append(
             dcc.Tab(
                 label=spec.label,
+                value=spec.id,
                 id={"type": "detail-plot-tab", "id": spec.id},
                 children=children,
             )
         )
-    return dcc.Tabs(tabs, vertical=True, style={"height": "100%"})
+    # ``value`` (the active tab) drives lazy plot loading — see the inspector
+    # figure callback. Default to the cheap, always-present Evaluation tab so
+    # the W&B-backed Training/Duration plots aren't built on run-open.
+    return dcc.Tabs(
+        tabs,
+        id="detail-plot-tabs",
+        value="eval",
+        vertical=True,
+        style={"height": "100%"},
+    )
 
 
 def build_detail_view() -> html.Div:

@@ -97,6 +97,17 @@ def build_layout(
                                     "marginLeft": "8px",
                                 },
                             ),
+                            # Transient confirmation for the run-list copy-id button.
+                            html.Span(
+                                id="copy-id-toast",
+                                children="",
+                                style={
+                                    "color": C_ACCENT,
+                                    "fontSize": "11px",
+                                    "fontWeight": "600",
+                                    "marginLeft": "12px",
+                                },
+                            ),
                             html.Button(
                                 "Compare",
                                 id="compare-btn",

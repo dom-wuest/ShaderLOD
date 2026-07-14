@@ -19,7 +19,7 @@ from ..components.formatting import _backend_badge, _remote_badge
 from ..components.image_panel import _ERROR_MODE_LABELS, _image_comparison_children
 from ..components.run_list import _remote_run_placeholder
 from ..components.tables import _build_table, _styles_with_selection
-from ..registry import flatten_inspector_graphs
+from ..registry import flatten_inspector_graphs, tab_graph_ids
 from ..state import get_run
 from ..theme import (
     _BACK_HIDDEN,
@@ -155,16 +155,17 @@ def register(app, *, sync_available: bool) -> None:
             tab_styles,
         )
 
-    # ── Registry-driven plot figures (run open OR trial selection) ───────────
+    # ── Registry-driven plot figures (run open, trial selection, or tab open) ─
     @app.callback(
         Output({"type": "detail-plot", "id": ALL}, "figure"),
         Input("detail-selection-store", "data"),
         Input("selected-run-store", "data"),
         Input("download-complete-store", "data"),
+        Input("detail-plot-tabs", "value"),
         State({"type": "detail-plot", "id": ALL}, "id"),
         prevent_initial_call=True,
     )
-    def render_detail_plots(selected_row, run_path, _dl, graph_ids):
+    def render_detail_plots(selected_row, run_path, _dl, active_tab, graph_ids):
         if not _is_local(run_path):
             return [
                 placeholder_figure("Select a run to inspect it here") for _ in graph_ids
@@ -173,12 +174,30 @@ def register(app, *, sync_available: bool) -> None:
         run = get_run(run_path)
         _, selected_id = _resolve_display_trial(run, selected_row)
         is_selection_trigger = ctx.triggered_id == "detail-selection-store"
+        is_tab_trigger = ctx.triggered_id == "detail-plot-tabs"
+
+        # Graphs belonging to the currently-open tab (tab + its subplots). Lazy
+        # (W&B-backed) plots are built only while their tab is active; switching
+        # tabs rebuilds just the newly-opened tab, not the eager plots.
+        active_ids = set(
+            tab_graph_ids().get(active_tab, [active_tab] if active_tab else [])
+        )
 
         entries = {e.id: e for e in flatten_inspector_graphs()}
         out = []
         for gid in graph_ids:  # iterate in the order Dash provides — see plan
             entry = entries.get(gid["id"])
             if entry is None:
+                out.append(no_update)
+                continue
+            in_active_tab = gid["id"] in active_ids
+            if is_tab_trigger:
+                # Tab switch: only (re)build the tab that was just opened.
+                if not in_active_tab:
+                    out.append(no_update)
+                    continue
+            elif entry.lazy and not in_active_tab:
+                # Run-open / selection / download: skip lazy plots not on view.
                 out.append(no_update)
                 continue
             if not entry.applies_to(run):

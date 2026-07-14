@@ -105,6 +105,7 @@ def _run_row(run: RunIndexData) -> dict:
     is_success = (run.status or "").lower() in ("success", "succeeded")
     return {
         "run_path": str(run.run_dir),
+        "copy_id": "⧉",
         "name": run.name or run.run_id,
         "run_id": run.run_id,
         "shader_id": run.shader_id,
@@ -176,6 +177,7 @@ def _make_run_table(
         run_id = row.get("run_id")
         if run_id:
             cell_tips["name"] = {"value": f"run-id: `{run_id}`", "type": "markdown"}
+            cell_tips["copy_id"] = {"value": "Copy run-id", "type": "text"}
 
         if experiment_meta:
             key = row.get("experiment")
@@ -193,6 +195,7 @@ def _make_run_table(
     return dash_table.DataTable(
         id=table_id,
         columns=[
+            {"name": "", "id": "copy_id"},
             {"name": "name", "id": "name"},
             {"name": "shader-id", "id": "shader_id"},
             {"name": "target-function", "id": "target_function"},
@@ -234,6 +237,16 @@ def _make_run_table(
             "whiteSpace": "nowrap",
             "cursor": "pointer",
         },
+        style_cell_conditional=[
+            {
+                "if": {"column_id": "copy_id"},
+                "width": "26px",
+                "minWidth": "26px",
+                "maxWidth": "26px",
+                "textAlign": "center",
+                "padding": "4px 0",
+            },
+        ],
         style_data_conditional=cast(
             Any,
             [

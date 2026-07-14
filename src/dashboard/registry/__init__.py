@@ -5,6 +5,7 @@ from .inspector import (
     INSPECTOR_PLOTS,
     flatten_inspector_graphs,
     spec_by_id,
+    tab_graph_ids,
 )
 from .spec import ComparePlotSpec, PlotSpec, SubPlotSpec
 
@@ -16,4 +17,5 @@ __all__ = [
     "ComparePlotSpec",
     "flatten_inspector_graphs",
     "spec_by_id",
+    "tab_graph_ids",
 ]

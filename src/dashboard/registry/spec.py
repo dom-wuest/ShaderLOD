@@ -36,6 +36,9 @@ class PlotSpec:
     applies_to: Callable[[RunData], bool] = lambda run: True
     # False => only built when the run opens, never re-built on trial selection.
     reacts_to_selection: bool = True
+    # True => never built on run-open; built only when its tab is selected. Use
+    # for W&B-backed plots whose data is slow to fetch (loss history, duration).
+    lazy: bool = False
     graph_config: dict = field(default_factory=lambda: {"displayModeBar": True})
     graph_style: dict | None = None
     subplots: tuple[SubPlotSpec, ...] = ()

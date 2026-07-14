@@ -16,6 +16,7 @@ from .config import (
 from .models import RunData, TrainingHistory, TrialData
 from .wandb_io import (
     fetch_wandb_run_names,
+    has_local_training_data,
     load_dataset_stats,
     load_wandb_history,
     read_wandb_run_meta,
@@ -128,11 +129,10 @@ def load_run(run_dir: str | Path) -> RunData:
             error_max = pick_error_value(report, "max")
             metric_name = report.get("metric_name")
 
+        # Loss history is parsed lazily (see ``ensure_training_history``) — it
+        # is the slowest part of loading a run and is only needed when the
+        # Training tab is opened.
         training_history: TrainingHistory | None = None
-        if wandb_dir.exists():
-            training_history = load_wandb_history(wandb_dir, trial_id)
-            if training_history is not None:
-                training_history.loss_metric = hparams.get("loss", "L2Relative")
 
         def _pick_image(stem: str) -> Path:
             exr = trial_dir / f"{stem}.exr"
@@ -254,5 +254,28 @@ def load_run(run_dir: str | Path) -> RunData:
         score_min=_constraints[2],
         name=summary.get("name") or config.get("name"),
         experiment=summary.get("experiment") or config.get("experiment"),
+        has_wandb_history=has_local_training_data(wandb_dir),
         pysr_stats=pysr_stats,
     )
+
+
+def ensure_training_history(run: RunData) -> None:
+    """Lazily parse per-trial W&B loss history into ``run.trials``.
+
+    No-op after the first call for a given (cached) ``RunData``. Skipped
+    entirely when the run has no local W&B run dirs. This is deliberately
+    deferred out of :func:`load_run` because the protobuf scan is the slowest
+    part of loading a run and is only needed by the Training-loss plot.
+    """
+    if run.training_history_loaded:
+        return
+    wandb_dir = run.run_dir / "wandb"
+    if wandb_dir.exists():
+        for trial in run.trials:
+            if trial.training_history is not None:
+                continue
+            th = load_wandb_history(wandb_dir, trial.trial_id)
+            if th is not None:
+                th.loss_metric = trial.hparams.get("loss", "L2Relative")
+                trial.training_history = th
+    run.training_history_loaded = True

@@ -79,6 +79,13 @@ def register(app) -> None:
                 active_cell = active_cells[idx]
                 if active_cell is None:
                     return no_update, no_update, noop_cells
+                # The copy-id column is handled by a clientside clipboard callback.
+                # A click there must not navigate; and we must NOT clear active_cell
+                # here — this callback outputs active_cell, so it runs before the
+                # clientside one, and clearing it would make the clientside read a
+                # null cell. Leaving it set lets the clientside read the run-id.
+                if active_cell.get("column_id") == "copy_id":
+                    return no_update, no_update, noop_cells
                 # Clear this table's active_cell so re-clicking the same row re-fires.
                 cleared = list(noop_cells)
                 cleared[idx] = None
@@ -196,3 +203,40 @@ def register(app) -> None:
             new_rows.append(sorted_rows)
             new_selected.append(new_sel)
         return new_rows, new_selected
+
+    # Copy the clicked row's run-id to the clipboard (clientside so it can use
+    # the browser clipboard API). The navigation callback above suppresses the
+    # run-open that a copy-cell click would otherwise trigger.
+    app.clientside_callback(
+        """
+        function(activeCells, allData, ids) {
+            const ctx = window.dash_clientside.callback_context;
+            const noUpdate = window.dash_clientside.no_update;
+            if (!ctx.triggered || !ctx.triggered.length) return noUpdate;
+            const propId = ctx.triggered[0].prop_id;
+            const idStr = propId.substring(0, propId.lastIndexOf('.'));
+            let triggeredId;
+            try { triggeredId = JSON.parse(idStr); } catch (e) { return noUpdate; }
+            let idx = -1;
+            for (let i = 0; i < ids.length; i++) {
+                if (ids[i].type === triggeredId.type &&
+                    ids[i].suite === triggeredId.suite) { idx = i; break; }
+            }
+            if (idx < 0) return noUpdate;
+            const cell = activeCells[idx];
+            if (!cell || cell.column_id !== 'copy_id') return noUpdate;
+            const row = (allData[idx] || [])[cell.row] || {};
+            const runId = row.run_id;
+            if (!runId) return noUpdate;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(runId);
+            }
+            return 'Copied ' + runId + ' \\u2713';
+        }
+        """,
+        Output("copy-id-toast", "children"),
+        Input({"type": "run-index-table", "suite": ALL}, "active_cell"),
+        State({"type": "run-index-table", "suite": ALL}, "data"),
+        State({"type": "run-index-table", "suite": ALL}, "id"),
+        prevent_initial_call=True,
+    )

@@ -58,29 +58,47 @@ def make_frame_timeline_figure(run: RunData) -> go.Figure:
         )
         return fig
 
+    have_counts = bool(samples and len(samples) == len(itimes))
+
+    # Large datasets render thousands of frames; downsample for display so the
+    # figure stays cheap to build and light in the browser (evenly-spaced pick
+    # preserves the distribution shape).
+    _MAX_SPIKES = 4000
+    n_all = len(itimes)
+    if n_all > _MAX_SPIKES:
+        idx = np.linspace(0, n_all - 1, _MAX_SPIKES).astype(int)
+        itimes = [itimes[i] for i in idx]
+        samples = [samples[i] for i in idx] if have_counts else samples
+
     n = len(itimes)
     # Normalise sample counts to [0, 1] for spike heights; fall back to equal heights.
-    if samples and len(samples) == n:
+    if have_counts:
         arr = np.array(samples, dtype=float)
         max_s = arr.max()
         heights = (arr / max_s).tolist() if max_s > 0 else [1.0] * n
         hover = [f"iTime: {t:.3f}s<br>samples: {s:,}" for t, s in zip(itimes, samples)]
-        have_counts = True
     else:
         heights = [1.0] * n
         hover = [f"iTime: {t:.3f}s" for t in itimes]
-        have_counts = False
 
-    # Draw spikes as individual shapes (lines from y=0 to y=height).
+    # Draw every spike in ONE trace via None-separated segments. Using a single
+    # trace (instead of one fig.add_shape per frame, which is O(n²) in Plotly)
+    # keeps large datasets from stalling the run-open render for minutes.
+    spike_x: list[float | None] = []
+    spike_y: list[float | None] = []
     for t, h in zip(itimes, heights):
-        fig.add_shape(
-            type="line",
-            x0=t,
-            x1=t,
-            y0=0,
-            y1=h,
+        spike_x += [t, t, None]
+        spike_y += [0, h, None]
+    fig.add_trace(
+        go.Scatter(
+            x=spike_x,
+            y=spike_y,
+            mode="lines",
             line=dict(color=C_ACCENT_GREEN, width=1.5),
+            hoverinfo="skip",
+            showlegend=False,
         )
+    )
 
     # Invisible scatter for hover tooltips.
     fig.add_trace(

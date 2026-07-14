@@ -56,6 +56,16 @@ def _build_trial_to_wandb_dir_map(wandb_dir: Path) -> dict[str, Path]:
     return mapping
 
 
+def has_local_training_data(wandb_dir: Path) -> bool:
+    """Cheap check for whether any local W&B run dir exists for this run.
+
+    Reads only the (cached) trial→run-dir map — tiny ``wandb-summary.json``
+    files at most, never the loss-history protobuf. Used to decide whether the
+    Training tab applies without paying for the full history parse.
+    """
+    return wandb_dir.exists() and bool(_build_trial_to_wandb_dir_map(wandb_dir))
+
+
 def find_wandb_run_dir(wandb_dir: Path, trial_id: str) -> Path | None:
     """Locate the wandb run subdir for a trial, handling sweep / fixed / Ax layouts."""
     # Fast path: legacy sweep-style naming.

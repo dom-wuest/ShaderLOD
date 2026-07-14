@@ -126,6 +126,13 @@ class RunData:
     name: str | None = None
     experiment: str | None = None
 
+    # Whether local W&B run dirs exist for this run (cheap, no protobuf parse).
+    # Drives Training-tab visibility so the loss history can be parsed lazily.
+    has_wandb_history: bool = False
+    # Set once ``ensure_training_history`` has attempted the (lazy) parse, so
+    # repeated Training-tab opens don't re-scan the protobufs.
+    training_history_loaded: bool = False
+
     # PySR-only run statistics (sweep/pysr_stats.json). None for other backends
     # and for PySR runs predating this field. Keys: front_sizes,
     # hall_of_fame_total, exhaustive_combinations, candidates_rendered,
