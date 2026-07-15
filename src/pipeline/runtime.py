@@ -10,6 +10,7 @@ import slangpy as spy
 from common import create_spy_device
 from common.Logger import (
     ColoredFormatter,
+    LogCategory,
     LogLevel,
     add_file_logging,
     get_logger,
@@ -49,6 +50,28 @@ def build_device(include_paths: list[Path]) -> spy.Device:
         enable_debug_layers=False,
         enable_compilation_reports=False,
     )
+
+
+def close_device(device: spy.Device | None) -> None:
+    """Release a device so its Vulkan slot can be reclaimed. Never raises.
+
+    Vulkan caps concurrent logical devices (~39 here) and neither closing nor
+    dropping alone releases one: ``close()`` breaks the internal cycles that
+    otherwise keep the device alive forever, and the slot comes back only once
+    the last Python reference to it dies. Both must happen, so every device
+    needs an explicit close or a long-running suite exhausts the driver.
+    """
+    if device is None:
+        return
+    try:
+        device.close()
+    except Exception as exc:  # noqa: BLE001 — must not mask an in-flight error
+        get_logger().warn(f"Device close failed: {exc}", category=LogCategory.SYSTEM)
+
+
+def live_device_count() -> int:
+    """Number of slangpy devices still alive in this process."""
+    return len(spy.Device.get_created_devices())
 
 
 log = get_logger  # re-export for downstream stages

@@ -37,6 +37,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+import slangpy as spy
+
 from common.Logger import LogCategory
 from shader_parsing.parser import ShaderParser
 from shader_parsing.generator import ShaderVariantGenerator
@@ -54,7 +56,14 @@ from .experiments import (
     resolve_run,
 )
 from .paths import RunPaths, SuitePaths, build_run_paths, build_suite_paths
-from .runtime import build_device, log, parse_log_level, setup_logging
+from .runtime import (
+    build_device,
+    close_device,
+    live_device_count,
+    log,
+    parse_log_level,
+    setup_logging,
+)
 from .shader_check import validate_shader_assets
 from .hpo import HpoResult
 from .surrogate import ModelContext, _bootstrap, get_backend
@@ -74,6 +83,13 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Internal data structures
 # ---------------------------------------------------------------------------
+
+
+# A run's device is closed in `finally`, but Vulkan only reclaims the slot once
+# the last Python reference dies, which lags a run or two behind -- so a healthy
+# suite sits at 2-3 live devices. The driver refuses to create more at ~39, so a
+# count this far above the steady state means devices are accumulating.
+_DEVICE_LEAK_THRESHOLD = 8
 
 
 @dataclass
@@ -482,6 +498,7 @@ def _run_single_target(
         logger.info(f"Suite  : {suite_id}", category=LogCategory.SYSTEM)
 
     pipeline_start = time.time()
+    device: spy.Device | None = None
     dataset_payload: DatasetPayload | None = None
     surrogate_result: HpoResult | None = None
     error: str | None = None
@@ -494,6 +511,15 @@ def _run_single_target(
         device = build_device(
             include_paths=[shader_dir, paths.shaders, lut_shaders_dir]
         )
+
+        live = live_device_count()
+        logger.info(f"Live slangpy devices: {live}", category=LogCategory.SYSTEM)
+        if live >= _DEVICE_LEAK_THRESHOLD:
+            logger.warn(
+                f"{live} devices alive at run start — devices are accumulating; "
+                "a suite will exhaust the driver if this keeps climbing",
+                category=LogCategory.SYSTEM,
+            )
 
         # Phase 4: target reflection.
         target = _resolve_target(
@@ -602,6 +628,11 @@ def _run_single_target(
         error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
         logger.error(error, category=LogCategory.SYSTEM)
         exit_code = 1
+    finally:
+        # Vulkan caps concurrent devices and GC does not reclaim them, so a
+        # suite of many targets exhausts the driver unless each run closes its
+        # own. Everything below this point is CPU/disk only.
+        close_device(device)
 
     duration = time.time() - pipeline_start
     _write_summary(
@@ -1147,15 +1178,16 @@ def _run_suite(
         else:
             config_modes[config_path] = "single"
 
+        tmp_device: spy.Device | None = None
         try:
             tmp_device = build_device(include_paths=[shader_dir])
             targets, analyses = _discover_targets(tmp_device, canonical_path, config)
-            del tmp_device
-            gc.collect()
         except PipelineError as exc:
             print(f"ERROR: {config_path.name}: {exc}", file=sys.stderr)
             config_errors[config_path] = str(exc)
             continue
+        finally:
+            close_device(tmp_device)
 
         config_analyses[config_path] = analyses
 
