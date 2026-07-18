@@ -1090,7 +1090,9 @@ class ShaderVariantGenerator:
         output_path = Path(output_path)
         source = source_path.read_text(encoding="utf-8")
 
-        n_in = sum(p.float_count for p in func_info.input_params)
+        # Include uniform/global reads (e.g. pc.iTime) as extra grid axes so the
+        # LUT dimensionality matches the collected dataset (payload.fan_in).
+        n_in = func_info.total_input_floats
         n_out = func_info.total_output_floats
 
         if n_in == 0:
@@ -1101,6 +1103,16 @@ class ShaderVariantGenerator:
             raise ValueError(
                 f"Target function '{func_info.name}' has no float outputs."
             )
+
+        # The target reads its uniform axes (e.g. pc.iTime) directly from the
+        # constant buffer, which is read-only and unbound during the fill
+        # dispatch. Make constant buffers mutable so the fill wrapper can pin
+        # each uniform axis to its grid coordinate before calling the target.
+        if func_info.pc_extra_inputs:
+            source = re.sub(
+                r"ConstantBuffer<(\w+)>\s+(\w+)\s*;", r"static \1 \2;", source
+            )
+
         # 1. Declare / read all parameters from the world-space coord array
         param_decls: list[str] = []
         in_offset = 0
@@ -1119,6 +1131,13 @@ class ShaderVariantGenerator:
                 in_offset += count
             else:
                 param_decls.append(f"    {p.type_name} {p.name};")
+
+        # 1b. Pin each uniform/global axis (e.g. pc.iTime) to its grid coord.
+        # These follow the explicit params in expand_inputs / dataset order.
+        for p in func_info.pc_extra_inputs:
+            for comp in p.expand_components():
+                param_decls.append(f"    {comp} = _world[{in_offset}];")
+                in_offset += 1
 
         # 2. Call the target function
         all_names = ", ".join(p.name for p in func_info.params)
@@ -1188,7 +1207,9 @@ class ShaderVariantGenerator:
         output_path = Path(output_path)
         source = source_path.read_text(encoding="utf-8")
 
-        n_in = sum(p.float_count for p in func_info.input_params)
+        # Include uniform/global reads (e.g. pc.iTime) as extra lookup axes so
+        # the lookup coordinate matches the LUT built by generate_lut_fill.
+        n_in = func_info.total_input_floats
         n_out = func_info.total_output_floats
         if n_in == 0:
             raise ValueError(
@@ -1208,9 +1229,8 @@ class ShaderVariantGenerator:
                 f"Unknown LUT sampling '{sampling}'. Use 'nn' or 'linear'."
             )
 
-        input_comps: list[str] = []
-        for p in func_info.input_params:
-            input_comps.extend(p.expand_components())
+        # params (in/inout) followed by uniform axes (e.g. pc.iTime), read live.
+        input_comps = func_info.expand_inputs()
         comp_str = ", ".join(input_comps)
 
         body_lines: list[str] = ["{"]
