@@ -93,6 +93,33 @@ def test_parameter_spec_log_scaling_requires_positive_bounds() -> None:
         )
 
 
+def test_parameter_spec_validate_value_accepts_in_domain() -> None:
+    ParameterSpec.from_dict(
+        {"name": "w", "type": "int", "choices": [16, 32]}
+    ).validate_value(16, context="ctx")
+    ParameterSpec.from_dict(
+        {"name": "lr", "type": "float", "bounds": [1e-4, 1e-1]}
+    ).validate_value(0.01, context="ctx")
+    ParameterSpec.from_dict(
+        {"name": "act", "type": "categorical", "choices": ["a", "b"]}
+    ).validate_value("a", context="ctx")
+
+
+def test_parameter_spec_validate_value_rejects_out_of_domain() -> None:
+    with pytest.raises(PipelineError, match="not in choices"):
+        ParameterSpec.from_dict(
+            {"name": "w", "type": "int", "choices": [16, 32]}
+        ).validate_value(128, context="ctx")
+    with pytest.raises(PipelineError, match="out of bounds"):
+        ParameterSpec.from_dict(
+            {"name": "lr", "type": "float", "bounds": [1e-4, 1e-1]}
+        ).validate_value(5.0, context="ctx")
+    with pytest.raises(PipelineError, match="booleans are not valid"):
+        ParameterSpec.from_dict(
+            {"name": "n", "type": "int", "choices": [1, 2]}
+        ).validate_value(True, context="ctx")
+
+
 # ---------------------------------------------------------------------------
 # Constraints
 # ---------------------------------------------------------------------------
@@ -205,6 +232,87 @@ def test_parameter_name_uniqueness_enforced() -> None:
                     {"name": "x", "type": "int", "choices": [1, 2]},
                     {"name": "x", "type": "int", "choices": [3, 4]},
                 ]
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# Ax warm-start seeds
+# ---------------------------------------------------------------------------
+
+
+def _warm_start_params() -> list[dict]:
+    return [
+        {"name": "hidden_layers", "type": "int", "choices": [1, 2, 3]},
+        {
+            "name": "hidden_act",
+            "type": "categorical",
+            "choices": ["leaky_relu", "tanh"],
+        },
+        {"name": "learning_rate", "type": "float", "bounds": [1e-4, 1e-1]},
+    ]
+
+
+def _good_seed() -> dict:
+    return {"hidden_layers": 1, "hidden_act": "leaky_relu", "learning_rate": 0.01}
+
+
+def test_ax_warm_start_valid_seed_parses() -> None:
+    cfg = parse_config(
+        _cfg(
+            optimizer="ax",
+            parameters=_warm_start_params(),
+            constraints={"speedup_min": 1.0},
+            ax={"warm_start_trials": [_good_seed()]},
+        )
+    )
+    assert cfg.hpo.ax["warm_start_trials"][0]["hidden_act"] == "leaky_relu"
+
+
+def test_ax_warm_start_requires_complete_parameterization() -> None:
+    seed = _good_seed()
+    del seed["hidden_act"]
+    with pytest.raises(PipelineError, match="complete parameterization"):
+        parse_config(
+            _cfg(
+                optimizer="ax",
+                parameters=_warm_start_params(),
+                ax={"warm_start_trials": [seed]},
+            )
+        )
+
+
+def test_ax_warm_start_rejects_out_of_domain_value() -> None:
+    seed = _good_seed()
+    seed["learning_rate"] = 5.0
+    with pytest.raises(PipelineError, match="out of bounds"):
+        parse_config(
+            _cfg(
+                optimizer="ax",
+                parameters=_warm_start_params(),
+                ax={"warm_start_trials": [seed]},
+            )
+        )
+
+
+def test_ax_warm_start_requires_ax_optimizer() -> None:
+    with pytest.raises(PipelineError, match="requires optimizer='ax'"):
+        parse_config(
+            _cfg(
+                optimizer="wandb",
+                parameters=_warm_start_params(),
+                ax={"warm_start_trials": [_good_seed()]},
+            )
+        )
+
+
+def test_ax_warm_start_requires_search_space() -> None:
+    with pytest.raises(PipelineError, match="requires hpo.parameters"):
+        parse_config(
+            _cfg(
+                optimizer="ax",
+                parameters=[],
+                ax={"warm_start_trials": [_good_seed()]},
             )
         )
 

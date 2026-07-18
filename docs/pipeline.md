@@ -364,15 +364,61 @@ thresholds; omit a key to disable that constraint, omit the whole block for none
 
 #### hpo.ax
 
-Reserved for Ax-specific configuration. Currently:
+Ax-specific configuration:
 
-| Key            | Type   | Default | Notes |
-|----------------|--------|---------|-------|
-| `parallelism`  | int    | `1`     | Reserved (the runner currently issues one trial at a time). |
+| Key                 | Type   | Default | Notes |
+|---------------------|--------|---------|-------|
+| `warm_start_trials` | list   | `[]`    | Hand-picked seed parameterizations attached as initial trials — see below. |
+| `parallelism`       | int    | `1`     | Reserved (the runner currently issues one trial at a time). |
 
 Future fields will let you select an Ax surrogate (GP, RF, ...) and
 acquisition function (qNEHVI, qNEI, ...). Today the defaults
 (`configure_optimization` with no model override) are used.
+
+##### hpo.ax.warm_start_trials
+
+A list of explicit hyperparameter points that Ax attaches as **initial trials**
+before its own Sobol/BO generation. Each seed is evaluated (train + render) like
+any other trial, and its result is fed back to Ax as an observation.
+
+```jsonc
+"ax": {
+  "warm_start_trials": [
+    { "hidden_layers": 1, "hidden_width": 16, "hidden_act": "leaky_relu",
+      "frequency_encoding_freqs": 0, "learning_rate": 0.01 }
+  ]
+}
+```
+
+**Why this exists.** Constrained BO (e.g. `constraints.speedup_min > 1`) can get
+stuck when *no* initial candidate is feasible — the classic case is a shader with
+little speedup headroom, where only the smallest architecture clears the
+constraint. The Sobol/center initialization draws mid-size models, all infeasible,
+and the surrogate then keeps proposing the same infeasible architecture while only
+wiggling the one parameter it can model smoothly (learning rate), because:
+
+- with zero feasible observations the constrained acquisition has no feasible
+  incumbent to improve on, and
+- the feasibility signal lives almost entirely on discrete/categorical
+  architecture parameters (layers, width, frequency encoding), where a GP with
+  only a handful of points has almost no gradient.
+
+Seeding one believed-feasible point (e.g. the smallest architecture) gives BO a
+feasible anchor and a real observation in the small-model corner, so it starts
+exploring toward feasibility instead of stalling.
+
+**Rules** (all enforced at config load):
+
+- Requires `optimizer == "ax"` and a non-empty `hpo.parameters` search space.
+- Each seed must specify **exactly** the tuned parameters (same names as
+  `hpo.parameters`) — Ax requires a complete parameterization and silently accepts
+  out-of-domain points, so both completeness and domain are validated up front.
+- Each value must lie within that parameter's `bounds`/`choices`. In particular a
+  seed can only reference architectures that are inside the configured search
+  space; if the only feasible region is outside it, widen `hpo.parameters` first.
+- Seeds count against `hpo.trials` (they are real evaluations, drained before the
+  first Ax-generated trial). If you list more seeds than `trials`, only the first
+  `trials` seeds run.
 
 ### logging
 

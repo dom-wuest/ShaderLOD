@@ -729,6 +729,47 @@ def _validate_hpo(cfg: HpoConfig) -> None:
             "hpo.strategy='grid' requires optimizer='wandb'. "
             "Ax does not support grid search natively."
         )
+    _validate_warm_start_trials(cfg)
+
+
+def _validate_warm_start_trials(cfg: HpoConfig) -> None:
+    """Validate optional ``hpo.ax.warm_start_trials`` seed parameterizations.
+
+    Each seed is attached to Ax as an initial trial so BO has a hand-picked
+    anchor (e.g. the smallest feasible architecture) when the constraint's
+    feasible region is too small for Sobol to hit. Ax's ``attach_trial``
+    requires a *complete* parameterization and silently accepts out-of-domain
+    values, so both are checked here up front.
+    """
+    raw = cfg.ax.get("warm_start_trials")
+    if raw is None:
+        return
+    if cfg.optimizer != "ax":
+        raise PipelineError("hpo.ax.warm_start_trials requires optimizer='ax'.")
+    if not isinstance(raw, list):
+        raise PipelineError("hpo.ax.warm_start_trials must be a list of objects.")
+    param_by_name = {p.name: p for p in cfg.parameters}
+    if not param_by_name:
+        raise PipelineError(
+            "hpo.ax.warm_start_trials requires hpo.parameters to define a search space."
+        )
+    required = set(param_by_name)
+    for idx, seed in enumerate(raw):
+        if not isinstance(seed, dict):
+            raise PipelineError(f"hpo.ax.warm_start_trials[{idx}] must be an object.")
+        keys = set(seed)
+        if keys != required:
+            missing = sorted(required - keys)
+            extra = sorted(keys - required)
+            raise PipelineError(
+                f"hpo.ax.warm_start_trials[{idx}] must specify exactly the tuned "
+                f"parameters {sorted(required)} (Ax requires a complete "
+                f"parameterization). missing={missing} unexpected={extra}"
+            )
+        for name, value in seed.items():
+            param_by_name[name].validate_value(
+                value, context=f"hpo.ax.warm_start_trials[{idx}].{name}"
+            )
 
 
 def _build_trajectory(d: dict[str, Any]) -> TrajectoryConfig:

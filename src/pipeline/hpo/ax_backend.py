@@ -26,6 +26,7 @@ from .base import (
     TrialSuggestion,
     pareto_frontier,
 )
+from .parameters import ParameterSpec
 
 # Metric name reported to Ax in single-objective mode. Ax minimises by
 # default; ``"-objective_score"`` would minimise our maximised score, so
@@ -45,6 +46,9 @@ class AxBackend:
         self._ctx: TrialContext | None = None
         self._client: Any = None
         self._pending: dict[str, tuple[int, dict[str, Any]]] = {}
+        # Hand-picked warm-start seeds attached up front: (ax_index, params).
+        # Drained before get_next_trials so BO starts with a known anchor.
+        self._warm_start_queue: list[tuple[int, dict[str, Any]]] = []
         self._completed: list[TrialOutcome] = []
         self._trial_index: int = 0
         self._budget: int = 0
@@ -105,10 +109,34 @@ class AxBackend:
                 # leaving the default strategy (still mostly Sobol for small N).
                 client.configure_generation_strategy()
 
+        # Attach hand-picked warm-start seeds as initial trials. Each becomes a
+        # completed observation once evaluated (see next_trial/report), giving
+        # constrained BO a feasible anchor when the feasible region is too small
+        # for Sobol to hit. Config validation already checked completeness and
+        # domain, so we only type-coerce here (Ax is picky about int vs float).
+        self._attach_warm_start_trials(client, spec)
+
         # Persist a discoverable token so the dashboard/loader can group runs
         # alongside the W&B-sweep case (where sweep_id_file holds the W&B id).
         ctx.paths.sweep_id_file.write_text(self._sweep_token, encoding="utf-8")
         self._client = client
+
+    def _attach_warm_start_trials(self, client: Any, spec: HpoSpec) -> None:
+        seeds = spec.ax.get("warm_start_trials") or []
+        if not seeds:
+            return
+        param_by_name = {p.name: p for p in spec.parameters}
+        for seed in seeds:
+            typed = {
+                name: _coerce_seed_value(param_by_name[name], value)
+                for name, value in seed.items()
+            }
+            ax_index = client.attach_trial(parameters=typed)
+            self._warm_start_queue.append((int(ax_index), typed))
+        log().info(
+            f"Ax warm-start: attached {len(self._warm_start_queue)} seed trial(s).",
+            category=LogCategory.TRAINING,
+        )
 
     @staticmethod
     def _objective_string(spec: HpoSpec) -> str:
@@ -127,6 +155,18 @@ class AxBackend:
         if self._trial_index >= self._budget:
             return None
         assert self._client is not None
+
+        # Drain warm-start seeds first: they were attached in initialize(), and
+        # each counts as one real evaluation against the trial budget.
+        if self._warm_start_queue:
+            ax_index, params = self._warm_start_queue.pop(0)
+            self._trial_index += 1
+            trial_id = f"trial_{self._trial_index:04d}"
+            self._pending[trial_id] = (ax_index, dict(params))
+            return TrialSuggestion(
+                trial_id=trial_id, params=dict(params), handle=ax_index
+            )
+
         # Local import, matching the existing pattern of keeping ax imports lazy.
         from ax.exceptions.core import OptimizationComplete
 
@@ -256,3 +296,16 @@ class AxBackend:
                 ),
                 encoding="utf-8",
             )
+
+
+def _coerce_seed_value(param: ParameterSpec, value: Any) -> Any:
+    """Cast a warm-start value to the type Ax expects for *param*.
+
+    Config validation already checked domain/type; this only pins JSON numbers
+    to int/float/str so ``attach_trial`` (strict about int vs float) accepts them.
+    """
+    if param.type == "int":
+        return int(value)
+    if param.type == "float":
+        return float(value)
+    return str(value)

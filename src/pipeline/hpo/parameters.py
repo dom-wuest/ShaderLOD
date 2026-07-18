@@ -87,6 +87,38 @@ class ParameterSpec:
                     f"parameter '{self.name}': categorical choices must all be strings."
                 )
 
+    def validate_value(self, value: Any, *, context: str) -> None:
+        """Reject a value that falls outside this parameter's domain/type.
+
+        Used to check warm-start seeds *before* handing them to Ax, which
+        silently attaches out-of-domain points (only a RuntimeWarning) instead
+        of raising. ``context`` is a caller-supplied label for the error text.
+        """
+        if isinstance(value, bool):
+            raise PipelineError(f"{context}: booleans are not valid values.")
+        if self.type == "categorical":
+            if not isinstance(value, str):
+                raise PipelineError(f"{context}: must be a string (categorical).")
+            if value not in (self.choices or []):
+                raise PipelineError(
+                    f"{context}: '{value}' not in choices {self.choices}."
+                )
+            return
+        if self.type == "int":
+            if not isinstance(value, int):
+                raise PipelineError(f"{context}: must be an int, got {value!r}.")
+            numeric: float = float(value)
+        else:  # float
+            if not isinstance(value, (int, float)):
+                raise PipelineError(f"{context}: must be a number, got {value!r}.")
+            numeric = float(value)
+        if self.bounds is not None:
+            lo, hi = self.bounds
+            if not (lo <= numeric <= hi):
+                raise PipelineError(f"{context}: {value} out of bounds [{lo}, {hi}].")
+        elif int(value) not in [int(c) for c in (self.choices or [])]:
+            raise PipelineError(f"{context}: {value} not in choices {self.choices}.")
+
     # ---------------------------------------------------------------------
     # JSON ↔ dataclass
     # ---------------------------------------------------------------------
