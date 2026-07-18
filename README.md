@@ -33,7 +33,7 @@ A set of helper scripts lives in `tools/`.
 ### Dashboard
 To browse every run in an output directory:
 ```bash
-uv run tools/dashboard.py output/
+uv run tools/run_dashboard.py output/
 ```
 By default only the 50 most recent runs are loaded (rounded up to whole suites);
 pass `--max-runs N` to change the limit, or `--max-runs 0` to load everything.
@@ -41,7 +41,7 @@ pass `--max-runs N` to change the limit, or `--max-runs 0` to load everything.
 To open the dashboard directly on a single run (in its detail/inspector view),
 pass the run directory:
 ```bash
-uv run tools/dashboard.py output/runs/Xds3zN_sdSphere_2026-05-13_125242_a1b2
+uv run tools/run_dashboard.py output/runs/Xds3zN_sdSphere_2026-05-13_125242_a1b2
 ```
 
 ### Shadertoy Browser

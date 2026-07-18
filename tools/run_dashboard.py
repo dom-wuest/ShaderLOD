@@ -1,9 +1,9 @@
 """Output-wide dashboard for browsing every run in an output directory.
 
 Usage:
-    uv run tools/dashboard.py output/
-    uv run tools/dashboard.py output/runs/Xds3zN_sdSphere_2026-05-13_125242_a1b2
-    uv run tools/dashboard.py output/ --port 8051 --max-runs 100
+    uv run tools/run_dashboard.py output/
+    uv run tools/run_dashboard.py output/runs/Xds3zN_sdSphere_2026-05-13_125242_a1b2
+    uv run tools/run_dashboard.py output/ --port 8051 --max-runs 100
 """
 
 from __future__ import annotations
