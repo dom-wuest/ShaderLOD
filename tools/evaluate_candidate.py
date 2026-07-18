@@ -57,30 +57,27 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_REPO_ROOT / "src"))
+import wandb
 
-import wandb  # noqa: E402
-
-from adapter.BufferLUTAttachment import BufferLUTAttachment  # noqa: E402
-from adapter.NeuralAttachment import NeuralAttachment  # noqa: E402
-from lut_buffer import FillableBufferLUT  # noqa: E402
-from pipeline.config import (  # noqa: E402
+from adapter.BufferLUTAttachment import BufferLUTAttachment
+from adapter.NeuralAttachment import NeuralAttachment
+from lut_buffer import FillableBufferLUT
+from pipeline.config import (
     EvaluationConfig,
     RenderConfig,
     _build_evaluation,
     _build_render,
 )
-from pipeline.evaluation_stage import (  # noqa: E402
+from pipeline.evaluation_stage import (
     measure_reference_performance,
     run_evaluation,
 )
-from pipeline.runtime import build_device  # noqa: E402
-from renderer.Renderer import FragmentRenderer  # noqa: E402
-from rtxns.NeuralModules import InferenceModule  # noqa: E402
-from training_loop.trajectory import EvaluationTrajectory  # noqa: E402
-from visualization.run_context import load_run_render_context  # noqa: E402
-from visualization.surrogates import load_surrogate  # noqa: E402
+from pipeline.runtime import build_device
+from renderer.Renderer import FragmentRenderer
+from rtxns.NeuralModules import InferenceModule
+from training_loop.trajectory import EvaluationTrajectory
+from visualization.run_context import load_run_render_context
+from visualization.surrogates import load_surrogate
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
