@@ -18,9 +18,7 @@ import argparse
 import sys
 from pathlib import Path
 
-# Ensure src/ is on sys.path so sync and shader_cfg modules are importable.
 _REPO_ROOT = Path(__file__).parent.parent.resolve()
-sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 
 def _discover_shader_ids(repo_root: Path) -> list[str]:

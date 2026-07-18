@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).parent.parent.resolve()
-sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 
 # ---------------------------------------------------------------------------

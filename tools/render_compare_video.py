@@ -28,10 +28,7 @@ import json
 import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_REPO_ROOT / "src"))
-
-from visualization.replay_video import render_comparison_video  # noqa: E402
+from visualization.replay_video import render_comparison_video
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -60,32 +60,27 @@ from pathlib import Path
 from typing import Any, Callable
 
 import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
 
-matplotlib.use("Agg")
+import wandb
 
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-
-_THIS_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _THIS_DIR.parent.parent
-sys.path.insert(0, str(_REPO_ROOT / "src"))
-
-import wandb  # noqa: E402
-
-from pipeline.config import (  # noqa: E402
+from pipeline.config import (
     RenderConfig,
     _build_evaluation,
     _build_render,
 )
-from pipeline.evaluation_stage import (  # noqa: E402
+from pipeline.evaluation_stage import (
     measure_reference_performance,
     run_evaluation,
 )
-from pipeline.runtime import build_device  # noqa: E402
-from training_loop.trajectory import EvaluationTrajectory  # noqa: E402
-from visualization.run_context import load_run_render_context  # noqa: E402
-from visualization.surrogates import load_surrogate  # noqa: E402
+from pipeline.runtime import build_device
+from training_loop.trajectory import EvaluationTrajectory
+from visualization.run_context import load_run_render_context
+from visualization.surrogates import load_surrogate
 
+matplotlib.use("Agg")
+_THIS_DIR = Path(__file__).resolve().parent
 DEFAULT_STARTUP_VALUES = [0, 10, 50, 100, 500]
 
 # A small, distinct-enough palette for up to a handful of startup values.

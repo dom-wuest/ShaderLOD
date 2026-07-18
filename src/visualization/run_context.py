@@ -81,6 +81,27 @@ def _resolve_default_render_size(resolved_config: dict[str, Any]) -> tuple[int, 
     return 256, 256
 
 
+def resolve_run_render_size(
+    run_dir: Path | str,
+    *,
+    render_width: int | None = None,
+    render_height: int | None = None,
+) -> tuple[int, int]:
+    """The run's default render size, independent of any trial.
+
+    Same resolution :func:`load_run_render_context` would pick, but without
+    requiring a trial (whose inference shader may be missing, or which may not
+    exist at all) — for callers that only need the size, or that render the
+    canonical shader alone.
+    """
+    resolved_config = _read_json(Path(run_dir) / "resolved_config.json")
+    default_width, default_height = _resolve_default_render_size(resolved_config)
+    return (
+        int(render_width) if render_width is not None else default_width,
+        int(render_height) if render_height is not None else default_height,
+    )
+
+
 def _normalize_uniforms(
     uniforms: list[dict[str, Any]],
     width: int,

@@ -9,15 +9,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_REPO_ROOT / "src"))
-
-from dashboard.app import build_app  # noqa: E402
-from dashboard.state import get_run  # noqa: E402
-from run_data import load_output_index  # noqa: E402
+from dashboard.app import build_app
+from dashboard.state import get_run
+from run_data import load_output_index
 
 try:
     from sync.orchestrator import RunSyncOrchestrator  # type: ignore[import]
