@@ -366,14 +366,34 @@ thresholds; omit a key to disable that constraint, omit the whole block for none
 
 Ax-specific configuration:
 
-| Key                 | Type   | Default | Notes |
-|---------------------|--------|---------|-------|
-| `warm_start_trials` | list   | `[]`    | Hand-picked seed parameterizations attached as initial trials — see below. |
-| `parallelism`       | int    | `1`     | Reserved (the runner currently issues one trial at a time). |
+| Key                          | Type   | Default | Notes |
+|------------------------------|--------|---------|-------|
+| `warm_start_trials`          | list   | `[]`    | Hand-picked seed parameterizations attached as initial trials — see below. |
+| `initialization_budget`      | int    | auto    | Number of initialization trials (center + Sobol) before BO starts — see below. |
+| `initialization_random_seed` | int    | `null`  | Seed for the Sobol initialization draws (reproducible exploration). |
+| `parallelism`                | int    | `1`     | Reserved (the runner currently issues one trial at a time). |
 
 Future fields will let you select an Ax surrogate (GP, RF, ...) and
 acquisition function (qNEHVI, qNEI, ...). Today the defaults
 (`configure_optimization` with no model override) are used.
+
+##### hpo.ax.initialization_budget
+
+Controls how many **initialization trials** Ax runs before switching to Bayesian
+optimization. Ax's default `bayes` strategy is `Center + Sobol + BO`; the budget
+is the **total** number of initialization trials, counting the center point plus
+the Sobol draws. For example `initialization_budget: 6` produces one center trial,
+five Sobol trials, then BO for every trial after that. Raising it buys more
+up-front exploration before the surrogate takes over — useful when the search
+space is large or the objective/feasibility surface is bumpy.
+
+- Applies to `strategy: "bayes"`. The `random` strategy is always fully Sobol
+  (its budget is all `trials`), so this knob has no effect there.
+- When unset, Ax picks the count automatically from the problem structure
+  (roughly the parameter dimensionality — about 4–5 for a small space).
+- `warm_start_trials` seeds **count toward** the budget: a budget of 6 with 2
+  seeds runs those 2 seeds plus the center and enough Sobol to reach 6, then BO.
+- `initialization_random_seed` makes the Sobol portion reproducible across runs.
 
 ##### hpo.ax.warm_start_trials
 

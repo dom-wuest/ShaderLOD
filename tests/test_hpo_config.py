@@ -317,6 +317,105 @@ def test_ax_warm_start_requires_search_space() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Ax generation-strategy knobs
+# ---------------------------------------------------------------------------
+
+
+def test_ax_initialization_budget_parses() -> None:
+    cfg = parse_config(
+        _cfg(
+            optimizer="ax",
+            ax={"initialization_budget": 12, "initialization_random_seed": 0},
+        )
+    )
+    assert cfg.hpo.ax["initialization_budget"] == 12
+    assert cfg.hpo.ax["initialization_random_seed"] == 0
+
+
+@pytest.mark.parametrize(
+    "ax, match",
+    [
+        ({"initialization_budget": 0}, "must be >= 1"),
+        ({"initialization_budget": 1.5}, "must be an integer"),
+        ({"initialization_budget": True}, "must be an integer"),
+        ({"initialization_random_seed": -1}, "must be >= 0"),
+        ({"initialization_random_seed": 1.5}, "must be an integer"),
+    ],
+)
+def test_ax_generation_knobs_reject_bad_values(ax: dict, match: str) -> None:
+    with pytest.raises(PipelineError, match=match):
+        parse_config(_cfg(optimizer="ax", ax=ax))
+
+
+def test_ax_initialization_budget_requires_ax_optimizer() -> None:
+    with pytest.raises(PipelineError, match="requires optimizer='ax'"):
+        parse_config(_cfg(optimizer="wandb", ax={"initialization_budget": 12}))
+
+
+def test_ax_backend_initialization_budget_controls_node_sequence() -> None:
+    """The configured budget drives N init trials (center + Sobol) before BO."""
+    import tempfile
+    import types
+    from pathlib import Path
+
+    from pipeline.hpo.ax_backend import AxBackend
+    from pipeline.hpo.base import HpoSpec, TrialContext, TrialOutcome
+    from pipeline.objectives import build_objective
+
+    tmp = Path(tempfile.mkdtemp())
+    paths = types.SimpleNamespace(
+        run_id="run", sweep_id_file=tmp / "sweep_id.txt", sweep=tmp / "sweep"
+    )
+    ctx = TrialContext(
+        pipeline_cfg=None,
+        paths=paths,
+        device=None,
+        shader_config=None,
+        canonical_shader_path=tmp,
+        inference_shader_path=tmp,
+        shader_dir=tmp,
+        target_info=None,
+        dataset_payload=None,
+        evaluation_trajectory=None,
+    )
+    spec = HpoSpec(
+        optimizer="ax",
+        strategy="bayes",
+        trials=5,
+        parameters=[
+            ParameterSpec("hidden_layers", "int", choices=[1, 2, 3]),
+            ParameterSpec("learning_rate", "float", bounds=(1e-4, 1e-1), scaling="log"),
+        ],
+        objective_mode="single",
+        objective=build_objective("neg_error", {"k": 50.0}),
+        constraints=ConstraintsSpec(speedup_min=1.0),
+        ax={"initialization_budget": 3, "initialization_random_seed": 0},
+    )
+
+    backend = AxBackend()
+    backend.initialize(spec, ctx)
+    nodes: list[str] = []
+    while True:
+        suggestion = backend.next_trial()
+        if suggestion is None:
+            break
+        trial = backend._client._experiment.trials[suggestion.handle]
+        nodes.append(trial.generator_runs[0]._generation_node_name)
+        backend.report(
+            TrialOutcome(
+                trial_id=suggestion.trial_id,
+                status="succeeded",
+                metrics={"error": 0.2, "speedup": 0.9, "objective_score": -0.2},
+            )
+        )
+
+    # budget=3 -> 1 center + 2 Sobol init trials, then BO (MBM) for the rest.
+    assert nodes[:3] == ["CenterOfSearchSpace", "Sobol", "Sobol"]
+    assert set(nodes[3:]) == {"MBM"}
+    assert len(nodes) == 5
+
+
 def test_ax_single_objective_with_score_and_outcome_constraints_parses() -> None:
     cfg = parse_config(
         _cfg(

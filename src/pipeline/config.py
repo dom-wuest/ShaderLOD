@@ -730,6 +730,35 @@ def _validate_hpo(cfg: HpoConfig) -> None:
             "Ax does not support grid search natively."
         )
     _validate_warm_start_trials(cfg)
+    _validate_ax_generation(cfg)
+
+
+def _validate_ax_generation(cfg: HpoConfig) -> None:
+    """Validate optional ``hpo.ax`` generation-strategy knobs.
+
+    ``initialization_budget`` sets the number of initialization trials (center +
+    Sobol) before Bayesian optimization starts; ``initialization_random_seed``
+    makes those Sobol draws reproducible. Both pass straight through to
+    ``Client.configure_generation_strategy`` in the Ax backend.
+    """
+    budget = _optional_ax_int(cfg, "initialization_budget")
+    if budget is not None and budget < 1:
+        raise PipelineError("hpo.ax.initialization_budget must be >= 1.")
+    seed = _optional_ax_int(cfg, "initialization_random_seed")
+    if seed is not None and seed < 0:
+        raise PipelineError("hpo.ax.initialization_random_seed must be >= 0.")
+
+
+def _optional_ax_int(cfg: HpoConfig, key: str) -> int | None:
+    """Read an optional non-bool int from the ``hpo.ax`` bag (Ax-only)."""
+    if key not in cfg.ax or cfg.ax[key] is None:
+        return None
+    if cfg.optimizer != "ax":
+        raise PipelineError(f"hpo.ax.{key} requires optimizer='ax'.")
+    value = cfg.ax[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PipelineError(f"hpo.ax.{key} must be an integer.")
+    return value
 
 
 def _validate_warm_start_trials(cfg: HpoConfig) -> None:

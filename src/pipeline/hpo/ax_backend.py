@@ -97,17 +97,36 @@ class AxBackend:
         # that additionally constrains speedup/error).
         self._known_metrics.update(spec.constraints.constrained_metrics)
 
+        init_seed = spec.ax.get("initialization_random_seed")
         if spec.strategy == "random":
             # Sobol-only generation strategy: skip the Bayesian phase entirely.
             try:
                 client.configure_generation_strategy(
                     initialization_budget=spec.trials,
+                    initialization_random_seed=init_seed,
                     use_existing_trials_for_initialization=True,
                 )
             except TypeError:
                 # Older Ax signatures used a different kwarg name; fall back to
                 # leaving the default strategy (still mostly Sobol for small N).
                 client.configure_generation_strategy()
+        else:
+            # Bayes: only override the default generation strategy when the user
+            # asked for a specific initialization budget/seed. Otherwise leave
+            # Ax's default (Center+Sobol+MBM) untouched. The budget is the total
+            # number of initialization trials (center + Sobol) before BO starts;
+            # use_existing_trials_for_initialization folds any warm-start seeds
+            # into that budget.
+            init_budget = spec.ax.get("initialization_budget")
+            if init_budget is not None or init_seed is not None:
+                try:
+                    client.configure_generation_strategy(
+                        initialization_budget=init_budget,
+                        initialization_random_seed=init_seed,
+                        use_existing_trials_for_initialization=True,
+                    )
+                except TypeError:
+                    client.configure_generation_strategy()
 
         # Attach hand-picked warm-start seeds as initial trials. Each becomes a
         # completed observation once evaluated (see next_trial/report), giving
