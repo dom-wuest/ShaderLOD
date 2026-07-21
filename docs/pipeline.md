@@ -214,8 +214,15 @@ defaults pass straight through to `PySRRegressor`.
 | `maxdepth`                | int \| null     | `null`  | Optional max tree depth. |
 | `parsimony`               | float           | `0.0`   | Global pressure toward simpler expressions. |
 | `model_selection`         | string          | `"best"`| PySR's own knee pick. Only used for `best` strategy / when reported. |
-| `binary_operators`        | string[]        | `["+","-","*","/","min","max","pow","mod"]` | Allowed binary ops (must map to Slang). |
-| `unary_operators`         | string[]        | `["sin","cos","exp","sqrt","tanh","abs","log","acos","tan","frac"]` | Allowed unary ops. `/`, `exp`, `sqrt`, `log`, `pow`, `acos` can yield Inf/NaN → high render error, not a crash. |
+| `binary_operators`        | (string \| {op, cost})[] | `["+","-","*","/","min","max","pow","mod"]` | Allowed binary ops (must map to Slang). Entries may carry a cost — see [per-operator cost](#per-operator-cost). |
+| `unary_operators`         | (string \| {op, cost})[] | `["sin","cos","exp","sqrt","tanh","abs","log","acos","tan","frac"]` | Allowed unary ops. `/`, `exp`, `sqrt`, `log`, `pow`, `acos` can yield Inf/NaN → high render error, not a crash. |
+| `fit_subsample`           | int \| null     | `10000` | Randomly subsample the training set before fitting (SR doesn't need millions of points). `null` = use all. |
+| `multi_output_strategy`   | string          | `"rank_align"` | For `fan_out > 1`: `rank_align` (pair the k-th member of each output's front), `best` (each output's selected best → one candidate), `exhaustive` (reserved). |
+| `max_candidates`          | int \| null     | `null`  | Cap the number of evaluated front candidates. |
+| `random_state`            | int \| null     | `null`  | RNG seed. Reproducible runs need this + `deterministic` + `parallelism: "serial"`. |
+| `parallelism`             | string \| null  | `null`  | `"multithreading"` (PySR default), `"multiprocessing"`, or `"serial"`. `serial` is required for `deterministic`. |
+| `deterministic`           | bool            | `false` | Identical results across runs (requires `parallelism: "serial"` + `random_state`). |
+| `extra_options`           | object          | `{}`    | Passthrough merged verbatim into the `PySRRegressor` constructor (e.g. `warm_start`, `batching`). |
 
 **Supported operators.** Any operator listed here must be translatable to a Slang
 expression (see `src/shader_parsing/pysr_transpile.py`); an untranslatable
@@ -232,14 +239,45 @@ Notes on the non-obvious ones:
 - `frac` is not a native Julia operator: it is auto-defined as `frac(x) = x -
   floor(x)` (Slang's `frac` intrinsic) and registered with the SymPy exporter, so
   listing `"frac"` in `unary_operators` is all that's required.
-| `complexity_of_operators` | object \| null  | `null`  | Per-op complexity weights, e.g. `{"sin": 3}` — the hook for GPU-cost-aware search. |
-| `fit_subsample`           | int \| null     | `10000` | Randomly subsample the training set before fitting (SR doesn't need millions of points). `null` = use all. |
-| `multi_output_strategy`   | string          | `"rank_align"` | For `fan_out > 1`: `rank_align` (pair the k-th member of each output's front), `best` (each output's selected best → one candidate), `exhaustive` (reserved). |
-| `max_candidates`          | int \| null     | `null`  | Cap the number of evaluated front candidates. |
-| `random_state`            | int \| null     | `null`  | RNG seed. Reproducible runs need this + `deterministic` + `parallelism: "serial"`. |
-| `parallelism`             | string \| null  | `null`  | `"multithreading"` (PySR default), `"multiprocessing"`, or `"serial"`. `serial` is required for `deterministic`. |
-| `deterministic`           | bool            | `false` | Identical results across runs (requires `parallelism: "serial"` + `random_state`). |
-| `extra_options`           | object          | `{}`    | Passthrough merged verbatim into the `PySRRegressor` constructor (e.g. `warm_start`, `batching`). |
+
+##### Per-operator cost
+
+PySR measures an expression's *complexity* as a node count — every operator
+costs 1. On a GPU that is wrong: `sin`, `exp`, `pow` and `acos` are far more
+expensive than `+` or `*`, so an accuracy-vs-node-count front is not ordered by
+anything close to render cost. Give the expensive operators a higher cost and
+the front becomes accuracy-vs-*estimated GPU cost* instead.
+
+Any entry of `binary_operators` / `unary_operators` may therefore be written as
+an object instead of a bare name:
+
+```jsonc
+"pysr": {
+  "binary_operators": ["+", "-", "*", { "op": "pow", "cost": 5 }],
+  "unary_operators":  ["abs", { "op": "sin", "cost": 3 }, { "op": "exp", "cost": 4 }]
+}
+```
+
+| Key    | Type   | Default | Notes |
+|--------|--------|---------|-------|
+| `op`   | string | required | Operator name — same vocabulary as the bare-string form. |
+| `cost` | int    | `1`      | Complexity charged per occurrence. Must be an integer `>= 1`. |
+
+- The costs are collected into PySR's `complexity_of_operators`; operators
+  without an explicit `cost` are left at PySR's default of 1.
+- **`maxsize` becomes a cost budget, not a node count.** With `sin` at cost 4, a
+  `maxsize` of 30 buys far fewer `sin`s than before — raise `maxsize` when you
+  raise costs, or the expensive end of the front simply disappears.
+- An operator listed in both lists (e.g. a name used as unary *and* binary) must
+  carry the same cost in both — PySR keys complexity by operator name alone.
+- Costs are validated at config load: unknown keys, non-integer or `< 1` costs,
+  and duplicated operators are rejected before any GPU work starts.
+- Costs are also visible in the run: the fit's W&B run config logs
+  `operator_costs`, and `resolved_config.json` writes the annotated form back out
+  (so it re-parses into the same config).
+
+*Migration:* the old separate `model.pysr.complexity_of_operators` object has
+been removed; a config still using it fails at load with a pointer to this form.
 
 First-run note: PySR boots a Julia backend the first time it runs on a machine
 (a one-time multi-minute precompilation); subsequent runs start in seconds.

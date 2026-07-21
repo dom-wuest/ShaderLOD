@@ -58,6 +58,21 @@ def _fmt_config_value(value: Any) -> str:
     return _fmt_scalar(value)
 
 
+def _fmt_operator_list(value: Any) -> str:
+    """Render a PySR operator list — annotated entries show their cost: ``sin(3)``."""
+    if not isinstance(value, (list, tuple)):
+        return _fmt_config_value(value)
+    parts = []
+    for item in value:
+        if isinstance(item, dict):
+            op = _fmt_scalar(item.get("op"))
+            cost = item.get("cost")
+            parts.append(f"{op}({cost})" if cost is not None else op)
+        else:
+            parts.append(_fmt_scalar(item))
+    return ", ".join(parts)
+
+
 def _config_card(title: str, items: list[html.Div]) -> html.Div:
     return html.Div(
         [
@@ -346,8 +361,12 @@ def _config_sections(run: RunData) -> list:
         model_rows = [
             _config_item("iterations", model_cfg.get("niterations")),
             _config_item("max size", model_cfg.get("maxsize")),
-            _config_item("binary ops", model_cfg.get("binary_operators")),
-            _config_item("unary ops", model_cfg.get("unary_operators")),
+            _config_item(
+                "binary ops", _fmt_operator_list(model_cfg.get("binary_operators"))
+            ),
+            _config_item(
+                "unary ops", _fmt_operator_list(model_cfg.get("unary_operators"))
+            ),
             _config_item("multi-output", model_cfg.get("multi_output_strategy")),
             _config_item("fit subsample", model_cfg.get("fit_subsample")),
         ]

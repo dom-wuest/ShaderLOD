@@ -169,8 +169,11 @@ def build_regressor(defaults: PySRDefaults, output_dir: Path) -> Any:
         kwargs["extra_sympy_mappings"] = extra_sympy_mappings
     if defaults.maxdepth is not None:
         kwargs["maxdepth"] = defaults.maxdepth
-    if defaults.complexity_of_operators is not None:
-        kwargs["complexity_of_operators"] = dict(defaults.complexity_of_operators)
+    # Per-operator costs are keyed by the *friendly* operator name — that also
+    # holds for ops rewritten into a Julia inline definition above (``frac`` stays
+    # keyed "frac", not "frac(x) = x - floor(x)").
+    if defaults.operator_costs:
+        kwargs["complexity_of_operators"] = dict(defaults.operator_costs)
     if defaults.random_state is not None:
         kwargs["random_state"] = defaults.random_state
     if defaults.parallelism is not None:
@@ -530,6 +533,7 @@ class PySRStage:
                 "niterations": defaults.niterations,
                 "binary_operators": defaults.binary_operators,
                 "unary_operators": defaults.unary_operators,
+                "operator_costs": defaults.operator_costs,
             },
         ) as fit_run:
             logger.info(

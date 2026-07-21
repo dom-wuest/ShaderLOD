@@ -168,6 +168,13 @@ class PySRDefaults:
     be Slang-translatable (see ``shader_parsing.pysr_transpile``); ``frac`` is
     auto-defined as ``x - floor(x)`` and wired up in ``pysr_stage.build_regressor``.
 
+    Operator lists accept either a bare name (``"sin"``) or an annotated entry
+    (``{"op": "sin", "cost": 3}``). ``binary_operators`` / ``unary_operators``
+    always hold the bare names; the explicitly given costs are collected into
+    :attr:`operator_costs`, which ``pysr_stage.build_regressor`` passes to
+    ``PySRRegressor`` as ``complexity_of_operators``. Operators without an
+    explicit cost are absent from the map and keep PySR's default cost of 1.
+
     ``multi_output_strategy`` selects how, for ``fan_out > 1``, per-output Pareto
     fronts are combined into evaluatable candidates: ``rank_align`` pairs the
     k-th member of each front (implemented); ``best`` takes each output's
@@ -203,7 +210,8 @@ class PySRDefaults:
             "frac",
         ]
     )
-    complexity_of_operators: dict[str, int] | None = None
+    # Derived from the annotated operator entries — name -> cost, explicit only.
+    operator_costs: dict[str, int] = field(default_factory=dict)
     random_state: int | None = None
     parallelism: str | None = None
     deterministic: bool = False
@@ -530,6 +538,72 @@ def _build_str_list(value: Any, field_name: str) -> list[str]:
     return [str(v) for v in value]
 
 
+def _build_operator_list(
+    value: Any, field_name: str
+) -> tuple[list[str], dict[str, int]]:
+    """Parse a PySR operator list into ``(names, explicit_costs)``.
+
+    Each entry is either a bare operator name (``"sin"``) or an annotated object
+    (``{"op": "sin", "cost": 3}``). Omitting ``cost`` keeps PySR's default of 1,
+    in which case the operator does not appear in the returned cost map.
+    """
+    if not isinstance(value, list) or not value:
+        raise PipelineError(f"{field_name} must be a non-empty list")
+
+    names: list[str] = []
+    costs: dict[str, int] = {}
+    for i, entry in enumerate(value):
+        where = f"{field_name}[{i}]"
+        if isinstance(entry, str):
+            name, cost = entry, None
+        elif isinstance(entry, dict):
+            unknown = sorted(set(entry) - {"op", "cost"})
+            if unknown:
+                raise PipelineError(
+                    f"{where} has unknown key(s) {unknown}; valid keys are "
+                    f"'op' and 'cost'"
+                )
+            name = entry.get("op")
+            if not isinstance(name, str) or not name:
+                raise PipelineError(f"{where} must set 'op' to a non-empty string")
+            cost = entry.get("cost")
+            if cost is not None:
+                if isinstance(cost, bool) or not isinstance(cost, int):
+                    raise PipelineError(
+                        f"{where}.cost must be an integer, got {cost!r}"
+                    )
+                if cost < 1:
+                    raise PipelineError(f"{where}.cost must be >= 1, got {cost}")
+        else:
+            raise PipelineError(
+                f"{where} must be an operator name or an object "
+                f'{{"op": <name>, "cost": <int>}}, got {type(entry).__name__}'
+            )
+
+        if name in names:
+            raise PipelineError(f"{where} repeats operator '{name}'")
+        names.append(name)
+        if cost is not None:
+            costs[name] = cost
+
+    return names, costs
+
+
+def _merge_operator_costs(
+    binary_costs: dict[str, int], unary_costs: dict[str, int]
+) -> dict[str, int]:
+    """Merge the two cost maps — PySR keys complexity by operator *name* only."""
+    for name, cost in unary_costs.items():
+        if name in binary_costs and binary_costs[name] != cost:
+            raise PipelineError(
+                f"Operator '{name}' is listed in both model.pysr.binary_operators "
+                f"and model.pysr.unary_operators with different costs "
+                f"({binary_costs[name]} vs {cost}); PySR keys operator complexity "
+                f"by name, so it must be the same in both."
+            )
+    return {**binary_costs, **unary_costs}
+
+
 def _build_pysr_defaults(d: dict[str, Any]) -> PySRDefaults:
     if not isinstance(d, dict):
         raise PipelineError("'model.pysr' must be an object")
@@ -543,31 +617,24 @@ def _build_pysr_defaults(d: dict[str, Any]) -> PySRDefaults:
             f"Valid: {sorted(VALID_PYSR_MULTI_OUTPUT_STRATEGIES)}"
         )
 
-    binary = (
-        _build_str_list(d["binary_operators"], "model.pysr.binary_operators")
-        if "binary_operators" in d
-        else list(defaults.binary_operators)
-    )
-    unary = (
-        _build_str_list(d["unary_operators"], "model.pysr.unary_operators")
-        if "unary_operators" in d
-        else list(defaults.unary_operators)
-    )
-
-    raw_complexity = d.get("complexity_of_operators")
-    complexity_of_operators: dict[str, int] | None
-    if raw_complexity is None:
-        complexity_of_operators = None
-    elif isinstance(raw_complexity, dict) and all(
-        isinstance(k, str) and isinstance(v, (int, float))
-        for k, v in raw_complexity.items()
-    ):
-        complexity_of_operators = {k: int(v) for k, v in raw_complexity.items()}
-    else:
+    if "complexity_of_operators" in d:
         raise PipelineError(
-            "model.pysr.complexity_of_operators must be an object mapping "
-            "operator names to integer costs"
+            "model.pysr.complexity_of_operators has been removed. Specify the "
+            'cost where the operator is declared instead, e.g. "unary_operators": '
+            '["cos", {"op": "sin", "cost": 3}].'
         )
+
+    binary, binary_costs = (
+        _build_operator_list(d["binary_operators"], "model.pysr.binary_operators")
+        if "binary_operators" in d
+        else (list(defaults.binary_operators), {})
+    )
+    unary, unary_costs = (
+        _build_operator_list(d["unary_operators"], "model.pysr.unary_operators")
+        if "unary_operators" in d
+        else (list(defaults.unary_operators), {})
+    )
+    operator_costs = _merge_operator_costs(binary_costs, unary_costs)
 
     raw_max = d.get("max_candidates", defaults.max_candidates)
     max_candidates = int(raw_max) if raw_max is not None else None
@@ -598,7 +665,7 @@ def _build_pysr_defaults(d: dict[str, Any]) -> PySRDefaults:
         model_selection=str(d.get("model_selection", defaults.model_selection)),
         binary_operators=binary,
         unary_operators=unary,
-        complexity_of_operators=complexity_of_operators,
+        operator_costs=operator_costs,
         random_state=random_state,
         parallelism=d.get("parallelism", defaults.parallelism),
         deterministic=bool(d.get("deterministic", defaults.deterministic)),
@@ -1045,4 +1112,13 @@ def _to_serialisable(config: PipelineConfig) -> dict[str, Any]:
     raw["hpo"]["parameters"] = [p.to_dict() for p in config.hpo.parameters]
     raw["hpo"]["objective"] = config.hpo.objective.to_dict()
     raw["hpo"]["constraints"] = config.hpo.constraints.to_dict()
+
+    # Re-attach per-operator costs to their operator entries so the dumped
+    # config parses back into the same PySRDefaults (operator_costs is derived).
+    pysr = raw["model"]["pysr"]
+    costs = pysr.pop("operator_costs", {})
+    for key in ("binary_operators", "unary_operators"):
+        pysr[key] = [
+            {"op": op, "cost": costs[op]} if op in costs else op for op in pysr[key]
+        ]
     return raw
