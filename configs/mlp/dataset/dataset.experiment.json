@@ -1,13 +1,13 @@
 {
   "name": "Dataset size",
   "description": "Evaluating the impact of dataset size on MLP performance.",
-  "shader_id": "llsXzBsimple",
-  "target_function": "OrenNayarLightModel",
+  "shader_id": "7fBSWy",
+  "target_function": "sceneProbe",
   "transitive_globals": false,
-  "render": { "width": 256, "height": 256 },
+  "render": { "width": 480, "height": 360 },
   "dataset": {
-    "train_samples": 1e6,
-    "validation_samples": 65536,
+    "train_samples": 1e7,
+    "validation_samples": 655360,
     "max_collection_renders": 100000,
     "buffer_dtype": "float32",
     "random_seed": 9,
@@ -22,7 +22,7 @@
     },
     "trials": 5,
     "parameters": [
-      { "name": "learning_rate", "type": "float", "choices": [0.0001, 0.001, 0.01, 0.1] }
+      { "name": "learning_rate", "type": "float", "choices": [0.00001,0.0001, 0.001, 0.01, 0.1] }
     ]
   },
   "model": {
@@ -31,7 +31,7 @@
       "dtype": "float16",
       "hidden_layers": 3,
       "hidden_width": 64,
-      "hidden_act": "leaky_relu",
+      "hidden_act": "sigmoid",
       "output_act": "none",
       "frequency_encoding_freqs": 0,
       "learning_rate": 1e-4,
@@ -46,7 +46,7 @@
   "logging": {
     "wandb": {
       "project": "ma-lsfss",
-      "tags": ["pipeline", "mlp", "dataset", "large"],
+      "tags": ["pipeline", "mlp", "dataset", "large", "sceneProbe"],
       "mode": "online"
     }
   },
@@ -56,17 +56,17 @@
   "evaluation": {
     "trajectory": {
       "type": "linear_time",
-      "num_samples": 50,
+      "num_samples": 30,
       "time_interval": [0.0, 30.0],
       "iFrame": 32,
       "iMouse": [0.0, 0.0, 0.0, 0.0]
     },
     "metric": "flip_gpu",
-    "correctness_resolution": [512, 512],
+    "correctness_resolution": [1280, 720],
     "image_trajectory_point": 0.7,
     "save_reference_image": true,
     "save_inference_image": true,
-    "warmup_per_step": 500,
+    "warmup_per_step": 100,
     "measurement_frames": 500
   }
 }
