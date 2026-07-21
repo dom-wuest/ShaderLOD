@@ -1,0 +1,6 @@
+{
+  "name": "ldlcRf-transitive",
+  "experiment": "minimal",
+  "shader_id": "ldlcRf",
+  "transitive_globals": true
+}

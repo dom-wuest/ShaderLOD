@@ -1,0 +1,6 @@
+{
+  "name": "XdsGDB-transitive",
+  "experiment": "minimal",
+  "shader_id": "XdsGDB",
+  "transitive_globals": true
+}

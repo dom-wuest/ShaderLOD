@@ -1,0 +1,6 @@
+{
+  "name": "ldBGz3-transitive",
+  "experiment": "minimal",
+  "shader_id": "ldBGz3",
+  "transitive_globals": true
+}

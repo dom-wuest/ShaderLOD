@@ -1,0 +1,6 @@
+{
+  "name": "4fV3W3-transitive",
+  "experiment": "minimal",
+  "shader_id": "4fV3W3singlepass",
+  "transitive_globals": true
+}

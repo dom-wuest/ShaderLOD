@@ -1,0 +1,6 @@
+{
+  "name": "NXBSRd-transitive",
+  "experiment": "minimal",
+  "shader_id": "NXBSRd",
+  "transitive_globals": true
+}

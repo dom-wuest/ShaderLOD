@@ -1,0 +1,6 @@
+{
+  "name": "XtyGWD-transitive",
+  "experiment": "minimal",
+  "shader_id": "XtyGWDsimple",
+  "transitive_globals": true
+}

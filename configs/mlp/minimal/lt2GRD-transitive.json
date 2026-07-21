@@ -1,0 +1,6 @@
+{
+  "name": "lt2GRD-transitive",
+  "experiment": "minimal",
+  "shader_id": "lt2GRD",
+  "transitive_globals": true
+}

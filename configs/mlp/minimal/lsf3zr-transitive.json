@@ -1,0 +1,6 @@
+{
+  "name": "lsf3zr-transitive",
+  "experiment": "minimal",
+  "shader_id": "lsf3zr",
+  "transitive_globals": true
+}

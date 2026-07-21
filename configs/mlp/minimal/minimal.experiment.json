@@ -1,0 +1,78 @@
+{
+  "name": "Minimal MLP",
+  "description": "Checking shader function viability with a minimal MLP.",
+  "transitive_globals": false,
+  "render": { "width": 480, "height": 360 },
+  "dataset": {
+    "train_samples": 1e6,
+    "acceptance_probability": 0.01,
+    "validation_samples": 65536,
+    "max_collection_renders": 100000,
+    "buffer_dtype": "float32",
+    "random_seed": 7,
+    "time_interval": [0.0, 30.0]
+  },
+  "hpo": {
+    "optimizer": "ax",
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "neg_error" }
+    },
+    "ax": { "parallelism": 1 },
+    "trials": 4,
+    "parameters": [
+      { "name": "learning_rate", "type": "float", "bounds": [1e-4, 1e-2], "scaling": "log" }
+    ]
+  },
+  "model": {
+    "type": "mlp",
+    "mlp": {
+      "dtype": "float16",
+      "hidden_layers": 1,
+      "hidden_width": 16,
+      "hidden_act": "leaky_relu",
+      "output_act": "none",
+      "frequency_encoding_freqs": 0,
+      "learning_rate": 5e-4,
+      "grad_scale": 128.0,
+      "batch_size": 65536,
+      "max_iterations": 1e5,
+      "early_stopping": { "patience": 50, "min_delta": 1e-7 },
+      "loss": "L2",
+      "shuffle_training_samples": false
+    }
+  },
+  "logging": {
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["pipeline", "minimal"],
+      "mode": "online"
+    }
+  },
+  "profiling": {
+    "cpu_level": "fine"
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 10,
+      "time_interval": [0.0, 30.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "flip_gpu",
+    "correctness_resolution": [1280, 720],
+    "image_trajectory_point": 0.7,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "startup_frames": 200,
+    "measurement_frames": 50,
+    "warmup_per_step": 5,
+    "reference": {
+      "remeasure_after_sweep": false,
+      "startup_frames": 1000,
+      "warmup_per_step": 10,
+      "measurement_frames": 200
+    }
+  }
+}
