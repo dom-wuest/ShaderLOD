@@ -1,0 +1,10 @@
+{
+  "name": "100K",
+  "experiment": "dataset",
+  "model": {
+    "pysr": {
+      "fit_subsample": 100000,
+      "extra_options": { "batching": true, "batch_size": 10000 }
+    }
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "name": "Dataset size",
+  "description": "Evaluating the impact of dataset size on SR performance.",
+  "shader_id": "7fBSWy",
+  "target_function": "sceneProbe",
+  "transitive_globals": true,
+  "render": { "width": 480, "height": 360 },
+  "dataset": {
+    "train_samples": 1e6,
+    "acceptance_probability": 0.01,
+    "validation_samples": 65536,
+    "max_collection_renders": 100000,
+    "buffer_dtype": "float32",
+    "random_seed": 9,
+    "time_interval": [0.0, 30.0]
+  },
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "grid",
+    "trials": 1,
+    "parameters": [],
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "neg_error" }
+    }
+  },
+  "model": {
+    "type": "pysr",
+    "pysr": {
+      "niterations": 800,
+      "maxsize": 50,
+      "binary_operators": ["+", "-", "*", "/", "min", "max", "pow", "mod"],
+      "unary_operators": ["sin", "cos", "exp", "sqrt", "tanh", "abs", "log", "acos", "tan", "frac"],
+      "multi_output_strategy": "rank_align",
+      "fit_subsample": 10000,
+      "random_state": 0,
+      "parallelism": "multithreading",
+      "deterministic": false
+    }
+  },
+  "logging": {
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["pipeline", "sr", "dataset"],
+      "mode": "online"
+    }
+  },
+  "profiling": {
+    "cpu_level": "fine"
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 30,
+      "time_interval": [0.0, 30.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "flip_gpu",
+    "correctness_resolution": [1280, 720],
+    "image_trajectory_point": 0.7,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "startup_frames": 1000,
+    "warmup_per_step": 10,
+    "measurement_frames": 200,
+    "reference": {
+      "remeasure_after_sweep": true,
+      "startup_frames": 1000,
+      "warmup_per_step": 10,
+      "measurement_frames": 200
+    }
+  }
+}

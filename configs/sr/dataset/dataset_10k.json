@@ -1,0 +1,9 @@
+{
+  "name": "10K",
+  "experiment": "dataset",
+  "model": {
+    "pysr": {
+      "fit_subsample": 10000
+    }
+  }
+}
