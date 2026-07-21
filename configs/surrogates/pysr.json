@@ -1,0 +1,29 @@
+{
+  "name": "PySR",
+  "experiment": "surrogates",
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "grid",
+    "trials": 1,
+    "parameters": [],
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "speedup_only" }
+    }
+  },
+  "model": {
+    "type": "pysr",
+    "pysr": {
+      "niterations": 800,
+      "maxsize": 50,
+      "binary_operators": ["+", "-", "*", "/", "min", "max"],
+      "unary_operators": [{"op":"sin","cost":5}, {"op":"cos","cost":5}, {"op":"exp","cost":2}, {"op":"sqrt","cost":2}],
+      "multi_output_strategy": "rank_align",
+      "fit_subsample": 1000000,
+      "extra_options": { "batching": true, "batch_size": 10000 },
+      "random_state": 0,
+      "parallelism": "multithreading",
+      "deterministic": false
+    }
+  }
+}

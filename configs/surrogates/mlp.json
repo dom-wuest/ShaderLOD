@@ -1,0 +1,58 @@
+{
+  "name": "MLP",
+  "experiment": "surrogates",
+  "hpo": {
+    "optimizer": "ax",
+    "objective": { "mode": "multi" },
+    "constraints": {
+      "speedup_min": 0.95
+    },
+    "ax": { 
+      "parallelism": 1,
+      "initialization_budget": 7, 
+      "initialization_random_seed": 12345,
+      "warm_start_trials": [
+        { 
+          "hidden_layers": 1, 
+          "hidden_width": 16, 
+          "learning_rate": 0.001,
+          "frequency_encoding_freqs": 0, 
+          "loss": "L2",
+          "hidden_act": "leaky_relu",
+          "output_act": "none"
+        }
+      ]
+    },
+    "trials": 40,
+    "parameters": [
+      { "name": "hidden_layers", "type": "int", "choices": [1, 2, 3, 4] },
+      { "name": "hidden_width",  "type": "int", "choices": [16, 32, 48, 64] },
+      { "name": "learning_rate", "type": "float", "bounds": [1e-4, 1e-2], "scaling": "log" },
+      { "name": "frequency_encoding_freqs", "type": "int", "choices": [0, 2, 4] },
+      { "name": "loss", "type": "categorical",
+        "choices": ["L1", "L2", "L2Relative"], "ordered": false },
+      { "name": "hidden_act", "type": "categorical",
+        "choices": ["leaky_relu", "sigmoid"], "ordered": false },
+      { "name": "output_act", "type": "categorical",
+        "choices": ["none", "exponential"], "ordered": false }
+    ]
+  },
+  "model": {
+    "type": "mlp",
+    "mlp": {
+      "dtype": "float16",
+      "hidden_layers": 1,
+      "hidden_width": 32,
+      "hidden_act": "leaky_relu",
+      "output_act": "none",
+      "frequency_encoding_freqs": 0,
+      "learning_rate": 5e-4,
+      "grad_scale": 128.0,
+      "batch_size": 65536,
+      "max_iterations": 5e5,
+      "early_stopping": { "patience": 100, "min_delta": 1e-7 },
+      "loss": "L2",
+      "shuffle_training_samples": false
+    }
+  }
+}
