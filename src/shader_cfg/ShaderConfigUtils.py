@@ -6,7 +6,7 @@ Supports both legacy config schema and Shadertoy `shader.json`.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import slangpy as spy
 
@@ -238,6 +238,7 @@ def create_renderer_from_config(
     height: int = 600,
     pass_index: Optional[int] = None,
     slang_path_override: Optional[Path] = None,
+    link_options: Optional[Dict[str, Any]] = None,
 ) -> FragmentRenderer:
     """
     Create a FragmentRenderer from ShaderConfig and attach compatible resources.
@@ -245,7 +246,9 @@ def create_renderer_from_config(
     For Shadertoy configs, this auto-selects the `image` pass (unless `pass_index` is set)
     and loads `renderpass_<idx>.slang` from the same directory. When `slang_path_override`
     is provided, that shader file is used while input attachments still come from the
-    selected pass in the config.
+    selected pass in the config. `link_options` is forwarded verbatim to the
+    renderer's `load_program` (e.g. the SPIR-V dump options from
+    `common.SpirvCapture`).
     """
     if config._base_dir is None:
         raise ValueError("ShaderConfig base directory not set")
@@ -256,7 +259,9 @@ def create_renderer_from_config(
         if slang_path_override is None
         else Path(slang_path_override)
     )
-    renderer = FragmentRenderer(device, slang_path, width, height)
+    renderer = FragmentRenderer(
+        device, slang_path, width, height, link_options=link_options
+    )
 
     warnings: List[str] = []
     for input_config in config.get_inputs_for_pass(selected_pass):

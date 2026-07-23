@@ -23,6 +23,7 @@ import numpy as np
 from common import save_framebuffer_to_image
 from common.FramebufferUtils import save_scalar_exr
 from common.Logger import LogCategory
+from common.SpirvCapture import SpirvCapture
 from flip import FLIPTextureMetric, FLIPTextureMetricGPU
 from renderer.Renderer import FragmentRenderer
 from shader_cfg.ShaderConfig import ShaderConfig
@@ -172,6 +173,7 @@ def measure_reference_performance(
     eval_config: EvaluationConfig,
     trajectory: EvaluationTrajectory,
     output_path: Path,
+    spirv_capture: SpirvCapture | None = None,
 ) -> ReferencePerformance:
     """Measure the reference shader's per-step render time once, for reuse.
 
@@ -179,6 +181,11 @@ def measure_reference_performance(
     per-candidate one) at the same resolution and retargeted trajectory as
     :func:`run_evaluation`, so the stored per-step means are a valid speedup
     denominator for every candidate. Writes the JSON report to *output_path*.
+
+    With ``spirv_capture`` set, this pass's reference compile is dumped under the
+    label ``reference_timing`` — the timed pipeline is a separate program object
+    from the one :func:`run_evaluation` builds, so archiving both lets the
+    manifest confirm the two compiles produced identical SPIR-V.
     """
     logger = log()
     ref_cfg = eval_config.reference
@@ -198,6 +205,11 @@ def measure_reference_performance(
         width=eval_w,
         height=eval_h,
         slang_path_override=canonical_shader_path,
+        link_options=(
+            spirv_capture.link_options("reference_timing", canonical_shader_path)
+            if spirv_capture is not None
+            else None
+        ),
     )
 
     start = time.perf_counter()
@@ -290,6 +302,7 @@ def run_evaluation(
     wandb_run: wandb.Run | None,
     eval_run_name: str,
     reference_performance: ReferencePerformance | None = None,
+    spirv_capture: SpirvCapture | None = None,
 ) -> EvaluationResult:
     """Render reference vs. inference, measuring correctness and performance.
 
@@ -302,6 +315,10 @@ def run_evaluation(
     When ``reference_performance`` (from :func:`measure_reference_performance`)
     is given, only the inference renderer is timed and every candidate shares
     the same precomputed reference times as its speedup denominator.
+
+    With ``spirv_capture`` set, the SPIR-V of both renderers is archived under
+    the labels ``reference`` and ``candidate`` as a side effect of building
+    them — see :mod:`common.SpirvCapture`.
     """
     logger = log()
 
@@ -335,6 +352,11 @@ def run_evaluation(
         width=eval_w,
         height=eval_h,
         slang_path_override=canonical_shader_path,
+        link_options=(
+            spirv_capture.link_options("reference", canonical_shader_path)
+            if spirv_capture is not None
+            else None
+        ),
     )
     inf = create_renderer_from_config(
         device=device,
@@ -342,6 +364,11 @@ def run_evaluation(
         width=eval_w,
         height=eval_h,
         slang_path_override=inference_shader_path,
+        link_options=(
+            spirv_capture.link_options("candidate", inference_shader_path)
+            if spirv_capture is not None
+            else None
+        ),
     )
     attach_inference(inf)
 

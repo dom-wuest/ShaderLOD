@@ -43,12 +43,19 @@ def setup_logging(log_level: LogLevel, log_file: Path) -> None:
     handler.setLevel(logging.DEBUG)
 
 
-def build_device(include_paths: list[Path]) -> spy.Device:
-    """Build a slangpy device with the given shader include paths."""
+def build_device(
+    include_paths: list[Path], enable_compilation_reports: bool = False
+) -> spy.Device:
+    """Build a slangpy device with the given shader include paths.
+
+    ``enable_compilation_reports`` makes slang-rhi log per-entry-point compile
+    times and target-code sizes; :class:`common.SpirvCapture.CompilationReportCapture`
+    turns those log lines back into data.
+    """
     return create_spy_device(
         include_paths=list(include_paths),
         enable_debug_layers=False,
-        enable_compilation_reports=False,
+        enable_compilation_reports=enable_compilation_reports,
     )
 
 

@@ -29,6 +29,10 @@ evaluation config, then writes a fresh ``eval_report.json`` (plus reference /
 inference / error-map images) to ``<run-dir>/analysis/<trial-id>/``. The original
 run directory is never mutated.
 
+It also archives the SPIR-V of both shaders in ``<output>/spirv/`` — dumped by
+the very compile that was measured, not re-compiled afterwards (see
+:mod:`common.SpirvCapture`). Pass ``--no-spirv`` to skip it.
+
 It reuses the replay stack: :func:`visualization.run_context.load_run_render_context`
 resolves backend / trial dir / shader paths, and
 :func:`visualization.surrogates.load_surrogate` builds the per-backend
@@ -61,6 +65,7 @@ import wandb
 
 from adapter.BufferLUTAttachment import BufferLUTAttachment
 from adapter.NeuralAttachment import NeuralAttachment
+from common.SpirvCapture import CompilationReportCapture, SpirvCapture
 from lut_buffer import FillableBufferLUT
 from pipeline.config import (
     EvaluationConfig,
@@ -163,6 +168,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-save-images",
         action="store_true",
         help="Skip writing reference/inference images.",
+    )
+    p.add_argument(
+        "--no-spirv",
+        action="store_true",
+        help="Skip archiving the executed SPIR-V (written to <output>/spirv/).",
     )
     # Shader / artifact overrides (for manual edits and what-if analysis).
     p.add_argument(
@@ -315,6 +325,18 @@ def _print_comparison(
         print(f"\n  error_mean relative delta: {(ne - oe) / abs(oe):+.3%}")
 
 
+def _print_spirv_summary(manifest: dict[str, Any], output_dir: Path) -> None:
+    print(f"\nArchived SPIR-V in {output_dir}")
+    for program in manifest.get("programs", []):
+        kernels = ", ".join(
+            f"{k['stage']} {k['bytes']}B"
+            + ("" if k["blob_matches_report"] else " (UNVERIFIED size)")
+            for k in program["kernels"]
+        )
+        note = "" if program["recompile_identical"] else "  [recompile DIFFERED]"
+        print(f"  {program['name']:<10} {kernels}{note}")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     run_dir: Path = args.run_dir
@@ -365,7 +387,18 @@ def main(argv: list[str] | None = None) -> int:
     output_dir = args.output or (run_dir / "analysis" / ctx.trial_id)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    device = build_device(include_paths=[ctx.shader_dir])
+    # The compilation reports must be captured from the moment the device
+    # exists — they are logged as the shaders compile, and their `cacheSize`
+    # is what proves the dumped SPIR-V is the blob that was executed.
+    spirv_capture: SpirvCapture | None = None
+    if not args.no_spirv:
+        reports = CompilationReportCapture.install()
+        device = build_device(
+            include_paths=[ctx.shader_dir], enable_compilation_reports=True
+        )
+        spirv_capture = SpirvCapture(output_dir / "spirv", reports=reports)
+    else:
+        device = build_device(include_paths=[ctx.shader_dir])
 
     attach_inference = _build_attach_inference(
         backend=ctx.backend,
@@ -404,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         eval_config=eval_config,
         trajectory=trajectory,
         output_path=output_dir / "reference_eval_report.json",
+        spirv_capture=spirv_capture,
     )
 
     run = wandb.init(mode="disabled", project="candidate-eval", reinit=True)
@@ -421,9 +455,24 @@ def main(argv: list[str] | None = None) -> int:
             wandb_run=run,
             eval_run_name=ctx.trial_id,
             reference_performance=reference_performance,
+            spirv_capture=spirv_capture,
         )
     finally:
         run.finish()
+
+    if spirv_capture is not None:
+        manifest = spirv_capture.finalize(
+            device=device,
+            context={
+                "tool": "tools/evaluate_candidate.py",
+                "run_dir": str(run_dir),
+                "trial_id": ctx.trial_id,
+                "backend": ctx.backend,
+                "resolution": [render.width, render.height],
+                "metric": eval_config.metric,
+            },
+        )
+        _print_spirv_summary(manifest, spirv_capture.output_dir)
 
     print(
         f"\nDone. {result.metric_name}={result.error_mean:.6g}  "

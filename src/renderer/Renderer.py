@@ -35,6 +35,7 @@ class FragmentRenderer:
         fragment_entry_point: str = "fragment_main",
         profiler: Optional[GpuProfiler] = None,
         profiler_region_name: str = "render",
+        link_options: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize the fragment shader renderer.
@@ -49,6 +50,10 @@ class FragmentRenderer:
             profiler: Optional GpuProfiler — when supplied, every render is
                 wrapped in a named region.
             profiler_region_name: Region name to use when ``profiler`` is set.
+            link_options: Optional Slang link options for ``load_program``, e.g.
+                the ``dump_intermediates`` pair from
+                :class:`common.SpirvCapture.SpirvCapture` that archives the
+                SPIR-V this pipeline is built from.
         """
         self.device = device
         self.slang_path = Path(slang_path)
@@ -64,6 +69,7 @@ class FragmentRenderer:
             else GpuProfiler(device, timestamps_enabled=False)
         )
         self.profiler_region_name = profiler_region_name
+        self.link_options = link_options
 
         if not self.slang_path.exists():
             raise FileNotFoundError(f"Shader file not found: {self.slang_path}")
@@ -158,7 +164,10 @@ class FragmentRenderer:
 
         # Load the shader program with vertex and fragment entry points
         self.program = self.device.load_program(
-            str(self.slang_path), [self.vertex_entry_point, self.fragment_entry_point]
+            str(self.slang_path),
+            [self.vertex_entry_point, self.fragment_entry_point],
+            None,
+            self.link_options,
         )
 
         # Create the render pipeline
