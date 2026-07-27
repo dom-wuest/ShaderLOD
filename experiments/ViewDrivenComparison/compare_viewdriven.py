@@ -60,14 +60,14 @@ TARGET_FUNCTION = "sdSphere"
 
 # Pipeline run holding the function-level trials.
 # RUN_DIR = REPO / "output" / "runs" / "Xds3zN_sdSphere_2026-06-22_202825_a323"
-RUN_DIR = REPO / "output" / "runs" / "Xds3zN_sdSphere_2026-06-22_222604_d505"
+RUN_DIR = REPO / "output" / "runs" / "Xds3zN_sdSphere_2026-07-27_202615_892c"
 # View-driven (end-to-end) weights from the AutoDiff sample.
 E2E_WEIGHTS = REPO / "output" / "AutoDiff" / "Xds3zN_e2e" / "e2e-weights.json"
 
 # None -> use the run's best_trial_id from summary.json.
 TRIAL_ID: str | None = None
 
-WIDTH, HEIGHT = 512, 512  # matches the e2e sample + eval correctness_resolution
+WIDTH, HEIGHT = 1024, 1024  # matches the e2e sample + eval correctness_resolution
 
 SINGLE_FRAME_TIME = 38.0
 VIDEO_INTERVAL = (35.0, 42.0)

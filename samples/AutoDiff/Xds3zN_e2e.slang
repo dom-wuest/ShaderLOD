@@ -14,6 +14,7 @@
 
 import slangpy;
 __exported import NeuralModules;   // resolved via RTXNS_SHADER_DIR on the include path
+__exported import rng;             // resolved via src/common/shaders on the include path
 
 // ── MLP I/O dimensions (update when switching shaders) ───────────────────────
 // For Xds3zN: sdSphere takes float3 p, float s → float distance.
@@ -1368,15 +1369,27 @@ float perPixelLossMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
     return dot(diff, diff);
 }
 
-// E2E training step – one dispatch per pixel; atomically accumulates weight gradients.
-// lossScale is typically grad_scale / (width * height).
+// E2E training step – one dispatch per random sample; atomically accumulates weight gradients.
+// Each thread picks its own pixel of the reference grid and reads the target colour straight
+// from refTex, so the dispatch size is decoupled from the render resolution.
+// lossScale is typically grad_scale / num_samples.
 void E2ETrainStep<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
-    float2 uv,
+    inout RNG rng,
     float3 resolution, float time, int frame, float4 mouse,
     Model  model,
-    float3 refColor,
+    Texture2D<float4> refTex,
     float  lossScale)
 {
+    uint2 dim = uint2(resolution.xy);
+    uint2 px  = min(uint2(uint(rng.next_1d() * resolution.x),
+                          uint(rng.next_1d() * resolution.y)), dim - 1);
+
+    // Must match build_uv_buffer's mapping, otherwise fragCoord drifts off the reference texel.
+    float2 uv = float2(float(px.x) / (resolution.x - 1.0f),
+                       1.0f - float(px.y) / (resolution.y - 1.0f));
+
+    float3 refColor = refTex[px].rgb;
+
     bwd_diff(perPixelLossMLP)(uv, resolution, time, frame, mouse, model, refColor, lossScale);
 }
 

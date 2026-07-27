@@ -7,6 +7,7 @@
   "render": { "width": 256, "height": 256 },
   "dataset": {
     "train_samples": 1000000,
+    "acceptance_probability": 0.01,
     "validation_samples": 65636,
     "max_collection_renders": 1024,
     "buffer_dtype": "float32",
@@ -46,7 +47,7 @@
       "iMouse": [0.0, 0.0, 0.0, 0.0]
     },
     "metric": "mse_gpu",
-    "correctness_resolution": [512, 512],
+    "correctness_resolution": [1024, 1024],
     "image_trajectory_point": 0.5,
     "save_reference_image": true,
     "save_inference_image": true,
