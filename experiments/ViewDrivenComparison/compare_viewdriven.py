@@ -57,12 +57,16 @@ REPO = THIS_DIR.parent.parent
 
 SHADER_ID = "Xds3zN"
 TARGET_FUNCTION = "sdSphere"
+# SHADER_ID = "lt2GRD"
+# TARGET_FUNCTION = "calcIrradiance"
 
 # Pipeline run holding the function-level trials.
-# RUN_DIR = REPO / "output" / "runs" / "Xds3zN_sdSphere_2026-06-22_202825_a323"
 RUN_DIR = REPO / "output" / "runs" / "Xds3zN_sdSphere_2026-07-27_202615_892c"
+# RUN_DIR = REPO / "output" / "runs" / "lt2GRD_calcIrradiance_2026-07-27_230037_501e"
+
 # View-driven (end-to-end) weights from the AutoDiff sample.
 E2E_WEIGHTS = REPO / "output" / "AutoDiff" / "Xds3zN_e2e" / "e2e-weights.json"
+# E2E_WEIGHTS = REPO / "output" / "AutoDiff" / "lt2GRD_e2e" / "e2e-weights.json"
 
 # None -> use the run's best_trial_id from summary.json.
 TRIAL_ID: str | None = None

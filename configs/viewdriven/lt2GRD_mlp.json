@@ -1,0 +1,23 @@
+{
+  "name": "lt2GRD MLP",
+  "experiment": "viewdriven",
+  "shader_id": "lt2GRD",
+  "target_function": "calcIrradiance",
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "grid",
+    "trials": 4,
+    "parameters": [
+      { "name": "learning_rate", "type": "float", "choices": [1e-4, 1e-3, 1e-2, 1e-1] }
+    ],
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "neg_error" }
+    }
+  },
+  "model": {
+    "mlp": {
+      "max_iterations": 100000
+    }
+  }
+}

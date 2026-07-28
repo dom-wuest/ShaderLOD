@@ -10,6 +10,12 @@ The MLP and Adam optimizer are the same CoopVec-based infrastructure used by
 the TrainingLoop sample, but there is no dataset buffer – gradients are accumulated
 directly from the rendered image via bwd_diff.
 
+Each training step evaluates that loss on BATCH_SHAPE randomly chosen pixels rather
+than the whole frame, so training cost is independent of render resolution. The
+reference image is bound as a texture and each thread looks up its own pixel; the
+px→uv mapping in E2ETrainStep must therefore stay in sync with build_uv_buffer.
+Evaluation and the output images still use the full WIDTH x HEIGHT grid.
+
 To adapt this to a different shadertoy, change:
   SLANG_FILE   – path to the shader (must expose E2ETrainStep / renderImageMLP / renderImage)
   MLP_FAN_IN   – number of floats fed into the target function (= MLP inputs)
@@ -19,6 +25,7 @@ To adapt this to a different shadertoy, change:
 """
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,11 +56,17 @@ TRUE_PARAMS = np.array(
 
 # ── Training hyperparameters ──────────────────────────────────────────────────
 
-WIDTH, HEIGHT = 256, 256
-MAX_STEPS = 20_000
+WIDTH, HEIGHT = 1024, 1024
+MAX_STEPS = 100_000
 LR = 0.001
 GRAD_SCALE = 128.0  # loss scaling for fp16 numerical stability
-EPS_MSE = 1e-5  # early-stop threshold
+EPS_MSE = 1e-7  # early-stop threshold
+
+# Each training step backpropagates through this many randomly chosen pixels of the
+# reference grid instead of the whole image, which decouples training cost from
+# render resolution. Evaluation still uses the full WIDTH x HEIGHT image.
+BATCH_SHAPE = (256, 256)  # 65536 samples/step
+RNG_SEED = 12345
 
 # MLP architecture
 MLP_HIDDEN_LAYERS = 1
@@ -198,10 +211,23 @@ def main() -> None:
     )
     print("  → reference.png")
 
-    # Prepare a (H, W) NDBuffer of float3 for the per-pixel reference colours
-    # that the E2ETrainStep kernel reads on the GPU.
-    ref_gpu = spy.NDBuffer(device, module.float3.as_struct(), shape=(HEIGHT, WIDTH))
-    ref_gpu.copy_from_numpy(ref_rgb_f32.astype(np.float32))
+    # Bind the reference as a texture so E2ETrainStep can look up an arbitrary pixel
+    # itself. Texture2D<float4> needs 4 channels, so pad with an opaque alpha.
+    ref_rgba = np.concatenate(
+        [ref_rgb_f32, np.ones((HEIGHT, WIDTH, 1), dtype=np.float32)], axis=2
+    )
+    ref_tex = device.create_texture(
+        width=WIDTH,
+        height=HEIGHT,
+        format=spy.Format.rgba32_float,
+        usage=spy.TextureUsage.shader_resource,
+        data=ref_rgba,
+    )
+
+    # One RNG state per sample, persisted across dispatches via `inout`, so each step
+    # draws fresh pixels with no per-step upload.
+    seeds = np.random.PCG64(seed=RNG_SEED).random_raw(BATCH_SHAPE).astype(np.uint32)
+    rng = module.RNG(seeds)
 
     # ── Initial MLP render ────────────────────────────────────────────────────
     print("Rendering initial MLP image …")
@@ -213,7 +239,7 @@ def main() -> None:
 
     # ── Training loop ─────────────────────────────────────────────────────────
     print(f"Starting end-to-end training ({MAX_STEPS} steps) …")
-    LOSS_SCALE = GRAD_SCALE / (WIDTH * HEIGHT)
+    LOSS_SCALE = GRAD_SCALE / math.prod(BATCH_SHAPE)
 
     video_frames = []
     loss_history = []
@@ -222,16 +248,16 @@ def main() -> None:
         # 1) Zero gradient buffer before accumulating a new frame.
         grad_buf.clear()
 
-        # 2) Accumulate per-pixel weight gradients via bwd_diff.
-        #    Dispatches (H, W) threads – one per pixel.
+        # 2) Accumulate per-sample weight gradients via bwd_diff.
+        #    Dispatches BATCH_SHAPE threads – each picks its own random pixel.
         e2e_train_fn(
-            uv_buf,
+            rng,
             uniforms.iResolution.tolist(),
             float(uniforms.iTime),
             int(uniforms.iFrame),
             uniforms.iMouse.tolist(),
             mlp.get_this(),
-            ref_gpu,
+            ref_tex,
             float(LOSS_SCALE),
         )
 

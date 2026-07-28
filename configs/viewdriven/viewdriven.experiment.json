@@ -4,7 +4,7 @@
   "shader_id": "Xds3zN",
   "target_function": "sdSphere",
   "transitive_globals": false,
-  "render": { "width": 256, "height": 256 },
+  "render": { "width": 1024, "height": 1024 },
   "dataset": {
     "train_samples": 1000000,
     "acceptance_probability": 0.01,
