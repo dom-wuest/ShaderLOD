@@ -1,9 +1,9 @@
 """
-End-to-end MLP training for the lt2GRD shadertoy via Slang backward-mode autodiff.
+End-to-end MLP training for the Xds3zN shadertoy via Slang backward-mode autodiff.
 ===============================================================================
 
-Instead of fitting the 5 analytic SH constants (as in lt2GRD_differentiable.py),
-this sample trains a small MLP to replace calcIrradiance end-to-end:
+Instead of fitting the 4 analytic sphere parameters (as in Xds3zN_differentiable.py),
+this sample trains a small MLP to replace sdSphere end-to-end:
   loss = MSE( render_with_MLP(frame) , render_with_true_params(frame) )
 
 The MLP and Adam optimizer are the same CoopVec-based infrastructure used by
@@ -16,12 +16,27 @@ reference image is bound as a texture and each thread looks up its own pixel; th
 px→uv mapping in E2ETrainStep must therefore stay in sync with build_uv_buffer.
 Evaluation and the output images still use the full WIDTH x HEIGHT grid.
 
+Two properties of the learned surrogate worth knowing before you use the weights
+for anything:
+
+* **It is only valid inside the cull box.**  mapMLP keeps the scene's fixed,
+  no_diff bounding volume — centre (-2.0, 0.3, 0.25), half-extents (0.3, 0.3, 1.0).
+  The MLP is therefore only ever *evaluated*, and only ever receives gradient, at
+  march positions inside that box.  Outside it the learned SDF is unconstrained.
+* **Its fourth input is constant.**  MLP_FAN_IN is 4 (float3 p, float radius), but
+  the radius fed in is TRUE_PARAMS[3] on every single sample, so only three
+  dimensions carry information and the surrogate is valid at that radius alone.
+  Training radius-dependence would need the reference re-rendered at varying radii.
+
 To adapt this to a different shadertoy, change:
   SLANG_FILE   – path to the shader (must expose E2ETrainStep / renderImageMLP / renderImage)
   MLP_FAN_IN   – number of floats fed into the target function (= MLP inputs)
   MLP_FAN_OUT  – number of floats the target function produces (= MLP outputs)
   TRUE_PARAMS  – ground-truth parameters used to render the reference image
   uniforms     – shadertoy uniforms (iTime, iResolution, iFrame, iMouse)
+
+TRUE_PARAMS is threaded into the MLP path as well as the reference render, so the
+two cannot drift apart.
 """
 
 import json
@@ -47,6 +62,16 @@ from rtxns.NeuralModules import (
 
 from common.DeviceUtils import create_spy_device
 
+# Shared chart chrome, so this sample's loss plot matches the others in this dir.
+from optimize_trace import (
+    C_MUTED,
+    C_SURFACE,
+    SERIES_COLORS,
+    _panel_title,
+    _style_axes,
+    _use_log_scale,
+)
+
 # ── Shadertoy / shader configuration ─────────────────────────────────────────
 
 SLANG_FILE = Path(__file__).parent / "Xds3zN_e2e.slang"
@@ -71,6 +96,10 @@ EPS_MSE = 1e-5  # early-stop threshold
 # render resolution. Evaluation still uses the full WIDTH x HEIGHT image.
 BATCH_SHAPE = (256, 256)  # 65536 samples/step
 RNG_SEED = 12345
+
+# How often to render the full frame, measure the real MSE, and log. Every step
+# would defeat the point of batching — the full render is the expensive part.
+LOG_EVERY = 50
 
 # Training-progress frames are held in memory until the video is written at the end.
 VIDEO_DOWNSCALE = 2
@@ -118,15 +147,25 @@ def render_reference(
 
 
 def render_mlp(
-    module, render_fn, uv_buf, uniforms: ShadertoyParams, mlp: TrainableMLP
+    module,
+    render_fn,
+    uv_buf,
+    uniforms: ShadertoyParams,
+    params: np.ndarray,
+    mlp: TrainableMLP,
 ) -> np.ndarray:
-    """Return float32 (H, W, 3) unclipped RGB rendered with the current MLP weights."""
+    """Return float32 (H, W, 3) unclipped RGB rendered with the current MLP weights.
+
+    params drives the parts of the scene the MLP does not replace (the sphere's
+    placement), so it must be the same vector the reference was rendered with.
+    """
     rgba = render_fn(
         uv_buf,
         uniforms.iResolution.tolist(),
         float(uniforms.iTime),
         int(uniforms.iFrame),
         uniforms.iMouse.tolist(),
+        params.tolist(),
         mlp.get_this(),
         _result=np.ndarray,
     )
@@ -245,7 +284,7 @@ def main() -> None:
 
     # ── Initial MLP render ────────────────────────────────────────────────────
     print("Rendering initial MLP image …")
-    cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, mlp)
+    cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, TRUE_PARAMS, mlp)
     Image.fromarray((np.clip(cur_rgb_f32, 0, 1) * 255).astype(np.uint8)).save(
         str(output_dir / "initial.png")
     )
@@ -274,10 +313,20 @@ def main() -> None:
             float(uniforms.iTime),
             int(uniforms.iFrame),
             uniforms.iMouse.tolist(),
+            TRUE_PARAMS.tolist(),
             mlp.get_this(),
             ref_tex,
             float(LOSS_SCALE),
         )
+
+        # 2b) Gradient norm, for the log only.  Must be read here: OptimizerStep
+        #     zeroes grad_buf as it consumes it.  Gated on the logging interval
+        #     because the readback stalls on the GPU.
+        grad_norm = None
+        if step % LOG_EVERY == 0 or step == 1:
+            grads = grad_buf.to_numpy().astype(np.float32)
+            # Undo the fp16 loss scaling so the number is the true gradient scale.
+            grad_norm = float(np.linalg.norm(grads) / GRAD_SCALE)
 
         # 3) Adam update for every weight element.
         module.OptimizerStep(
@@ -294,10 +343,17 @@ def main() -> None:
         optimizer_step += 1
 
         # 4) Visualise / log every N steps.
-        if step % 50 == 0 or step == 1:
-            cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, mlp)
-            mse = float(np.mean((cur_rgb_f32 - ref_rgb_f32) ** 2))
-            loss_history.append((step, mse))
+        if step % LOG_EVERY == 0 or step == 1:
+            cur_rgb_f32 = render_mlp(
+                module, render_mlp_fn, uv_buf, uniforms, TRUE_PARAMS, mlp
+            )
+            # Same convention as perPixelLossMLP, which returns dot(diff, diff):
+            # a per-pixel sum over the three channels, averaged over pixels.
+            # Averaging over channels too would report a third of the loss that is
+            # actually being minimised, and would not be comparable with
+            # Xds3zN_differentiable.py.
+            mse = float(np.sum((cur_rgb_f32 - ref_rgb_f32) ** 2, axis=2).mean())
+            loss_history.append((step, mse, grad_norm))
             if mse < current_best_mse:
                 current_best_mse = mse
                 current_best_model_dict = mlp.serialize()
@@ -312,7 +368,9 @@ def main() -> None:
                 f"lr={LR}  hidden={MLP_HIDDEN_LAYERS}x{MLP_HIDDEN_WIDTH}",
             )
             video_frames.append(frame)
-            print(f"  step {step:4d}/{MAX_STEPS}   MSE {mse:.6f}")
+            print(
+                f"  step {step:5d}/{MAX_STEPS}   MSE {mse:.6e}   |grad| {grad_norm:.3e}"
+            )
 
             if mse < EPS_MSE:
                 print("Loss below threshold – stopping early.")
@@ -338,7 +396,7 @@ def main() -> None:
     print(f"  → e2e-weights-end.json")
 
     # ── Save final MLP render ─────────────────────────────────────────────────
-    cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, mlp)
+    cur_rgb_f32 = render_mlp(module, render_mlp_fn, uv_buf, uniforms, TRUE_PARAMS, mlp)
     Image.fromarray((np.clip(cur_rgb_f32, 0, 1) * 255).astype(np.uint8)).save(
         str(output_dir / "final.png")
     )
@@ -357,17 +415,31 @@ def main() -> None:
         print(f"  → {video_path.name}  ({len(video_frames)} frames @ 15 fps)")
 
     # ── Loss plot ─────────────────────────────────────────────────────────────
+    # Chart chrome is shared with the other AutoDiff samples so the figures read as
+    # one set.  OptimizationTrace itself does not fit here: it is built around a
+    # small parameter vector with a known ground truth, and an MLP has neither.
     if loss_history:
-        steps, losses = zip(*loss_history)
-        plt.figure(figsize=(10, 5))
-        plt.plot(steps, losses)
-        plt.yscale("log")
-        plt.title("E2E MLP Training Loss (image MSE)")
-        plt.xlabel("Step")
-        plt.ylabel("MSE")
-        plt.tight_layout()
-        plt.savefig(output_dir / "loss.png")
-        plt.close()
+        steps, losses, _ = zip(*loss_history)
+        fig, ax = plt.subplots(figsize=(7.5, 4.0), facecolor=C_SURFACE)
+        _style_axes(ax)
+        ax.plot(steps, losses, color=SERIES_COLORS[0], linewidth=2.0)
+        if _use_log_scale(list(losses) + [EPS_MSE]):
+            ax.set_yscale("log")
+        ax.axhline(EPS_MSE, color=C_MUTED, linewidth=1.0, linestyle="--")
+        ax.annotate(
+            f"convergence threshold  {EPS_MSE:.0e}",
+            xy=(steps[0], EPS_MSE),
+            xytext=(0, 4),
+            textcoords="offset points",
+            color=C_MUTED,
+            fontsize=8,
+        )
+        _panel_title(ax, "E2E MLP training loss (full-image MSE vs. reference)")
+        ax.set_xlabel("training step", color=C_MUTED, fontsize=9)
+        ax.set_ylabel("MSE", color=C_MUTED, fontsize=9)
+        fig.tight_layout()
+        fig.savefig(output_dir / "loss.png", dpi=150)
+        plt.close(fig)
         print("  → loss.png")
 
     # Loss csv
@@ -377,7 +449,7 @@ def main() -> None:
         csv_path = output_dir / "loss_history.csv"
         with open(csv_path, "w", newline="") as csvfile:
             writer = csv.writer(csvfile)
-            writer.writerow(["step", "mse"])
+            writer.writerow(["step", "mse", "grad_norm"])
             writer.writerows(loss_history)
         print(f"  → {csv_path.name}")
 

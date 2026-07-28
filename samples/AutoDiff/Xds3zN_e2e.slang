@@ -633,16 +633,19 @@ float2 map(no_diff float3 pos, float params[4])
     return res;
 }
 
+// params is no_diff throughout the MLP chain: only the model weights are being
+// differentiated here.  It is threaded through rather than hardcoded so it cannot
+// desync from the TRUE_PARAMS the reference image is rendered with.
 [Differentiable]
-float2 mapMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 pos, Model model)
+float2 mapMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 pos, no_diff float params[4], Model model)
 {
     float2 res = float2(pos.y, 0.0f);
     float3 param = pos - float3(-2.0f, 0.300000011920928955078125f, 0.25f);
     float3 param_1 = float3(0.300000011920928955078125f, 0.300000011920928955078125f, 1.0f);
     if (no_diff sdBox(param, param_1) < res.x)
     {
-        float3 param_2 = pos - float3(-2.0f, 0.25f, 0.0f);
-        float param_3 = 0.25f;
+        float3 param_2 = pos - float3(params[0], params[1], params[2]);
+        float param_3 = params[3];
         float2 param_4 = res;
 
         // inference replaces sdSphere(param_2, param_3) with the output of the MLP
@@ -883,7 +886,7 @@ float2 raycast(no_diff float3 ro, no_diff float3 rd, float params[4])
 }
 
 [Differentiable]
-float2 raycastMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 ro, no_diff float3 rd, Model model)
+float2 raycastMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 ro, no_diff float3 rd, no_diff float params[4], Model model)
 {
     float2 res = (-1.0f).xx;
     float tmin = 1.0f;
@@ -930,7 +933,7 @@ float2 raycastMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff
                 break;
             }
             float3 param_3 = ro + (rd * t);
-            float2 h = mapMLP(param_3, model);
+            float2 h = mapMLP(param_3, params, model);
             if (abs(h.x) < (9.9999997473787516355514526367188e-05f * t))
             {
                 res = float2(t, h.y);
@@ -958,7 +961,7 @@ float3 calcNormal(no_diff float3 pos, float params[4])
 }
 
 [Differentiable]
-float3 calcNormalMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 pos, Model model)
+float3 calcNormalMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 pos, no_diff float params[4], Model model)
 {
     float3 n = 0.0f.xxx;
     int _2370 = min(pc.iFrame, 0);
@@ -967,7 +970,7 @@ float3 calcNormalMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_d
     {
         float3 e = ((float3(float(((i + 3) >> 1) & 1), float((i >> 1) & 1), float(i & 1)) * 2.0f) - 1.0f.xxx) * 0.577300012111663818359375f;
         float3 param = pos + (e * 0.0005000000237487256526947021484375f);
-        n += (e * mapMLP(param, model).x);
+        n += (e * mapMLP(param, params, model).x);
     }
     return normalize(n);
 }
@@ -1001,7 +1004,7 @@ float calcAO(no_diff float3 pos, no_diff float3 nor, float params[4])
 }
 
 [Differentiable]
-float calcAOMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 pos, no_diff float3 nor, Model model)
+float calcAOMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 pos, no_diff float3 nor, no_diff float params[4], Model model)
 {
     float occ = 0.0f;
     float sca = 1.0f;
@@ -1010,7 +1013,7 @@ float calcAOMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff f
     {
         float h = 0.00999999977648258209228515625f + ((0.119999997317790985107421875f * float(i)) / 4.0f);
         float3 param = pos + (nor * h);
-        float d = mapMLP(param, model).x;
+        float d = mapMLP(param, params, model).x;
         occ += ((h - d) * sca);
         sca *= 0.949999988079071044921875f;
         if (occ > 0.3499999940395355224609375f)
@@ -1049,7 +1052,7 @@ float calcSoftshadow(no_diff float3 ro, no_diff float3 rd, no_diff float mint, n
 }
 
 [Differentiable]
-float calcSoftshadowMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 ro, no_diff float3 rd, no_diff float mint, no_diff inout float tmax, Model model)
+float calcSoftshadowMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 ro, no_diff float3 rd, no_diff float mint, no_diff inout float tmax, no_diff float params[4], Model model)
 {
     float tp = (0.800000011920928955078125f - ro.y) / rd.y;
     if (tp > 0.0f)
@@ -1062,7 +1065,7 @@ float calcSoftshadowMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(n
     for (int i = 0; i < 24; i++)
     {
         float3 param = ro + (rd * t);
-        float h = mapMLP(param, model).x;
+        float h = mapMLP(param, params, model).x;
         float s = clamp((8.0f * h) / t, 0.0f, 1.0f);
         res = min(res, s);
         t += clamp(h, 0.00999999977648258209228515625f, 0.20000000298023223876953125f);
@@ -1156,12 +1159,12 @@ float3 render(no_diff float3 ro, no_diff float3 rd, no_diff float3 rdx, no_diff 
 }
 
 [Differentiable]
-float3 renderMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 ro, no_diff float3 rd, no_diff float3 rdx, no_diff float3 rdy, Model model)
+float3 renderMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff float3 ro, no_diff float3 rd, no_diff float3 rdx, no_diff float3 rdy, no_diff float params[4], Model model)
 {
     float3 col = float3(0.699999988079071044921875f, 0.699999988079071044921875f, 0.89999997615814208984375f) - (max(rd.y, 0.0f) * 0.300000011920928955078125f).xxx;
     float3 param = ro;
     float3 param_1 = rd;
-    float2 res = raycastMLP(param, param_1, model);
+    float2 res = raycastMLP(param, param_1, params, model);
     float t = res.x;
     float m = res.y;
     if (m > (-0.5f))
@@ -1175,7 +1178,7 @@ float3 renderMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff 
         else
         {
             float3 param_2 = pos;
-            _2552 = calcNormalMLP(param_2, model);
+            _2552 = calcNormalMLP(param_2, params, model);
         }
         float3 nor = _2552;
         float3 ref = reflect(rd, nor);
@@ -1194,7 +1197,7 @@ float3 renderMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff 
         }
         float3 param_6 = pos;
         float3 param_7 = nor;
-        float occ = calcAOMLP(param_6, param_7, model);
+        float occ = calcAOMLP(param_6, param_7, params, model);
         float3 lin = 0.0f.xxx;
         float3 lig = float3(-0.56980288028717041015625f, 0.455842316150665283203125f, -0.683763444423675537109375f);
         float3 hal = normalize(lig - rd);
@@ -1203,7 +1206,7 @@ float3 renderMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff 
         float3 param_9 = lig;
         float param_10 = 0.0199999995529651641845703125f;
         float param_11 = 2.5f;
-        float _2657 = calcSoftshadowMLP(param_8, param_9, param_10, param_11, model);
+        float _2657 = calcSoftshadowMLP(param_8, param_9, param_10, param_11, params, model);
         dif *= _2657;
         float spe = pow(clamp(dot(nor, hal), 0.0f, 1.0f), 16.0f);
         spe *= dif;
@@ -1219,7 +1222,7 @@ float3 renderMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(no_diff 
         float3 param_13 = ref;
         float param_14 = 0.0199999995529651641845703125f;
         float param_15 = 2.5f;
-        float _2732 = calcSoftshadowMLP(param_12, param_13, param_14, param_15, model);
+        float _2732 = calcSoftshadowMLP(param_12, param_13, param_14, param_15, params, model);
         spe_1 *= _2732;
         lin += (((col * 0.60000002384185791015625f) * dif_1) * float3(0.4000000059604644775390625f, 0.60000002384185791015625f, 1.14999997615814208984375f));
         lin += ((float3(0.4000000059604644775390625f, 0.60000002384185791015625f, 1.2999999523162841796875f) * (2.0f * spe_1)) * ks);
@@ -1281,6 +1284,7 @@ void mainImage(inout float4 fragColor, no_diff float2 fragCoord, float params[4]
 void mainImageMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
     inout float4 fragColor,
     no_diff float2 fragCoord,
+    no_diff float params[4],
     Model model)
 {
     float2 mo = pc.iMouse.xy / pc.iResolution.xy;
@@ -1311,7 +1315,7 @@ void mainImageMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
             float3 param_4 = rd;
             float3 param_5 = rdx;
             float3 param_6 = rdy;
-            float3 col = renderMLP(param_3, param_4, param_5, param_6, model);
+            float3 col = renderMLP(param_3, param_4, param_5, param_6, params, model);
             col = pow(col, 0.4544999897480010986328125f.xxx);
             tot += col;
         }
@@ -1345,12 +1349,13 @@ float4 renderImageMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
     no_diff float2 uv,
     no_diff float3 resolution, no_diff float time,
     no_diff int frame, no_diff float4 mouse,
+    no_diff float params[4],
     Model model)
 {
     pc.iResolution = resolution; pc.iTime = time;
     pc.iFrame = frame; pc.iMouse = mouse;
     float4 fragColor;
-    mainImageMLP(fragColor, uv * pc.iResolution.xy, model);
+    mainImageMLP(fragColor, uv * pc.iResolution.xy, params, model);
     return float4(fragColor.xyz, 1.0f);
 }
 
@@ -1361,10 +1366,11 @@ float perPixelLossMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
     no_diff float2 uv,
     no_diff float3 resolution, no_diff float time,
     no_diff int frame, no_diff float4 mouse,
+    no_diff float params[4],
     Model model,
     no_diff float3 refColor)
 {
-    float4 rendered = renderImageMLP(uv, resolution, time, frame, mouse, model);
+    float4 rendered = renderImageMLP(uv, resolution, time, frame, mouse, params, model);
     float3 diff     = rendered.xyz - refColor;
     return dot(diff, diff);
 }
@@ -1376,6 +1382,7 @@ float perPixelLossMLP<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
 void E2ETrainStep<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
     inout RNG rng,
     float3 resolution, float time, int frame, float4 mouse,
+    float  params[4],
     Model  model,
     Texture2D<float4> refTex,
     float  lossScale)
@@ -1390,7 +1397,7 @@ void E2ETrainStep<Model : rtxns::IModule<half, MLP_FAN_IN, MLP_FAN_OUT>>(
 
     float3 refColor = refTex[px].rgb;
 
-    bwd_diff(perPixelLossMLP)(uv, resolution, time, frame, mouse, model, refColor, lossScale);
+    bwd_diff(perPixelLossMLP)(uv, resolution, time, frame, mouse, params, model, refColor, lossScale);
 }
 
 // ── Adam optimizer step ───────────────────────────────────────────────────────
