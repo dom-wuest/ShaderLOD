@@ -2,26 +2,69 @@
 Parameter optimisation via Slang backward-mode autodiff.
 ===============================================================
 
+Recovers the five coefficients c1..c5 of the lt2GRD shader from a reference
+image, by Adam on the per-pixel MSE.
+
+Each step backpropagates through a random BATCH_SHAPE batch of pixels rather than
+the whole frame, so the gradient cost is independent of render resolution (the
+same scheme as lt2GRD_e2e.py).  The full image is rendered only for the reference,
+the initial diagnostics, the sampled video frames, and the final result.
+
+Outputs (in output/AutoDiff/lt2GRD_differentiable/):
+    optimize_reference.png                       – render at the true params
+    optimize_initial.png                         – render at the perturbed init
+    optimize_final.png                           – render at the recovered params
+    optimize_initial_mse.png                     – per-pixel squared error
+    optimize_initial_gradients_magnitude.png     – per-pixel |∇| at the init
+    optimize.mp4                                 – reference | current, sampled
+    optimize_history.csv                         – per-step loss, params, errors
+    optimize_loss.png                            – image-space MSE over steps
+    optimize_param_error.png                     – parameter-space error over steps
+
+The last three come from OptimizationTrace (see optimize_trace.py), shared with
+sphere_optimize.py.  The loss plot alone cannot tell you whether the optimiser is
+recovering the true coefficients or just finding some other image that happens to
+match — the parameter-error plot can.
 """
 
 from dataclasses import dataclass
 from pathlib import Path
 
-from matplotlib import pyplot as plt
 import numpy as np
 import slangpy as spy
 import imageio.v3 as iio
 from PIL import Image, ImageDraw
 
 from common.DeviceUtils import create_spy_device
+from optimize_trace import OptimizationTrace
 
 
 # ── Hyperparameters ───────────────────────────────────────────────────────────
 
-WIDTH, HEIGHT = 256, 256
-MAX_STEPS = 200
-LR = 0.1
+WIDTH, HEIGHT = 1024, 1024
+MAX_STEPS = 10000
+LR = 0.01
 EPS_MSE = 1e-6
+
+# Adam moments.  beta2 = 0.99 rather than the usual 0.999: beta2 sets how long the
+# step-size normaliser remembers past gradient magnitudes (~1/(1-beta2) steps).
+# Here the opening gradients are ~5e-1 and have fallen to ~2e-3 by step 100, and
+# with 0.999 sqrt(v) still carries the old scale for a thousand steps — the step
+# size collapses to ~LR/40 exactly when the flat c3/c4/c5 direction needs crossing.
+BETAS = (0.9, 0.99)
+
+# Each step backpropagates through this many randomly chosen pixels of the
+# reference grid instead of the whole image, which decouples the gradient cost
+# from render resolution (same idea as lt2GRD_e2e.py).  The full WIDTH x HEIGHT
+# image is still rendered for the reference, the diagnostics, and the frames.
+BATCH_SHAPE = (256, 256)  # 65536 samples/step
+
+# Logging intervals, so long runs stay cheap: every step would print MAX_STEPS
+# lines and hold MAX_STEPS full-size frames in RAM before the video is encoded.
+# The full-image MSE is only measured on these steps — every other step sees the
+# batch loss alone, which is the whole point of batching.
+LOG_EVERY = 10
+FRAME_EVERY = 10
 
 INITIAL_PARAMS = np.array(
     [0.429043, 0.511664, 0.743125, 0.886227, 0.247708], dtype=np.float32
@@ -30,8 +73,55 @@ INITIAL_PARAMS = np.array(
 # Offset range for random initialisation around the true params
 INITIAL_OFFSET = np.array([1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
 
+
 # Random seed for reproducibility
 RNG_SEED = 47
+
+
+# ── Optimiser ─────────────────────────────────────────────────────────────────
+
+
+class Adam:
+    """Adam (Kingma & Ba 2015) over the c1..c5 vector.
+
+    Drop-in replacement for `params -= LR * grad`.  What it buys here is the
+    per-coordinate division by sqrt(v): a coordinate whose gradient is
+    persistently tiny still gets a step of order LR, so a flat direction of the
+    loss is crossed in O(distance / LR) steps instead of the O(1 / (LR * lambda))
+    that plain descent needs.
+    """
+
+    def __init__(
+        self,
+        lr: float,
+        betas: tuple[float, float] = BETAS,
+        eps: float = 1e-8,
+    ) -> None:
+        self.lr = lr
+        self.beta1, self.beta2 = betas
+        self.eps = eps
+        self.t = 0
+        self.m: np.ndarray | None = None
+        self.v: np.ndarray | None = None
+
+    def step(self, params: np.ndarray, grad: np.ndarray) -> np.ndarray:
+        g = grad.astype(np.float64)
+        if self.m is None:
+            self.m = np.zeros_like(g)
+            self.v = np.zeros_like(g)
+
+        self.t += 1
+        self.m = self.beta1 * self.m + (1.0 - self.beta1) * g
+        self.v = self.beta2 * self.v + (1.0 - self.beta2) * g * g
+
+        # Bias correction — without it the first steps are damped towards zero.
+        m_hat = self.m / (1.0 - self.beta1**self.t)
+        v_hat = self.v / (1.0 - self.beta2**self.t)
+
+        update = params.astype(np.float64) - self.lr * m_hat / (
+            np.sqrt(v_hat) + self.eps
+        )
+        return update.astype(params.dtype)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -43,14 +133,39 @@ class ShadertoyParams:
     iMouse: np.ndarray  # shape (4,) float32
 
 
-def build_uv_buffer(device, module, height: int, width: int) -> spy.NDBuffer:
+def build_uv_grid(height: int, width: int) -> np.ndarray:
     """Create an (H, W, 2) UV grid: (0,0)=top-left … (1,1)=bottom-right."""
     xs = np.linspace(0.0, 1.0, width, dtype=np.float32)
     ys = np.linspace(1.0, 0.0, height, dtype=np.float32)
-    uv_np = np.stack(np.broadcast_arrays(xs[None, :], ys[:, None]), axis=2)
+    return np.stack(np.broadcast_arrays(xs[None, :], ys[:, None]), axis=2)
+
+
+def build_uv_buffer(device, module, height: int, width: int) -> spy.NDBuffer:
+    """Upload build_uv_grid as an (H, W) NDBuffer of float2."""
     buf = spy.NDBuffer(device, module.float2.as_struct(), shape=(height, width))
-    buf.copy_from_numpy(uv_np)
+    buf.copy_from_numpy(build_uv_grid(height, width))
     return buf
+
+
+def sample_pixel_batch(
+    rng: np.random.Generator,
+    uv_np: np.ndarray,
+    ref_np: np.ndarray,
+    batch_shape: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Draw a random batch of pixels from the full-resolution reference grid.
+
+    Returns (uv, ref) shaped (*batch_shape, 2) and (*batch_shape, 3).  Sampling
+    whole pixel indices rather than continuous UVs means the reference colour is
+    the exact value rendered at that UV — no interpolation, no resampling error.
+    """
+    h, w = ref_np.shape[:2]
+    n = batch_shape[0] * batch_shape[1]
+    iy = rng.integers(0, h, size=n)
+    ix = rng.integers(0, w, size=n)
+    uv = uv_np[iy, ix].reshape(*batch_shape, 2)
+    ref = ref_np[iy, ix].reshape(*batch_shape, 3)
+    return np.ascontiguousarray(uv), np.ascontiguousarray(ref)
 
 
 def render_image(
@@ -120,9 +235,7 @@ def compute_mse_and_gradients(
     grads_flat[..., 1] = grads[..., 0, 1]  # grad for c2
     grads_flat[..., 2] = grads[..., 1, 0]  # grad for c3
     grads_flat[..., 3] = grads[..., 1, 1]  # grad for c4
-    grads_flat[..., 4] = grads[
-        ..., 2, 0
-    ]  # grad for c5 (last element grads[..., 2, 1] is unused)
+    grads_flat[..., 4] = grads[..., 2, 0]  # grad for c5
     assert grads[..., 2, 1].max() == 0.0 and grads[..., 2, 1].min() == 0.0, (
         "Expected unused gradient component to be zero"
     )
@@ -181,7 +294,7 @@ def save_side_by_side(
         w + 4,
         4,
         [
-            f"Step {step:02d}   MSE {mse:.5f}",
+            f"Step {step:02d}   MSE {mse:.3e}",
             f"c ({cur_params[0]:+.3f}, {cur_params[1]:+.3f}, {cur_params[2]:+.3f}, {cur_params[3]:+.3f}, {cur_params[4]:+.3f})",
         ],
     )
@@ -268,49 +381,86 @@ def main() -> None:
     # ── Optimization loop ───────────────────────────────────────────────────────
     print("Starting optimization loop …")
     video_frames = []
-    loss_history = []
+    # No `groups`: c1..c5 are a flat coefficient vector with no subset that means
+    # anything on its own, so the aggregate panel shows ‖Δθ‖ alone.
+    trace = OptimizationTrace(
+        param_names=[f"c{i + 1}" for i in range(len(INITIAL_PARAMS))],
+        true_params=INITIAL_PARAMS,
+        eps_mse=EPS_MSE,
+    )
+    optimizer = Adam(lr=LR)
+
+    # Reused across steps: only the contents change, not the allocation.
+    uv_np = build_uv_grid(HEIGHT, WIDTH)
+    batch_uv_buf = spy.NDBuffer(device, module.float2.as_struct(), shape=BATCH_SHAPE)
+
     for step in range(1, MAX_STEPS + 1):
-        print(f"Step {step:02d} / {MAX_STEPS}")
+        # Gradients come from a random pixel batch, not the whole frame.
+        batch_uv, batch_ref = sample_pixel_batch(rng, uv_np, ref_rgb_f32, BATCH_SHAPE)
+        batch_uv_buf.copy_from_numpy(batch_uv)
 
-        ref_rgb_f32 = render_image(module, uv_buf, uniforms, INITIAL_PARAMS)
-
-        # Render current image
-        cur_rgb_f32 = render_image(module, uv_buf, uniforms, curr_params)
-
-        # Compute MSE and gradients for current params
         mse, grad = compute_mse_and_gradients(
-            device, module, uv_buf, uniforms, curr_params, ref_rgb_f32
+            device, module, batch_uv_buf, uniforms, curr_params, batch_ref
         )
         loss = mse.mean()
-        loss_history.append(loss)
 
         grad_mean = grad.mean(axis=(0, 1))
 
-        # Update params with a simple gradient descent step
-        curr_params -= LR * grad_mean
+        # Record before the update: these are the params and gradients that
+        # produced `loss`.  (Every step is traced — the CSV is cheap.)
+        trace.record(step, loss, curr_params, grad_mean)
 
-        # Save side-by-side comparison with captions
-        frame_rgb = save_side_by_side(
-            ref_rgb_f32,
-            cur_rgb_f32,
-            step,
-            loss,
-            output_dir,
-            true_params=INITIAL_PARAMS,
-            cur_params=curr_params,
-        )
-        video_frames.append(frame_rgb)
+        # Update params with an Adam step
+        curr_params = optimizer.step(curr_params, grad_mean)
 
-        print(f"  Loss: {loss:.5f}")
+        # Full-resolution render and side-by-side frame, on frame steps only —
+        # batching buys nothing if every step still pays for a full render.
+        full_mse = None
+        if step % FRAME_EVERY == 0 or step == 1:
+            cur_rgb_f32 = render_image(module, uv_buf, uniforms, curr_params)
+            # Same convention as perPixelSquaredError: per-pixel sum over the
+            # three channels, averaged over pixels.  Averaging over channels too
+            # would report a third of this and quietly rescale EPS_MSE.
+            full_mse = float(np.sum((cur_rgb_f32 - ref_rgb_f32) ** 2, axis=2).mean())
+            video_frames.append(
+                save_side_by_side(
+                    ref_rgb_f32,
+                    cur_rgb_f32,
+                    step,
+                    full_mse,
+                    output_dir,
+                    true_params=INITIAL_PARAMS,
+                    cur_params=curr_params,
+                )
+            )
+
+        if step % LOG_EVERY == 0 or step == 1:
+            full = f"   full-image {full_mse:.5e}" if full_mse is not None else ""
+            print(f"Step {step:>5} / {MAX_STEPS}   batch loss {loss:.5e}{full}")
 
         # uniforms.iTime = uniforms.iTime + 0.01
 
-        if loss < EPS_MSE:
-            print("Loss below threshold, stopping optimization.")
+        # Stop on the full-image MSE — the batch loss is a noisy estimate of it
+        # and can dip below the threshold by luck of the draw.
+        if full_mse is not None and full_mse < EPS_MSE:
+            print(f"Full-image MSE below threshold at step {step}, stopping.")
             break
 
     print(f"\nFinal params:")
     print(f"  c1..5 = {curr_params}  (true: {INITIAL_PARAMS})")
+
+    # ── Render final candidate ────────────────────────────────────────────────
+    final_rgb_f32 = render_image(module, uv_buf, uniforms, curr_params)
+    Image.fromarray((np.clip(final_rgb_f32, 0.0, 1.0) * 255.0).astype(np.uint8)).save(
+        str(output_dir / "optimize_final.png")
+    )
+    print("  → optimize_final.png")
+    final_mse = np.sum((final_rgb_f32 - ref_rgb_f32) ** 2, axis=2).mean()
+    print(f"  final full-image MSE: {final_mse:.6e}")
+
+    # ── Trace export (CSV + plots) ────────────────────────────────────────────
+    print()
+    trace.write_all(output_dir)
 
     video_path = output_dir / "optimize.mp4"
     iio.imwrite(
@@ -318,16 +468,6 @@ def main() -> None:
     )
     print(f"\n  → {video_path.name}  ({len(video_frames)} frames @ 15 fps)")
     print(f"\nAll outputs in: {output_dir}")
-
-    # Plot the loss over time
-    plt.figure(figsize=(10, 6))
-    plt.plot(loss_history)
-    plt.title("Optimization Loss")
-    plt.xlabel("Step")
-    plt.ylabel("MSE")
-    plt.savefig(output_dir / "loss.png")
-    plt.close()
-    print(f"  → loss.png")
 
 
 if __name__ == "__main__":

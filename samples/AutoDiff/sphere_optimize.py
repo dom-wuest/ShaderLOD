@@ -19,8 +19,42 @@ Algorithm
                radius -= lr * grad_radius
    f. Converge if MSE < EPS_MSE.
 
-Output images (in output/AutoDiff/):
+Outputs (in output/AutoDiff/):
     optimize_step_00.png … optimize_step_NN.png  – reference | current per step
+    optimize_history.csv                         – per-step loss, params, errors
+    optimize_loss.png                            – image-space MSE over steps
+    optimize_param_error.png                     – parameter-space error over steps
+
+Why this diverges from a poor initialisation
+--------------------------------------------
+The default init (a full radius above the truth) does NOT converge — it is kept
+that way on purpose, because the failure is the interesting part:
+
+* **The gradient is silhouette-blind.**  Autodiff differentiates the *shading* at
+  the hit point, but the ray-march's hit/miss branch is a discontinuity it cannot
+  see.  Moving the sphere sideways changes which pixels it covers — and that
+  change contributes nothing to ∂L/∂θ.  Pixels where the reference sphere is but
+  the current one is not are pure plateau: they render box or background, both
+  `no_diff`, so their derivative is exactly zero.
+* **So the only descent direction available is "match the colour where I already
+  am".**  With little overlap, the reachable way to lower the loss is to change
+  the sphere's own pixels, not to move it onto the target.  That is a genuine
+  descent direction for the loss, and it points away from the true parameters —
+  which is why the parameter error rises monotonically while the loss is flat.
+* **Negative radius is an absorbing state.**  `sdfSphere = length(p−c) − r` is
+  everywhere positive for r < 0, so no ray can ever hit the sphere.  Every pixel
+  falls into a `no_diff` branch, the gradient becomes exactly zero, and the
+  optimiser is frozen at whatever wrong parameters it had.  There is no signal
+  left to recover from — it does not diverge so much as die.
+* **∂t/∂θ blows up at grazing rays.**  `t += d` accumulates over up to 128
+  iterations, and each sphere-dominated step contributes ∂d/∂r = −1.  Near the
+  silhouette the march takes many tiny steps, so those pixels emit gradients an
+  order of magnitude larger than the rest and can kick a parameter far in one
+  step (LR is fixed, and radius is never clamped).
+
+Fixing it properly means giving the loss a coverage term the gradient can see —
+a soft/blurred silhouette, an area-sampled edge term, or a reparameterisation of
+the discontinuous integrand — plus a positivity constraint on the radius.
 """
 
 from pathlib import Path
@@ -31,12 +65,13 @@ import imageio.v3 as iio
 from PIL import Image, ImageDraw, ImageFont
 
 from common.DeviceUtils import create_spy_device
+from optimize_trace import OptimizationTrace
 
 
 # ── Hyperparameters ───────────────────────────────────────────────────────────
 
 WIDTH, HEIGHT = 256, 256
-MAX_STEPS = 100
+MAX_STEPS = 150
 LR_CENTER = 0.3
 LR_RADIUS = 0.3
 EPS_MSE = 1e-5
@@ -222,10 +257,15 @@ def main() -> None:
 
     # ── Random initialisation ─────────────────────────────────────────────────
     rng = np.random.default_rng(RNG_SEED)
-    center = CENTER_TRUE + rng.uniform(
-        -INIT_CENTER_OFFSET, INIT_CENTER_OFFSET, size=3
-    ).astype(np.float32)
+    center = (
+        CENTER_TRUE
+        + rng.uniform(-INIT_CENTER_OFFSET, INIT_CENTER_OFFSET, size=3).astype(
+            np.float32
+        )
+        + np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    )
     radius = float(RADIUS_TRUE + rng.uniform(-INIT_RADIUS_OFFSET, INIT_RADIUS_OFFSET))
+    # radius = -0.5  # for quick convergence testing
 
     print(f"\nInitial params:")
     print(f"  center = {center}  (true: {CENTER_TRUE})")
@@ -239,10 +279,25 @@ def main() -> None:
     print("-" * 80)
 
     frames: list[np.ndarray] = []
+    trace = OptimizationTrace(
+        param_names=["cx", "cy", "cz", "r"],
+        true_params=[*CENTER_TRUE, float(RADIUS_TRUE)],
+        eps_mse=EPS_MSE,
+        # center and radius are both world-space lengths, so a plain L2 over all
+        # four is meaningful — but they are still worth summarising separately.
+        groups={"center": (0, 1, 2), "radius": (3,)},
+        param_unit="world units",
+    )
 
     for step in range(MAX_STEPS):
         mse, grad_center, grad_radius = compute_mse_and_gradients(
             device, module, uv_buf, aspect, center, radius, ref_rgb_f32
+        )
+        trace.record(
+            step,
+            mse,
+            [*center, radius],
+            [*grad_center, grad_radius],
         )
 
         cur_u8 = render_image(module, uv_buf, aspect, center, radius)
@@ -280,6 +335,10 @@ def main() -> None:
     print(f"\nFinal params:")
     print(f"  center = {center}  (true: {CENTER_TRUE})")
     print(f"  radius = {radius:.4f}          (true: {RADIUS_TRUE:.4f})")
+
+    # ── Trace export (CSV + plots) ────────────────────────────────────────────
+    print()
+    trace.write_all(output_dir)
 
     # ── Video export ──────────────────────────────────────────────────────────
     video_path = output_dir / "optimize.mp4"
