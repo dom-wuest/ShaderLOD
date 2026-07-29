@@ -1,5 +1,65 @@
 # Changelog
 
+## v0.5.0 (2026-07-29)
+
+### BREAKING CHANGE
+
+- Reference is computed once per run not per trial.
+- correctness_resolution is now used for performance measures as well.
+
+### Feat
+
+- add new experiment configurations for resolution sweep
+- comparison experiment configs
+- add configuration files for MLP validation set experiments
+- add MOBO and SOBO configurations for multi-objective optimization
+- update Xds3zN end-to-end MLP training with parameter threading and logging enhancements
+- adam optimizer for SE autodiff experiments
+- add lt2GRD MLP configuration and update view-driven experiment settings
+- enhance view-driven experiment configuration
+- add shader call graph export tool
+- implement SPIR-V capture and archiving in evaluation pipeline, disabled by default
+- add configuration files for LUT, MLP, and PySR comparison experiments
+- add multiple shader configuration files for minimal SR experiment
+- add SR dataset configurations for various sample sizes (1K, 10K, 100K)
+- add shader configurations for MLP function suitability experiment using minimal 1x16 MLP
+- PySR operators support cost annotations
+- add Ax generation strategy configuration and validation
+- add warm-start trials for HPO
+- update dashboard script references to new run_dashboard.py file
+- add tool to visualize shader function invocation counts per pixel
+- implement reference entry for candidate viewer and enhance entry management
+- enhance run inspector performance and add copy to clipboard functionality
+- add GPU monitoring functionality with separate process for NVML sampling
+- add PerStepFrameTrace experiment for per-frame GPU timing analysis
+- extend metric options to include RMSE and MRSE
+- add ResolutionSweep experiment for evaluating timing and correctness across resolutions
+- add functionality to lock and unlock GPU and memory clocks using nvidia-smi
+- add FrameTimeTrace experiment for per-frame GPU render time analysis
+- add StartupFrameSweep experiment to evaluate GPU clock-ramp frames for stable timing
+- add support for cubemap faceup-and download
+- add candidate viewer tool for analysis and GPU traces
+- add checkpointing support for intermediate MLP weights during training
+- enhance SR operator support with additional binary and unary functions, including min, max, pow, mod, acos, and frac
+- shared reference timing for performance evaluation across trials to reduce compute and remove per-trial variance from reference measures
+- add acceptance rate configurations for various dataset sizes
+- add acceptance probability for sample collection in dataset pipeline
+- add more activation functions to pipeline config
+- add trajectory resolution retargeting to maintain aspect ratio during evaluation
+
+### Fix
+
+- update dataset configuration for MLP performance evaluation
+- include uniform/global reads in LUT fill and inference shader generator
+- update entry point reference in dashboard package documentation
+- free devices at the end of each run
+- same evaluation resolution for correctness and performance metrics
+
+### Refactor
+
+- reorganize import statements
+- clean up import statements and remove unnecessary sys.path modifications
+
 ## v0.4.0 (2026-06-25)
 
 ### BREAKING CHANGE
