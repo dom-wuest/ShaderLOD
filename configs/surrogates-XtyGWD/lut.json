@@ -1,0 +1,47 @@
+{
+  "name": "LUT",
+  "experiment": "surrogates",
+  "hpo": {
+    "optimizer": "wandb",
+    "strategy": "grid",
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "neg_error" }
+    },
+    "trials": 18,
+    "parameters": [
+      {
+        "name": "resolution",
+        "type": "int",
+        "choices": [
+          4,
+          8,
+          12,
+          16,
+          24,
+          32,
+          64,
+          128,
+          256
+        ]
+      },
+      {
+        "name": "sampling",
+        "type": "categorical",
+        "choices": [
+          "nn",
+          "linear"
+        ],
+        "ordered": false
+      }
+    ]
+  },
+  "model": {
+    "type": "lut",
+    "lut": {
+      "filling_strategy": "grid",
+      "max_size_bytes": 2147483648,
+      "fill_batch_size": 1048576
+    }
+  }
+}

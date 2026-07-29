@@ -5,7 +5,7 @@
     "optimizer": "ax",
     "objective": { "mode": "multi" },
     "constraints": {
-      "speedup_min": 0.95
+      "speedup_min": 0.9
     },
     "ax": { 
       "parallelism": 1,
@@ -23,14 +23,14 @@
         }
       ]
     },
-    "trials": 40,
+    "trials": 25,
     "parameters": [
       { "name": "hidden_layers", "type": "int", "choices": [1, 2, 3, 4] },
       { "name": "hidden_width",  "type": "int", "choices": [16, 32, 48, 64] },
       { "name": "learning_rate", "type": "float", "bounds": [1e-4, 1e-2], "scaling": "log" },
       { "name": "frequency_encoding_freqs", "type": "int", "choices": [0, 2, 4] },
       { "name": "loss", "type": "categorical",
-        "choices": ["L1", "L2", "L2Relative"], "ordered": false },
+        "choices": ["L1", "L2", "MAPE"], "ordered": false },
       { "name": "hidden_act", "type": "categorical",
         "choices": ["leaky_relu", "sigmoid"], "ordered": false },
       { "name": "output_act", "type": "categorical",

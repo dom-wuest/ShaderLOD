@@ -2,17 +2,13 @@
   "name": "LUT",
   "experiment": "surrogates",
   "hpo": {
-    "optimizer": "ax",
+    "optimizer": "wandb",
+    "strategy": "grid",
     "objective": {
-      "mode": "multi"
+      "mode": "single",
+      "formula": { "name": "neg_error" }
     },
-    "constraints": {
-      "speedup_min": 0.95
-    },
-    "ax": {
-      "parallelism": 1
-    },
-    "trials": 25,
+    "trials": 18,
     "parameters": [
       {
         "name": "resolution",
@@ -44,7 +40,7 @@
     "type": "lut",
     "lut": {
       "filling_strategy": "grid",
-      "max_size_bytes": 2147483648,
+      "max_size_bytes": 1024000000,
       "fill_batch_size": 1048576
     }
   }

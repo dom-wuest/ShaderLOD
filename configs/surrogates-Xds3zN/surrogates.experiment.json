@@ -1,0 +1,50 @@
+{
+  "name": "Comparing MLP / PySR / LUT surrogates",
+  "description": "Comparing MLP, PySR, and LUT surrogates using FLIP error and MOBO.",
+  "shader_id": "Xds3zN",
+  "target_function": "sdSphere",
+  "transitive_globals": true,
+  "render": { "width": 480, "height": 360 },
+  "dataset": {
+    "train_samples": 1e7,
+    "acceptance_probability": 0.1,
+    "validation_samples": 655360,
+    "max_collection_renders": 100000,
+    "buffer_dtype": "float32",
+    "random_seed": 7,
+    "time_interval": [38.0, 42.0]
+  },
+  "logging": {
+    "wandb": {
+      "project": "ma-lsfss",
+      "tags": ["pipeline", "surrogates"],
+      "mode": "online"
+    }
+  },
+  "profiling": {
+    "cpu_level": "fine"
+  },
+  "evaluation": {
+    "trajectory": {
+      "type": "linear_time",
+      "num_samples": 30,
+      "time_interval": [38.0, 42.0],
+      "iFrame": 32,
+      "iMouse": [0.0, 0.0, 0.0, 0.0]
+    },
+    "metric": "flip_gpu",
+    "correctness_resolution": [1280, 720],
+    "image_trajectory_point": 0.7,
+    "save_reference_image": true,
+    "save_inference_image": true,
+    "startup_frames": 1000,
+    "measurement_frames": 200,
+    "warmup_per_step": 5,
+    "reference": {
+      "remeasure_after_sweep": true,
+      "startup_frames": 1000,
+      "warmup_per_step": 10,
+      "measurement_frames": 200
+    }
+  }
+}

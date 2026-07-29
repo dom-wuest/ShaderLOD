@@ -1,0 +1,48 @@
+{
+  "name": "LUT",
+  "experiment": "surrogates",
+  "hpo": {
+    "optimizer": "ax",
+    "objective": {
+      "mode": "multi"
+    },
+    "ax": {
+      "parallelism": 1
+    },
+    "trials": 25,
+    "parameters": [
+      {
+        "name": "resolution",
+        "type": "int",
+        "choices": [
+          4,
+          8,
+          12,
+          16,
+          24,
+          32,
+          64,
+          128,
+          256
+        ]
+      },
+      {
+        "name": "sampling",
+        "type": "categorical",
+        "choices": [
+          "nn",
+          "linear"
+        ],
+        "ordered": false
+      }
+    ]
+  },
+  "model": {
+    "type": "lut",
+    "lut": {
+      "filling_strategy": "grid",
+      "max_size_bytes": 2147483648,
+      "fill_batch_size": 1048576
+    }
+  }
+}

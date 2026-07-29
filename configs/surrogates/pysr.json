@@ -14,12 +14,12 @@
   "model": {
     "type": "pysr",
     "pysr": {
-      "niterations": 800,
-      "maxsize": 50,
+      "niterations": 1000,
+      "maxsize": 60,
       "binary_operators": ["+", "-", "*", "/", "min", "max"],
-      "unary_operators": [{"op":"sin","cost":5}, {"op":"cos","cost":5}, {"op":"exp","cost":2}, {"op":"sqrt","cost":2}],
+      "unary_operators": [{"op":"sin","cost":2}, {"op":"cos","cost":2}, {"op":"exp","cost":2}, {"op":"sqrt","cost":1}],
       "multi_output_strategy": "rank_align",
-      "fit_subsample": 1000000,
+      "fit_subsample": 100000,
       "extra_options": { "batching": true, "batch_size": 10000 },
       "random_state": 0,
       "parallelism": "multithreading",
