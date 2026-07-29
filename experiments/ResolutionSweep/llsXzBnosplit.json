@@ -1,0 +1,26 @@
+{
+  "reference_run": "output/runs/llsXzBcaps_OrenNayarLightModel_2026-07-25_101912_feea",
+  "metric": "flip_gpu",
+  "startup_frames": 100,
+  "measurement_frames": 200,
+  "warmup_per_step": 0,
+  "repeats": 1,
+  "cooldown": 0,
+  "candidates": [
+    {
+      "label": "SR",
+      "run_dir": "output/runs/llsXzBcaps_OrenNayarLightModel_2026-07-25_101912_feea",
+      "trial_id": "trial_pysr_0001"
+    },
+    {
+      "label": "MLP",
+      "run_dir": "output/runs/llsXzBcaps_OrenNayarLightModel_2026-07-25_082325_263b",
+      "trial_id": "trial_0025"
+    },
+    {
+      "label": "LUT",
+      "run_dir": "output/runs/llsXzBcaps_OrenNayarLightModel_2026-07-25_081828_dbaf",
+      "trial_id": "nmia4qio"
+    }
+  ]
+}

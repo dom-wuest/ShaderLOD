@@ -1,5 +1,5 @@
 {
-  "reference_run": "output/runs/7fBSWy_sceneProbe_2026-07-08_052433_8bdd",
+  "reference_run": "output/runs/7fBSWycaps_sceneProbe_2026-07-23_054532_d78f",
   "metric": "flip_gpu",
   "startup_frames": 100,
   "measurement_frames": 200,
@@ -9,13 +9,18 @@
   "candidates": [
     {
       "label": "SR",
-      "run_dir": "output/runs/7fBSWy_sceneProbe_2026-07-08_052433_8bdd",
-      "trial_id": "trial_pysr_0000"
+      "run_dir": "output/runs/7fBSWycaps_sceneProbe_2026-07-23_054532_d78f",
+      "trial_id": "trial_pysr_0019"
     },
     {
       "label": "MLP",
-      "run_dir": "output/runs/7fBSWy_sceneProbe_2026-07-08_013603_69b2",
-      "trial_id": "trial_0023"
+      "run_dir": "output/runs/7fBSWycaps_sceneProbe_2026-07-23_015234_d2fe",
+      "trial_id": "trial_0030"
+    },
+    {
+      "label": "LUT",
+      "run_dir": "output/runs/7fBSWycaps_sceneProbe_2026-07-23_013746_de42",
+      "trial_id": "trial_0002"
     }
   ]
 }

@@ -1,0 +1,26 @@
+{
+  "reference_run": "output/runs/XtyGWDsimple_Scene_GetAmbientOcclusion_2026-07-25_062905_5f0a",
+  "metric": "flip_gpu",
+  "startup_frames": 100,
+  "measurement_frames": 200,
+  "warmup_per_step": 0,
+  "repeats": 1,
+  "cooldown": 0,
+  "candidates": [
+    {
+      "label": "SR",
+      "run_dir": "output/runs/XtyGWDsimple_Scene_GetAmbientOcclusion_2026-07-25_062905_5f0a",
+      "trial_id": "trial_pysr_0045"
+    },
+    {
+      "label": "MLP",
+      "run_dir": "output/runs/XtyGWDsimple_Scene_GetAmbientOcclusion_2026-07-25_021237_23be",
+      "trial_id": "trial_0005"
+    },
+    {
+      "label": "LUT",
+      "run_dir": "output/runs/XtyGWDsimple_Scene_GetAmbientOcclusion_2026-07-25_015940_5590",
+      "trial_id": "8sea0qbm"
+    }
+  ]
+}

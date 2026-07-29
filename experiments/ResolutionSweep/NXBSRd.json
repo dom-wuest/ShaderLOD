@@ -1,0 +1,26 @@
+{
+  "reference_run": "output/runs/NXBSRd_condensation_2026-07-25_160036_49c3",
+  "metric": "flip_gpu",
+  "startup_frames": 100,
+  "measurement_frames": 200,
+  "warmup_per_step": 0,
+  "repeats": 1,
+  "cooldown": 0,
+  "candidates": [
+    {
+      "label": "SR",
+      "run_dir": "output/runs/NXBSRd_condensation_2026-07-25_160036_49c3",
+      "trial_id": "trial_pysr_0021"
+    },
+    {
+      "label": "MLP",
+      "run_dir": "output/runs/NXBSRd_condensation_2026-07-24_235033_9cda",
+      "trial_id": "trial_0015"
+    },
+    {
+      "label": "LUT",
+      "run_dir": "output/runs/NXBSRd_condensation_2026-07-24_232815_0124",
+      "trial_id": "fmvly1nk"
+    }
+  ]
+}
