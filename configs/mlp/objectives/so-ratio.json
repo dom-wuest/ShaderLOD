@@ -1,0 +1,10 @@
+{
+  "name": "SOBO-ratio",
+  "experiment": "objectives",
+  "hpo": {
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "log_speedup_scaled", "k": 1.0 }
+    }
+  }
+}

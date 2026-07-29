@@ -1,0 +1,10 @@
+{
+  "name": "SOBO-linear",
+  "experiment": "objectives",
+  "hpo": {
+    "objective": {
+      "mode": "single",
+      "formula": { "name": "additive", "k": 1.0 }
+    }
+  }
+}
