@@ -22,5 +22,8 @@ SOFTWARE.
 
 ---
 
-This project incorporates code licensed under the NVIDIA RTX SDKs License.
-See LICENSES/NVIDIA_LICENSE.txt for details.
+This project incorporates third-party code that is NOT covered by the MIT
+License above, including code under the NVIDIA RTX SDKs License
+(LICENSES/NVIDIA_RTX_SDK_LICENSE.txt), the NVIDIA Falcor License
+(LICENSES/NVIDIA_FALCOR_LICENSE.txt) and CC BY-NC-SA 4.0 (Shadertoy samples).
+See ATTRIBUTION.md for the affected files.

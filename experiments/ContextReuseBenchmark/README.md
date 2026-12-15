@@ -6,10 +6,7 @@ This experiment measures whether reusing SlangPy context (`device` + loaded modu
 
 - `experiments/ContextReuseBenchmark/ContextReuseBenchmark.py`
 - `experiments/ContextReuseBenchmark/context_reuse_training.slang`
-- `experiments/ContextReuseBenchmark/context_reuse_target.jpg`
-
-_the image is property of @KIT Karlsruhe mastodon.social channel_
-[found here](https://www.google.com/url?sa=t&source=web&rct=j&url=https%3A%2F%2Fmastodon.social%2F%40KIT_Karlsruhe&ved=0CBYQjRxqFwoTCLD62ZDE1JIDFQAAAAAdAAAAABAI&opi=89978449)
+- target image: `samples/SlangpyTraining/nvidia-logo.png` (shared with the RTXNS training sample)
 
 ## Benchmark Design
 

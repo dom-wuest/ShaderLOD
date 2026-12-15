@@ -1,3 +1,6 @@
+# This software contains source code provided by NVIDIA Corporation.
+# Adapted from the NVIDIA RTX Neural Shading (RTXNS) SDK samples, see
+# ATTRIBUTION.md and LICENSES/NVIDIA_RTX_SDK_LICENSE.txt.
 """
 Windowed rendering example.
 Demonstrates loading a simple shader and rendering it in a window.

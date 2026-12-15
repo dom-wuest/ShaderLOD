@@ -1,3 +1,16 @@
+// The section between "SHADERTOY BEGIN" and "SHADERTOY END" is based on "Spherical Harmonics lighting" by jimmikaelkael (2015)
+// https://www.shadertoy.com/view/lt2GRD
+// Original license: CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/)
+// Changes: converted from GLSL to Slang and modified for this project.
+// As an adaptation, this file is licensed under CC BY-NC-SA 4.0 as well,
+// NOT under the MIT license of the rest of this repository.
+//
+// Notes from the original author: the lighting uses the 9-coefficient
+// spherical harmonics irradiance approximation by Ravi Ramamoorthi and
+// Pat Hanrahan (2001), http://graphics.stanford.edu/papers/envmap/ .
+// The coefficients were computed from the Grace Cathedral light probe by
+// Paul Debevec, http://www.pauldebevec.com/Probes/ .
+
 // End-to-end MLP training for a shadertoy shader via Slang backward-mode autodiff.
 //
 // Architecture:

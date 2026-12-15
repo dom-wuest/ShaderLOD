@@ -1,3 +1,6 @@
+# This software contains source code provided by NVIDIA Corporation.
+# Adapted from the NVIDIA RTX Neural Shading (RTXNS) SDK samples, see
+# ATTRIBUTION.md and LICENSES/NVIDIA_RTX_SDK_LICENSE.txt.
 #
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 #
@@ -58,7 +61,7 @@ def objective(run: wandb.Run):
 
     texture_loader = spy.TextureLoader(device)
     target_tex = texture_loader.load_texture(
-        SAMPLE_DIR / "kit-logo.jpg", {"load_as_srgb": False}
+        SAMPLE_DIR.parent / "SlangpyTraining" / "nvidia-logo.png", {"load_as_srgb": False}
     )
 
     module = spy.Module.load_from_file(device, "training.slang")
