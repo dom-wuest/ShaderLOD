@@ -1,7 +1,7 @@
 [project]
-name = "learned-surrogates-for-shader-subroutines"
+name = "shader-function-lod"
 version = "0.5.0"
-description = "Add your description here"
+description = "Automatic Shader Function Level of Detail using Neural Networks and Symbolic Regression"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

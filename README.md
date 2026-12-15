@@ -1,4 +1,4 @@
-# MA - Learned Surrogates For Shader Subroutines
+# Automatic Shader Function Level of Detail using Neural Networks and Symbolic Regression
 
 ## Setup
 

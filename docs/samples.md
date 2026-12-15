@@ -1,6 +1,6 @@
 # Samples
 
-This directory contains example applications demonstrating various features of the learned surrogates framework.
+This directory contains example applications demonstrating various features of the shader function LOD framework.
 
 ## RenderApps
 

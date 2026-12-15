@@ -1,4 +1,4 @@
-# Learned Surrogates for Shader Subroutines
+# Automatic Shader Function Level of Detail using Neural Networks and Symbolic Regression
 
 ## Scope
 This repo contains the code for my master's thesis in computer science. The goal is to automatically optimize graphic shaders by replacing a subroutine with a cheap-to-compute surrogate. I will evaluate the following surrogates:

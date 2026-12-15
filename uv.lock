@@ -1111,79 +1111,6 @@ wheels = [
 ]
 
 [[package]]
-name = "learned-surrogates-for-shader-subroutines"
-version = "0.4.0"
-source = { editable = "." }
-dependencies = [
-    { name = "ax-platform" },
-    { name = "colored" },
-    { name = "dash" },
-    { name = "flip-evaluator" },
-    { name = "imageio" },
-    { name = "imageio-ffmpeg" },
-    { name = "ipykernel" },
-    { name = "matplotlib" },
-    { name = "networkx" },
-    { name = "numpy" },
-    { name = "openexr" },
-    { name = "pandas" },
-    { name = "pillow" },
-    { name = "plotly" },
-    { name = "pynvml" },
-    { name = "pysr" },
-    { name = "scipy" },
-    { name = "seaborn" },
-    { name = "slangpy" },
-    { name = "tqdm" },
-    { name = "wandb" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "commitizen" },
-    { name = "nbstripout" },
-    { name = "prek" },
-    { name = "pytest" },
-    { name = "pytest-benchmark" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "ax-platform", specifier = ">=1.2.4" },
-    { name = "colored", specifier = ">=2.3.2" },
-    { name = "dash", specifier = ">=4.1.0" },
-    { name = "flip-evaluator", specifier = ">=1.7" },
-    { name = "imageio", specifier = ">=2.37.2" },
-    { name = "imageio-ffmpeg", specifier = ">=0.6.0" },
-    { name = "ipykernel", specifier = ">=7.2.0" },
-    { name = "matplotlib", specifier = ">=3.10.8" },
-    { name = "networkx", specifier = ">=3.4.2" },
-    { name = "numpy", specifier = ">=2.2.6" },
-    { name = "openexr", specifier = ">=3.4.11" },
-    { name = "pandas", specifier = ">=2.3.3" },
-    { name = "pillow", specifier = ">=12.1.0" },
-    { name = "plotly", specifier = ">=6.7.0" },
-    { name = "pynvml", specifier = ">=13.0.1" },
-    { name = "pysr", specifier = ">=1.5.10" },
-    { name = "scipy", specifier = ">=1.15.3" },
-    { name = "seaborn", specifier = ">=0.13.2" },
-    { name = "slangpy", specifier = "==0.38.1" },
-    { name = "tqdm", specifier = ">=4.67.3" },
-    { name = "wandb", specifier = ">=0.24.2" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "commitizen", specifier = ">=4.13.8" },
-    { name = "nbstripout", specifier = ">=0.9.0" },
-    { name = "prek", specifier = ">=0.3.3" },
-    { name = "pytest", specifier = ">=8.4.2" },
-    { name = "pytest-benchmark", specifier = ">=5.1.0" },
-    { name = "ruff", specifier = ">=0.15.2" },
-]
-
-[[package]]
 name = "linear-operator"
 version = "0.6.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2790,6 +2717,79 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/4f/db/cfac1baf10650ab4d1c111714410d2fbb77ac5a616db26775db562c8fab2/setuptools-82.0.1.tar.gz", hash = "sha256:7d872682c5d01cfde07da7bccc7b65469d3dca203318515ada1de5eda35efbf9", size = 1152316, upload-time = "2026-03-09T12:47:17.221Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9d/76/f789f7a86709c6b087c5a2f52f911838cad707cc613162401badc665acfe/setuptools-82.0.1-py3-none-any.whl", hash = "sha256:a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb", size = 1006223, upload-time = "2026-03-09T12:47:15.026Z" },
+]
+
+[[package]]
+name = "shader-function-lod"
+version = "0.5.0"
+source = { editable = "." }
+dependencies = [
+    { name = "ax-platform" },
+    { name = "colored" },
+    { name = "dash" },
+    { name = "flip-evaluator" },
+    { name = "imageio" },
+    { name = "imageio-ffmpeg" },
+    { name = "ipykernel" },
+    { name = "matplotlib" },
+    { name = "networkx" },
+    { name = "numpy" },
+    { name = "openexr" },
+    { name = "pandas" },
+    { name = "pillow" },
+    { name = "plotly" },
+    { name = "pynvml" },
+    { name = "pysr" },
+    { name = "scipy" },
+    { name = "seaborn" },
+    { name = "slangpy" },
+    { name = "tqdm" },
+    { name = "wandb" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "commitizen" },
+    { name = "nbstripout" },
+    { name = "prek" },
+    { name = "pytest" },
+    { name = "pytest-benchmark" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "ax-platform", specifier = ">=1.2.4" },
+    { name = "colored", specifier = ">=2.3.2" },
+    { name = "dash", specifier = ">=4.1.0" },
+    { name = "flip-evaluator", specifier = ">=1.7" },
+    { name = "imageio", specifier = ">=2.37.2" },
+    { name = "imageio-ffmpeg", specifier = ">=0.6.0" },
+    { name = "ipykernel", specifier = ">=7.2.0" },
+    { name = "matplotlib", specifier = ">=3.10.8" },
+    { name = "networkx", specifier = ">=3.4.2" },
+    { name = "numpy", specifier = ">=2.2.6" },
+    { name = "openexr", specifier = ">=3.4.11" },
+    { name = "pandas", specifier = ">=2.3.3" },
+    { name = "pillow", specifier = ">=12.1.0" },
+    { name = "plotly", specifier = ">=6.7.0" },
+    { name = "pynvml", specifier = ">=13.0.1" },
+    { name = "pysr", specifier = ">=1.5.10" },
+    { name = "scipy", specifier = ">=1.15.3" },
+    { name = "seaborn", specifier = ">=0.13.2" },
+    { name = "slangpy", specifier = "==0.38.1" },
+    { name = "tqdm", specifier = ">=4.67.3" },
+    { name = "wandb", specifier = ">=0.24.2" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "commitizen", specifier = ">=4.13.8" },
+    { name = "nbstripout", specifier = ">=0.9.0" },
+    { name = "prek", specifier = ">=0.3.3" },
+    { name = "pytest", specifier = ">=8.4.2" },
+    { name = "pytest-benchmark", specifier = ">=5.1.0" },
+    { name = "ruff", specifier = ">=0.15.2" },
 ]
 
 [[package]]
