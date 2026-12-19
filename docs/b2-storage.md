@@ -123,7 +123,7 @@ MB and is reproducible from the config.
 Start the dashboard as usual:
 
 ```bash
-uv run python tools/run_dashboard.py output/
+uv run tools/run_dashboard.py output/
 ```
 
 If `B2_KEY_ID`, `B2_APPLICATION_KEY`, and `B2_BUCKET` are set, the dashboard
@@ -171,6 +171,25 @@ Each uploaded run gains a `.sync_status.json` file:
 ```
 
 Possible values: `"uploading"`, `"done"`, `"failed"`.
+
+## 9 — Shader assets
+
+The same bucket can hold the shader dataset (`shadertoys/`, `slangtoys/` and the
+`media/` files a shader needs), so it does not have to be copied between machines
+by hand. Both tools read the credentials from section 3.
+
+```bash
+# Upload one shader, or every shader found locally:
+uv run tools/upload_shadertoy.py --shader-id Xds3zN
+uv run tools/upload_shadertoy.py
+
+# Download one shader, or every shader on the remote (skips those already local):
+uv run tools/download_shadertoy.py --shader-id Xds3zN
+uv run tools/download_shadertoy.py
+```
+
+Uploads skip shaders already present on the remote unless `--force` is given;
+`--no-shadertoy` leaves out the original `shader.json`.
 
 ## Troubleshooting
 

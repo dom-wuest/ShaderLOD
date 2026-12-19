@@ -15,7 +15,7 @@ Interactive windowed sample that loads a converted Shadertoy directly from `slan
 
 Run:
 ```bash
-python samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
+uv run samples/RenderApps/shadertoy_windowed_config.py --config slangtoys/4slGD4/shader.json
 ```
 
 ## SlangpyTraining

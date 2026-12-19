@@ -89,6 +89,15 @@ under CC BY-NC-SA 4.0 as a whole, **not** under this project's MIT License:
 - `samples/AutoDiff/lt2GRD_differentiable.slang`
 - `samples/AutoDiff/lt2GRD_e2e.slang`
 
+### README figures and video (`docs/assets/`)
+
+The renders and error maps in these files are adaptations of the shaders below
+and keep their licenses, **not** this project's MIT License:
+
+- `lod_levels-*.png`, `lod_still_split_metrics.png`, `lod_thumbnail.mp4`: "Jewel Spheres in a Golden Room" by Onicron ([7fBSWy](https://www.shadertoy.com/view/7fBSWy)), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+- `approximator_comparison-*.png`: "Buoy" by TekF ([XdsGDB](https://www.shadertoy.com/view/XdsGDB)), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) (source header: [3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/))
+- `view_driven_comparison-*.png`: "Spherical Harmonics lighting" by jimmikaelkael ([lt2GRD](https://www.shadertoy.com/view/lt2GRD)), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/), and "Raymarching - Primitives" by Inigo Quilez ([Xds3zN](https://www.shadertoy.com/view/Xds3zN)), MIT License, Copyright © 2013 Inigo Quilez
+
 ### Shader Dataset
 
 The Shadertoy dataset used for the experiments (`shadertoys/`, `slangtoys/`,
